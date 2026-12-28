@@ -62,3 +62,23 @@ test "the large solver is right with either engine" {
         assert milp_metal.solve_large(never, opt).status is .Infeasible
     }
 }
+
+/// Like `cover`, with no upper limits, so a bound needs every price to be right.
+fn open_cover(rows: u64, cols: u64) -> milp.Model fails { milp.Error } {
+    let m = cover(rows, cols)?
+    m.whole = Vec.filled(cols, false); m.hi = Vec.filled(cols, std.f64.INFINITY)
+    m
+}
+
+test "accuracy past 32 bits, over many rounds" {
+    provide { std.tasks.PoolTasks, metal.Driver } {
+        for size in [(30u64, 100u64), (100, 400), (200, 1000)] {
+            let m = open_cover(size.0, size.1)?
+            let truth = m.solve(milp.Options {})?.objective
+            let gpu = milp_metal.relax(m, milp.RelaxOptions { tolerance: 0.0000000001, iterations: 200_000 })?
+            assert gpu.solved
+            assert std.f64.abs(gpu.objective - truth) < 0.00000001 * truth
+            assert gpu.bound <= truth * 1.000000001 && gpu.bound > truth * 0.99999999
+        }
+    }
+}
