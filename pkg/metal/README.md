@@ -17,6 +17,8 @@ provide { metal.Driver } {
 - **Jobs:** `Gpu.run` waits; `Gpu.start` returns a `Job` to wait for later. Both report the GPU's time.
 - **`Kit`:** sums, minimum, maximum, dot products, running totals, a stable sort, sparse and dense matrix products, and random numbers.
 
+Sparse products cut very long rows into pieces, because one thread adds up one row and the rest would wait for it. If your own shader walks a sparse matrix, use `Kit.add_pieces` for the same effect.
+
 Metal has no 64-bit floating point. `metal.join` finishes sums in 64 bits on the processor.
 
 Limits: use a `Gpu` from one thread at a time. `add_matmul` is simple, not tuned. Buffers over 4 GiB can be made, but offsets and fills only reach the first 4 GiB.

@@ -191,3 +191,40 @@ test "matrix products and random numbers" {
         assert k.fold(g, .Min, u, u, 100_000)? >= 0.0 && k.fold(g, .Max, u, u, 100_000)? < 1.0
     }
 }
+
+test "sparse products with long, short and empty rows" {
+    provide { metal.Driver } {
+        let g = metal.Gpu.open()?
+        defer metal.Gpu.close(move g)
+        let k = metal.Kit.new(g)?
+        let r = Rng { state: 99 }
+        let x = floats(3000, 4)
+        for long in [0u64, 65, 3000] {
+            let from: Vec<u32> = [0u32]; let idx: Vec<u32> = []
+            for i in 0..500u64 {
+                let len = if i % 97 == 3 { long } else { i % 7 }
+                for _ in 0..len { idx.push(r.next() % 3000) }
+                from.push(idx.len().to_u32())
+            }
+            let val = floats(idx.len(), long + 1)
+            let m = g.sparse(from.view_of(), idx.view_of(), val.view_of())?
+            assert (m.pieces > 0) == (long > 0)
+            for together in [false, true] {
+                let y = g.buffer(500)?
+                let p = metal.Plan.new()
+                p.together = together
+                k.add_spmv(mut p, m, g.of(x.view_of())?, y)
+                let _ = g.run(p, 1)?
+                let got = g.read(y, 0, 500)?
+                for i in 0..500u64 {
+                    let sum: f64 = 0.0; let size: f64 = 0.0
+                    for q in from[i].to_u64()..from[i + 1].to_u64() { let v = val[q].to_f64() * x[idx[q].to_u64()].to_f64(); sum += v; size += v.abs() }
+                    assert close(got[i].to_f64(), sum, size)
+                }
+            }
+            g.free_sparse(m)
+        }
+        let bad = try { let _ = g.sparse([0u32, 5], [0u32], [1.0f32])?; false } catch { metal.Error.BadBuffer => true, _ => false }
+        assert bad
+    }
+}

@@ -4,6 +4,8 @@ namespace milp_metal
 priv const SHADER: str = r#"
 #include <metal_stdlib>
 using namespace metal;
+// Whether long rows were cut into pieces: then `val` holds a sum for each piece.
+constant uint CUT [[function_constant(0)]];
 struct Set { float k; float tau; float sigma; };
 
 // Per variable: finish the step before by blending, then move against the reduced cost.
@@ -20,7 +22,7 @@ kernel void cols(device float *x [[buffer(0)]], device float *next [[buffer(1)]]
         x[j] = v;
     }
     float pull = 0.0f;
-    for (uint q = from[j]; q < from[j + 1]; q++) pull += val[q] * y[idx[q]];
+    for (uint q = from[j]; q < from[j + 1]; q++) pull += CUT ? val[q] : val[q] * y[idx[q]];
     float n = min(max(v - set.tau * (cost[j] - pull), lo[j]), hi[j]);
     next[j] = n;
     bar[j] = 2.0f * n - v;
@@ -32,7 +34,7 @@ kernel void rows(device const float *y [[buffer(0)]], device float *next [[buffe
                  device const uint *from [[buffer(6)]], device const uint *idx [[buffer(7)]], device const float *val [[buffer(8)]],
                  constant Set &set [[buffer(29)]], uint i [[thread_position_in_grid]]) {
     float ax = 0.0f;
-    for (uint q = from[i]; q < from[i + 1]; q++) ax += val[q] * bar[idx[q]];
+    for (uint q = from[i]; q < from[i + 1]; q++) ax += CUT ? val[q] : val[q] * bar[idx[q]];
     float v = y[i];
     float low = isinf(lo[i]) ? -INFINITY : v - set.sigma * (ax - lo[i]);
     float high = isinf(hi[i]) ? INFINITY : v - set.sigma * (ax - hi[i]);
@@ -46,13 +48,7 @@ kernel void blend(device float *y [[buffer(0)]], device const float *next [[buff
     if (k > 0.0f) { float past = 2.0f * next[i] - y[i]; y[i] = past + (start[i] - past) / (k + 1.0f); }
 }
 
-// (y - next) * (a * (x - next)), one number per constraint.
-kernel void cross(device const float *y [[buffer(0)]], device const float *next [[buffer(1)]], device const float *x [[buffer(2)]], device const float *next_x [[buffer(3)]],
-                  device const uint *from [[buffer(4)]], device const uint *idx [[buffer(5)]], device const float *val [[buffer(6)]], device float *out [[buffer(7)]], uint i [[thread_position_in_grid]]) {
-    float s = 0.0f;
-    for (uint q = from[i]; q < from[i + 1]; q++) s += val[q] * (x[idx[q]] - next_x[idx[q]]);
-    out[i] = s * (y[i] - next[i]);
-}
+kernel void minus(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]], uint i [[thread_position_in_grid]]) { out[i] = a[i] - b[i]; }
 "#
 
 /// One model's matrix and working space on the GPU.
@@ -78,20 +74,23 @@ priv fn Desk.set_up(g: metal.Gpu, s: milp.Scaled) -> Desk needs { metal.Driver }
     let n = s.cost.len(); let m = s.base.len()
     let kit = metal.Kit.new(g)?
     g.compile(SHADER)?
+    let a = g.sparse(small(s.a.start).view_of(), small(s.a.idx).view_of(), narrow(s.a.val).view_of())?
+    let t = g.sparse(small(s.t.start).view_of(), small(s.t.idx).view_of(), narrow(s.t.val).view_of())?
     let d = Desk {
-        n, m, kit, cols: g.kernel("cols")?, rows: g.kernel("rows")?, blend: g.kernel("blend")?
-        a: g.sparse(small(s.a.start).view_of(), small(s.a.idx).view_of(), narrow(s.a.val).view_of())?
-        t: g.sparse(small(s.t.start).view_of(), small(s.t.idx).view_of(), narrow(s.t.val).view_of())?
+        n, m, kit, cols: g.kernel_with("cols", [(0, if t.pieces > 0 { 1u32 } else { 0u32 })])?, rows: g.kernel_with("rows", [(0, if a.pieces > 0 { 1u32 } else { 0u32 })])?, blend: g.kernel("blend")?, a, t
         x: g.buffer(n)?, next_x: g.buffer(n)?, bar: g.hidden(n)?, start_x: g.buffer(n)?, cost: g.buffer(n)?, lo: g.buffer(n)?, hi: g.buffer(n)?
         y: g.buffer(m)?, next_y: g.buffer(m)?, start_y: g.buffer(m)?, base: g.buffer(m)?, row_lo: g.buffer(m)?, row_hi: g.buffer(m)?
         part_x: g.buffer(metal.parts_of(n))?, part_y: g.buffer(metal.parts_of(m))?, part_c: g.buffer(metal.parts_of(m))?
         measure: metal.Plan.new(), restart: metal.Plan.new()
     }
-    let products = g.hidden(m)?
-    d.measure.add(g.kernel("cross")?, m, [d.y, d.next_y, d.x, d.next_x, d.a.from, d.a.idx, d.a.val, products])
+    let dx = g.hidden(n)?; let dy = g.hidden(m)?; let adx = g.hidden(m)?
+    let minus = g.kernel("minus")?
+    d.measure.add(minus, n, [d.x, d.next_x, dx])
+    d.measure.add(minus, m, [d.y, d.next_y, dy])
+    d.kit.add_spmv(mut d.measure, a, dx, adx)
     d.kit.add_fold(mut d.measure, .Gap, d.x, d.next_x, n, d.part_x)
     d.kit.add_fold(mut d.measure, .Gap, d.y, d.next_y, m, d.part_y)
-    d.kit.add_fold(mut d.measure, .Sum, products, products, m, d.part_c)
+    d.kit.add_fold(mut d.measure, .Dot, dy, adx, m, d.part_c)
     d.kit.add_fold(mut d.restart, .Gap, d.start_x, d.next_x, n, d.part_x)
     d.kit.add_fold(mut d.restart, .Gap, d.start_y, d.next_y, m, d.part_y)
     for to in [d.x, d.start_x] { d.restart.move_bytes(d.next_x, 0, to, 0, n * 4) }
@@ -116,17 +115,21 @@ priv fn Desk.act(d: Desk, g: metal.Gpu, s: milp.Scaled, mut p: milp.Report, act:
         },
         .Advance { k, count, tau, sigma } => {
             let set: Vec<u32> = [k.to_f64().to_f32().to_bits(), tau.to_f32().to_bits(), sigma.to_f32().to_bits()]
+            let (t_from, t_val) = if d.t.pieces > 0 { (d.t.first, d.t.part) } else { (d.t.from, d.t.val) }
+            let (a_from, a_val) = if d.a.pieces > 0 { (d.a.first, d.a.part) } else { (d.a.from, d.a.val) }
             let steps = metal.Plan.new()
             steps.add_with(d.blend, d.m, [d.y, d.next_y, d.start_y], set)
-            steps.add_with(d.cols, d.n, [d.x, d.next_x, d.bar, d.start_x, d.y, d.cost, d.lo, d.hi, d.t.from, d.t.idx, d.t.val], set)
-            steps.add_with(d.rows, d.m, [d.y, d.next_y, d.bar, d.base, d.row_lo, d.row_hi, d.a.from, d.a.idx, d.a.val], set)
+            d.kit.add_pieces(mut steps, d.t, d.y)
+            steps.add_with(d.cols, d.n, [d.x, d.next_x, d.bar, d.start_x, d.y, d.cost, d.lo, d.hi, t_from, d.t.idx, t_val], set)
+            d.kit.add_pieces(mut steps, d.a, d.bar)
+            steps.add_with(d.rows, d.m, [d.y, d.next_y, d.bar, d.base, d.row_lo, d.row_hi, a_from, d.a.idx, a_val], set)
             let work = g.start(steps, count)?
             // Queue the measuring too, rather than wait twice.
             let measuring = try { g.start(d.measure, 1)? } catch { e => { let _ = g.wait(move work)?; fail e } }
             wait_both(g, move work, move measuring)?
             p.dx = metal.join(.Gap, g.read(d.part_x, 0, metal.parts_of(d.n))?)
             p.dy = metal.join(.Gap, g.read(d.part_y, 0, metal.parts_of(d.m))?)
-            p.cross = metal.join(.Sum, g.read(d.part_c, 0, metal.parts_of(d.m))?)
+            p.cross = metal.join(.Dot, g.read(d.part_c, 0, metal.parts_of(d.m))?)
         },
         .Restart => {
             let _ = g.run(d.restart, 1)?
@@ -158,4 +161,23 @@ pub fn relax(m: milp.Model, opt: milp.RelaxOptions) -> milp.Relaxed needs { meta
     }
     if move broke is .Some(e) { fail e }
     r
+}
+
+/// Work per step, in coefficients plus variables plus constraints, above which the GPU is used.
+priv const WORTH_IT: u64 = 40_000
+
+/// Whether the GPU is likely to relax a model like this sooner than the processor.
+pub fn suits_gpu(p: milp.Profile) -> bool { p.entries + p.rows + p.cols >= WORTH_IT }
+
+/// Relaxes on whichever of the GPU and the processor suits the model, and on the processor if the GPU fails.
+pub fn relax_best(m: milp.Model, opt: milp.RelaxOptions) -> milp.Relaxed needs { metal.Driver, std.tasks.Tasks } {
+    if suits_gpu(m.profile()) { try { return relax(m, opt)? } catch { _ => {} } }
+    m.relax(opt)
+}
+
+/// Like `milp.Model.solve_large`, with the relaxation done by `relax_best`. The search itself uses the processor.
+pub fn solve_large(m: milp.Model, opt: milp.Options) -> milp.Solution needs { metal.Driver, std.tasks.Tasks } {
+    let from = std.perf.now_ns()
+    let relaxed = if m.tightened() is .Some(t) { relax_best(t, milp.rough_relax(opt)) } else { milp.nothing_relaxed() }
+    m.solve_large_from(opt.after(from), relaxed)
 }

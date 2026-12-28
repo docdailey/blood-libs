@@ -261,26 +261,91 @@ priv fn Try.improve(mut t: Try, m: Model, f: Field, best: Vec<f64>, ceiling: f64
 
 priv fn settled(m: Model, x: Vec<f64>) -> Vec<f64> { Vec.from_fn<f64>(x.len()) { j => if m.whole[j] { x[j].round() } else { x[j] } } }
 
+/// What a model looks like, for choosing how to solve it.
+@derive(Eq, Show) pub struct Profile {
+    pub rows: u64
+    pub cols: u64
+    /// How many variables must be whole.
+    pub whole: u64
+    /// Coefficients in the constraints.
+    pub entries: u64
+    /// The most coefficients in one constraint.
+    pub longest_row: u64
+    /// The most constraints one variable is in.
+    pub longest_col: u64
+}
+
+pub fn Model.profile(m: Model) -> Profile {
+    let cols = m.lo.len(); let rows = m.rows.len()
+    let uses: Vec<u64> = Vec.filled(cols, 0u64)
+    for j in m.rows.idx { uses[j] = uses[j] + 1 }
+    let p = Profile { rows, cols, whole: 0, entries: m.rows.idx.len(), longest_row: 0, longest_col: 0 }
+    for i in 0..rows { p.longest_row = std.num.max(p.longest_row, m.rows.start[i + 1] - m.rows.start[i]) }
+    for j in 0..cols { p.longest_col = std.num.max(p.longest_col, uses[j]); if m.whole[j] { p.whole += 1 } }
+    p
+}
+
+/// Limits of every variable after following the constraints, or `None` if they can't all hold.
+priv fn follow_all(m: Model, across: Rows) -> Option<(Vec<f64>, Vec<f64>)> {
+    let lo = m.lo.clone(); let hi = m.hi.clone()
+    for j in 0..lo.len() { if m.whole[j] { lo[j] = (lo[j] - WHOLE_TOL).ceil(); hi[j] = (hi[j] + WHOLE_TOL).floor(); if lo[j] > hi[j] { return .None } } }
+    let queue = Vec.from_fn<u64>(m.rows.len()) { i => i }; let waiting: Vec<bool> = Vec.filled(m.rows.len(), true)
+    let trail: Vec<(u64, f64, f64)> = []
+    if !follow(m, across, mut queue, mut waiting, mut lo, mut hi, mut trail) { return .None }
+    .Some((lo, hi))
+}
+
+/// The same model with the tightest limits its constraints imply for whole variables, or `None` if it
+/// has no solution. Relaxing this gives better bounds.
+pub fn Model.tightened(m: Model) -> Option<Model> {
+    let (lo, hi) = follow_all(m, m.rows.flip(m.lo.len()))?
+    // Keep the model's own limits on continuous variables: the tighter ones are only implied.
+    let tight = m.clone()
+    for j in 0..lo.len() { if m.whole[j] { tight.lo[j] = lo[j]; tight.hi[j] = hi[j] } }
+    .Some(tight)
+}
+
+/// How `solve_large` relaxes a model: a third of the time, and only as closely as the search needs.
+pub fn rough_relax(opt: Options) -> RelaxOptions { RelaxOptions { time_ms: if opt.time_ms == 0 { 0 } else { opt.time_ms / 3 + 1 }, tolerance: 0.00001 } }
+
 /// For models too large for `solve`: looks for a good answer and a bound that says how good it is.
 /// Memory grows with the nonzeros. With `time_ms: 0` it stops once it no longer finds improvements.
 pub fn Model.solve_large(m: Model, opt: Options) -> Solution needs { std.tasks.Tasks } {
+    let from = std.perf.now_ns()
+    let relaxed = if m.tightened() is .Some(t) { t.relax(rough_relax(opt)) } else { nothing_relaxed() }
+    m.solve_large_from(opt.after(from), relaxed)
+}
+
+/// What to pass to `solve_large_from` when there is no relaxation, because the model has no solution.
+pub fn nothing_relaxed() -> Relaxed { Relaxed { solved: false, values: [], prices: [], objective: 0.0, bound: std.f64.NEG_INFINITY, iterations: 0, error: std.f64.INFINITY } }
+
+/// The same options, less the time used since `from`, a reading of `std.perf.now_ns`.
+pub fn Options.after(opt: Options, from: u64) -> Options {
+    let left = opt.clone()
+    if opt.time_ms != 0 { left.time_ms = std.num.max(opt.time_ms, (std.perf.now_ns() - from) / 1_000_000 + 1) - (std.perf.now_ns() - from) / 1_000_000 }
+    left
+}
+
+/// Like `solve_large`, from a relaxation made elsewhere, such as on a GPU: best of `m.tightened()`. A poor
+/// relaxation makes the search slower and the bound weaker, but never wrong.
+pub fn Model.solve_large_from(m: Model, opt: Options, relaxed: Relaxed) -> Solution needs { std.tasks.Tasks } {
     let n = m.lo.len()
     let sign = if m.maximize { -1.0 } else { 1.0 }
     let deadline = if opt.time_ms == 0 { 0u64 } else { std.perf.now_ns() + opt.time_ms * 1_000_000 }
     let answer = Solution { status: .Unknown, objective: sign * std.f64.INFINITY, bound: -sign * std.f64.INFINITY, values: [], nodes: 0, pivots: 0, cuts: 0 }
     let cost = m.cost.map { c => sign * c }
-    let f = Field { across: m.rows.flip(n), cost, lo: m.lo.clone(), hi: m.hi.clone(), x: [], loose: [], deadline }
-    for j in 0..n { if m.whole[j] { f.lo[j] = (f.lo[j] - WHOLE_TOL).ceil(); f.hi[j] = (f.hi[j] + WHOLE_TOL).floor(); if f.lo[j] > f.hi[j] { answer.status = .Infeasible; return answer } } }
-    let queue = Vec.from_fn<u64>(m.rows.len()) { i => i }; let waiting: Vec<bool> = Vec.filled(m.rows.len(), true)
+    let across = m.rows.flip(n)
+    let limits = follow_all(m, across)
+    if limits is .None { answer.status = .Infeasible; return answer }
+    let (known_lo, known_hi) = limits ?? ([], [])
+    let f = Field { across, cost, lo: known_lo.clone(), hi: known_hi.clone(), x: [], loose: [], deadline }
     let trail: Vec<(u64, f64, f64)> = []
-    if !follow(m, f.across, mut queue, mut waiting, mut f.lo, mut f.hi, mut trail) { answer.status = .Infeasible; return answer }
-
-    // Keep the model's own limits on continuous variables: the tighter ones are only implied.
-    let known_lo = f.lo.clone(); let known_hi = f.hi.clone()
     for j in 0..n { if !m.whole[j] { f.lo[j] = m.lo[j]; f.hi[j] = m.hi[j] } }
-    let tight = m.clone()
-    tight.lo = f.lo.clone(); tight.hi = f.hi.clone()
-    let relaxed = tight.relax(RelaxOptions { time_ms: if opt.time_ms == 0 { 0 } else { opt.time_ms / 3 + 1 }, tolerance: 0.00001 })
+    let relaxed = if relaxed.values.len() == n && relaxed.prices.len() == m.rows.len() { relaxed.clone() } else {
+        let blank = nothing_relaxed()
+        blank.values = Vec.filled(n, 0.0); blank.prices = Vec.filled(m.rows.len(), 0.0)
+        blank
+    }
     f.x = Vec.from_fn<f64>(n) { j => std.f64.min(std.f64.max(relaxed.values[j], f.lo[j]), f.hi[j]) }
     let floor = dual_bound(m.rows, f.across, f.cost, known_lo, known_hi, m.row_lo, m.row_hi, relaxed.prices)
     // Room for rounding in that sum.
