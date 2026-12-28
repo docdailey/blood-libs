@@ -1,5 +1,6 @@
 /// `milp-solve FILE.mps [SECONDS] [CUT_ROUNDS] [THREADS]` solves an MPS file and prints one JSON line, for
-/// people and for comparing with other solvers.
+/// people and for comparing with other solvers. `relax` in place of CUT_ROUNDS ignores the whole-number
+/// rules and uses the method for large models; `large` looks for a good answer to a large model.
 namespace milp_solve
 
 @derive(std.Json)
@@ -13,6 +14,9 @@ struct Report {
     ms: f64
     values: Vec<f64>
 }
+
+@derive(std.Json)
+struct Rough { solved: bool, objective: Option<f64>, bound: Option<f64>, iterations: u64, error: Option<f64>, ms: f64 }
 
 fn finite(x: f64) -> Option<f64> { if x.is_finite() { .Some(x) } else { .None } }
 
@@ -31,14 +35,22 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
     let threads: u64 = 0
     try {
         if args.len() > 1 { seconds = std.num.parse_u64(args[1])? }
-        if args.len() > 2 { rounds = std.num.parse_u64(args[2])? }
+        if args.len() > 2 && args[2] != "relax" && args[2] != "large" { rounds = std.num.parse_u64(args[2])? }
         if args.len() > 3 { threads = std.num.parse_u64(args[3])? }
     } catch { _ => { std.sys.Stdio.eprintln("milp-solve: SECONDS, CUT_ROUNDS and THREADS must be whole numbers"); return 2 } }
     let text = std.sys.Fs.read_text(args[0])?
     let model = try { milp.Model.from_mps(text)? } catch { e => { std.sys.Stdio.eprintln("milp-solve: $e"); return 1 } }
     let from = std.perf.now_ns()
+    if args.len() > 2 && args[2] == "relax" {
+        let r = provide { std.tasks.PoolTasks } { model.relax(milp.RelaxOptions { time_ms: seconds * 1000 }) }
+        let ms = (std.perf.now_ns() - from).to_f64() / 1000000.0
+        let rough = Rough { solved: r.solved, objective: finite(r.objective), bound: finite(r.bound), iterations: r.iterations, error: finite(r.error), ms }
+        std.sys.Stdio.write_out("${std.json.encode(rough)}\n")?
+        return 0
+    }
     let opt = milp.Options { time_ms: seconds * 1000, cut_rounds: rounds, threads }
-    let s = try { if threads == 1 { model.solve(opt)? } else { provide { std.tasks.PoolTasks } { model.solve_parallel(opt)? } } } catch { e => { std.sys.Stdio.eprintln("milp-solve: $e"); return 1 } }
+    let large = args.len() > 2 && args[2] == "large"
+    let s = try { if large { provide { std.tasks.PoolTasks } { model.solve_large(opt) } } else if threads == 1 { model.solve(opt)? } else { provide { std.tasks.PoolTasks } { model.solve_parallel(opt)? } } } catch { e => { std.sys.Stdio.eprintln("milp-solve: $e"); return 1 } }
     let ms = (std.perf.now_ns() - from).to_f64() / 1000000.0
     let report = Report { status: word(s.status), objective: finite(s.objective), bound: finite(s.bound), nodes: s.nodes, pivots: s.pivots, cuts: s.cuts, ms, values: s.values.clone() }
     std.sys.Stdio.write_out("${std.json.encode(report)}\n")?

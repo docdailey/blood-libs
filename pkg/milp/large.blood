@@ -1,0 +1,375 @@
+/// Finds good answers to large models, and proves them best when it can. The parts follow NVIDIA
+/// cuOpt's design (arXiv 2510.20499): a first-order relaxation, rounding with propagation, and many
+/// small exact searches around the best answer.
+namespace milp
+
+/// Tightens variable bounds using constraint `i`. `false`: it can't be satisfied. With `whole` false for
+/// a variable, its new bounds are left slightly loose, so rounding never cuts off a valid point.
+fn tighten_row(m: Model, i: u64, whole: Vec<bool>, mut lo: Vec<f64>, mut hi: Vec<f64>) -> bool {
+    let least: f64 = 0.0; let most: f64 = 0.0; let size: f64 = 1.0
+    let open_least: u64 = 0; let open_most: u64 = 0
+    let from = m.rows.start[i]; let to = m.rows.start[i + 1]
+    for k in from..to {
+        let a = m.rows.val[k]; let j = m.rows.idx[k]
+        let small = if a > 0.0 { a * lo[j] } else { a * hi[j] }
+        let big = if a > 0.0 { a * hi[j] } else { a * lo[j] }
+        if small.is_finite() { least += small; size = std.f64.max(size, small.abs()) } else { open_least += 1 }
+        if big.is_finite() { most += big; size = std.f64.max(size, big.abs()) } else { open_most += 1 }
+    }
+    let slip = 0.000000001 * std.f64.max(size, widest_side(m.row_lo[i], m.row_hi[i]))
+    let need = m.row_lo[i]; let cap = m.row_hi[i]
+    if (open_least == 0 && least > cap + 0.0000001 + slip) || (open_most == 0 && most < need - 0.0000001 - slip) { return false }
+    if open_least > 1 && open_most > 1 { return true }
+    let useful = (cap.is_finite() && open_least < 2 && (open_most > 0 || most > cap)) || (need.is_finite() && open_most < 2 && (open_least > 0 || least < need))
+    if !useful { return true }
+    for k in from..to {
+        let a = m.rows.val[k]; let j = m.rows.idx[k]
+        if lo[j] == hi[j] || a.abs() < 0.0000001 { continue }
+        let small = if a > 0.0 { a * lo[j] } else { a * hi[j] }
+        let big = if a > 0.0 { a * hi[j] } else { a * lo[j] }
+        let new_lo = lo[j]; let new_hi = hi[j]
+        if cap.is_finite() && (open_least == 0 || (open_least == 1 && !small.is_finite())) {
+            let room = (cap + slip - (if small.is_finite() { least - small } else { least })) / a
+            if a > 0.0 { new_hi = std.f64.min(new_hi, room) } else { new_lo = std.f64.max(new_lo, room) }
+        }
+        if need.is_finite() && (open_most == 0 || (open_most == 1 && !big.is_finite())) {
+            let room = (need - slip - (if big.is_finite() { most - big } else { most })) / a
+            if a > 0.0 { new_lo = std.f64.max(new_lo, room) } else { new_hi = std.f64.min(new_hi, room) }
+        }
+        if whole[j] { new_lo = (new_lo - WHOLE_TOL).ceil(); new_hi = (new_hi + WHOLE_TOL).floor() } else {
+            // Tiny gains on continuous variables can go on forever; take only clear ones.
+            if new_lo < lo[j] + 0.001 * std.f64.max(1.0, lo[j].abs()) && lo[j].is_finite() { new_lo = lo[j] }
+            if new_hi > hi[j] - 0.001 * std.f64.max(1.0, hi[j].abs()) && hi[j].is_finite() { new_hi = hi[j] }
+        }
+        if new_lo > new_hi {
+            if whole[j] || new_lo > new_hi + 0.0000001 * std.f64.max(1.0, new_hi.abs()) { return false }
+            continue
+        }
+        if new_lo > lo[j] || new_hi < hi[j] {
+            let was_small = small; let was_big = big
+            lo[j] = std.f64.max(lo[j], new_lo); hi[j] = std.f64.min(hi[j], new_hi)
+            let now_small = if a > 0.0 { a * lo[j] } else { a * hi[j] }
+            let now_big = if a > 0.0 { a * hi[j] } else { a * lo[j] }
+            if was_small.is_finite() { least += now_small - was_small } else if now_small.is_finite() { least += now_small; open_least -= 1 }
+            if was_big.is_finite() { most += now_big - was_big } else if now_big.is_finite() { most += now_big; open_most -= 1 }
+        }
+    }
+    true
+}
+
+priv fn widest_side(lo: f64, hi: f64) -> f64 { std.f64.max(if lo.is_finite() { lo.abs() } else { 0.0 }, if hi.is_finite() { hi.abs() } else { 0.0 }) }
+
+/// Follows the consequences of the rows in `queue`. `false`: they contradict each other. Every bound
+/// that changes is first noted in `trail`, so the caller can undo.
+priv fn follow(m: Model, across: Rows, mut queue: Vec<u64>, mut waiting: Vec<bool>, mut lo: Vec<f64>, mut hi: Vec<f64>, mut trail: Vec<(u64, f64, f64)>) -> bool {
+    let at: u64 = 0
+    let limit = 20 * m.rows.len() + 1000
+    let ok = true
+    while at < queue.len() {
+        let i = queue[at]
+        at += 1
+        waiting[i] = false
+        if !ok || at > limit { continue }
+        let before: Vec<(u64, f64, f64)> = []
+        for k in m.rows.start[i]..m.rows.start[i + 1] { let j = m.rows.idx[k]; before.push((j, lo[j], hi[j])) }
+        ok = tighten_row(m, i, m.whole, mut lo, mut hi)
+        for b in before {
+            if lo[b.0] == b.1 && hi[b.0] == b.2 { continue }
+            trail.push((b.0, b.1, b.2))
+            if !ok { continue }
+            for k in across.start[b.0]..across.start[b.0 + 1] {
+                let r = across.idx[k]
+                if r != i && !waiting[r] { waiting[r] = true; queue.push(r) }
+            }
+        }
+    }
+    queue.clear()
+    ok
+}
+
+/// A smaller model with the fixed variables and idle constraints taken out.
+priv struct Piece { priv model: Model, priv vars: Vec<u64>, priv paid: f64 }
+
+/// Minimizes `cost` within `lo..=hi`. `.None`: some constraint can't hold.
+priv fn cut_out(m: Model, cost: Vec<f64>, lo: Vec<f64>, hi: Vec<f64>) -> Option<Piece> {
+    let p = Piece { model: Model.new(), vars: [], paid: 0.0 }
+    let place: Vec<u64> = Vec.filled(cost.len(), 0u64)
+    for j in 0..cost.len() {
+        if lo[j] == hi[j] { p.paid += cost[j] * lo[j]; continue }
+        place[j] = p.vars.len()
+        p.vars.push(j)
+        p.model.lo.push(lo[j]); p.model.hi.push(hi[j]); p.model.cost.push(cost[j]); p.model.whole.push(m.whole[j])
+    }
+    for i in 0..m.rows.len() {
+        let done: f64 = 0.0; let least: f64 = 0.0; let most: f64 = 0.0; let size: f64 = 0.0
+        let mark = p.model.rows.idx.len()
+        for k in m.rows.start[i]..m.rows.start[i + 1] {
+            let j = m.rows.idx[k]; let a = m.rows.val[k]
+            if lo[j] == hi[j] { done += a * lo[j]; size = std.f64.max(size, (a * lo[j]).abs()); continue }
+            least += if a > 0.0 { a * lo[j] } else { a * hi[j] }
+            most += if a > 0.0 { a * hi[j] } else { a * lo[j] }
+            p.model.rows.idx.push(place[j]); p.model.rows.val.push(a)
+        }
+        let need = m.row_lo[i] - done; let cap = m.row_hi[i] - done
+        if p.model.rows.idx.len() == mark {
+            let room = 0.000001 + 0.000000000001 * size
+            if need > room || cap < -room { return .None }
+            continue
+        }
+        if least >= need && most <= cap { p.model.rows.idx.truncate(mark); p.model.rows.val.truncate(mark); continue }
+        p.model.rows.start.push(p.model.rows.idx.len())
+        p.model.row_lo.push(need); p.model.row_hi.push(cap)
+    }
+    .Some(p)
+}
+
+priv fn Piece.cells(p: Piece) -> u64 { (p.model.rows.len() + 1) * (p.vars.len() + 1) }
+
+/// Largest table one worker, or everyone together, will take on.
+priv const WORKER_CELLS: u64 = 1_500_000
+priv const TEAM_CELLS: u64 = 12_000_000
+
+/// Everything the workers read and nobody changes during a round.
+priv struct Field {
+    priv across: Rows
+    priv cost: Vec<f64>
+    priv lo: Vec<f64>
+    priv hi: Vec<f64>
+    /// The relaxation's answer.
+    priv x: Vec<f64>
+    /// Whole variables that aren't settled yet.
+    priv loose: Vec<u64>
+    priv deadline: u64
+}
+
+/// One small search: which seed, how many variables to free, and what came of it.
+priv struct Try { priv seed: u64, priv size: u64, priv cost: f64, priv x: Vec<f64>, priv finished: bool }
+
+priv fn next_random(mut seed: u64) -> f64 {
+    let s = seed
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    seed = s
+    (s >> 12).to_f64() / 4503599627370496.0
+}
+
+/// Solves what is left within `lo..=hi`, for answers cheaper than `ceiling`.
+priv fn finish_piece(m: Model, f: Field, lo: Vec<f64>, hi: Vec<f64>, ceiling: f64, nodes: u64, share_ms: u64) -> (Option<Vec<f64>>, bool) {
+    let .Some(p) = cut_out(m, f.cost, lo, hi) else { return (.None, true) }
+    if p.cells() > WORKER_CELLS { return (.None, false) }
+    let x = Vec.from_fn<f64>(f.cost.len()) { j => lo[j] }
+    if p.vars.len() == 0 { return (if p.paid < ceiling { .Some(x) } else { .None }, true) }
+    let now = std.perf.now_ns()
+    if f.deadline != 0 && now >= f.deadline { return (.None, false) }
+    let ms = if f.deadline == 0 { 0u64 } else { std.num.min((f.deadline - now) / 1_000_000 + 1, share_ms) }
+    let got = try { solve_below(p.model, Options { time_ms: ms, nodes, cut_rounds: 3 }, ceiling - p.paid)? } catch { _ => return (.None, false) }
+    let over = got.status is .Optimal | .Infeasible
+    if got.values.len() == 0 { return (.None, over) }
+    for q in 0..p.vars.len() { x[p.vars[q]] = got.values[q] }
+    (.Some(x), over)
+}
+
+/// Rounds the relaxation one variable at a time, following the consequences of each choice.
+priv fn Try.round(mut t: Try, m: Model, f: Field) {
+    let lo = f.lo.clone(); let hi = f.hi.clone()
+    let queue: Vec<u64> = []; let waiting: Vec<bool> = Vec.filled(m.rows.len(), false)
+    let greed = next_random(mut t.seed) * 0.5
+    let keyed: Vec<(f64, u64)> = []
+    for j in f.loose { keyed.push(((f.x[j] - f.x[j].round()).abs() - 0.2 * std.f64.min(f.x[j].abs(), 1.0) + greed * next_random(mut t.seed), j)) }
+    keyed.sort_by { (a: (f64, u64), b: (f64, u64)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let count: u64 = 0
+    let trail: Vec<(u64, f64, f64)> = []
+    for key in keyed {
+        let j = key.1
+        count += 1
+        if count % 256 == 0 && f.deadline != 0 && std.perf.now_ns() > f.deadline { return () }
+        if lo[j] == hi[j] { continue }
+        let part = f.x[j] - f.x[j].floor()
+        let first = if next_random(mut t.seed) < (part - 0.5) * 1.5 + 0.5 { f.x[j].ceil() } else { f.x[j].floor() }
+        first = std.f64.min(std.f64.max(first, lo[j]), hi[j])
+        let good = false
+        for go in 0..2u64 {
+            let v = if go == 0 { first } else if first < hi[j] { first + 1.0 } else { first - 1.0 }
+            if v < lo[j] || v > hi[j] { continue }
+            trail.clear()
+            trail.push((j, lo[j], hi[j]))
+            lo[j] = v; hi[j] = v
+            for k in f.across.start[j]..f.across.start[j + 1] { let i = f.across.idx[k]; waiting[i] = true; queue.push(i) }
+            if follow(m, f.across, mut queue, mut waiting, mut lo, mut hi, mut trail) { good = true; break }
+            let back = trail.len()
+            while back > 0 { back -= 1; let old = trail[back]; lo[old.0] = old.1; hi[old.0] = old.2 }
+        }
+        if !good { return () }
+    }
+    let got = finish_piece(m, f, lo, hi, std.f64.INFINITY, 0, 5000)
+    if got.0 is .Some(x) { t.x = x.clone(); t.cost = total(f.cost, x) }
+}
+
+priv fn total(cost: Vec<f64>, x: Vec<f64>) -> f64 {
+    let sum: f64 = 0.0
+    for j in 0..cost.len() { sum += cost[j] * x[j] }
+    sum
+}
+
+/// Frees some variables, holds the rest at the best answer, and solves that exactly.
+priv fn Try.improve(mut t: Try, m: Model, f: Field, best: Vec<f64>, ceiling: f64) {
+    let free: Vec<bool> = Vec.filled(f.cost.len(), false)
+    let picked: u64 = 0
+    let kind = next_random(mut t.seed)
+    if kind < 0.35 {
+        // Where the best answer and the relaxation disagree.
+        for j in f.loose { if picked < t.size && (best[j] - f.x[j]).abs() > 0.1 && next_random(mut t.seed) < 0.7 { free[j] = true; picked += 1 } }
+    }
+    // Variables that share constraints, spreading out from a random one.
+    let chain: Vec<u64> = []
+    let at: u64 = 0
+    let tries: u64 = 0
+    while picked < t.size && tries < 50 {
+        if at >= chain.len() {
+            tries += 1
+            let j = f.loose[std.num.min((next_random(mut t.seed) * f.loose.len().to_f64()).to_u64(), f.loose.len() - 1)]
+            if !free[j] { free[j] = true; picked += 1 }
+            chain.push(j)
+        }
+        let j = chain[at]
+        at += 1
+        for k in f.across.start[j]..f.across.start[j + 1] {
+            if picked >= t.size { break }
+            let i = f.across.idx[k]
+            let long = m.rows.start[i + 1] - m.rows.start[i]
+            let chance = std.f64.min(1.0, 12.0 / long.to_f64())
+            for q in m.rows.start[i]..m.rows.start[i + 1] {
+                let v = m.rows.idx[q]
+                if free[v] || picked >= t.size || next_random(mut t.seed) > chance { continue }
+                free[v] = true
+                chain.push(v)
+                if m.whole[v] { picked += 1 }
+            }
+        }
+    }
+    let lo = f.lo.clone(); let hi = f.hi.clone()
+    for j in f.loose { if !free[j] && lo[j] != hi[j] { lo[j] = best[j]; hi[j] = best[j] } }
+    let queue = Vec.from_fn<u64>(m.rows.len()) { i => i }; let waiting: Vec<bool> = Vec.filled(m.rows.len(), true)
+    t.finished = true
+    let trail: Vec<(u64, f64, f64)> = []
+    if !follow(m, f.across, mut queue, mut waiting, mut lo, mut hi, mut trail) { return () }
+    let got = finish_piece(m, f, lo, hi, ceiling, 400, 1500)
+    t.finished = got.1
+    if got.0 is .Some(x) { t.x = x.clone(); t.cost = total(f.cost, x) }
+}
+
+priv fn settled(m: Model, x: Vec<f64>) -> Vec<f64> { Vec.from_fn<f64>(x.len()) { j => if m.whole[j] { x[j].round() } else { x[j] } } }
+
+/// For models too large for `solve`: looks for a good answer and a bound that says how good it is.
+/// Memory grows with the nonzeros. With `time_ms: 0` it stops once it no longer finds improvements.
+pub fn Model.solve_large(m: Model, opt: Options) -> Solution needs { std.tasks.Tasks } {
+    let n = m.lo.len()
+    let sign = if m.maximize { -1.0 } else { 1.0 }
+    let deadline = if opt.time_ms == 0 { 0u64 } else { std.perf.now_ns() + opt.time_ms * 1_000_000 }
+    let answer = Solution { status: .Unknown, objective: sign * std.f64.INFINITY, bound: -sign * std.f64.INFINITY, values: [], nodes: 0, pivots: 0, cuts: 0 }
+    let cost = m.cost.map { c => sign * c }
+    let f = Field { across: m.rows.flip(n), cost, lo: m.lo.clone(), hi: m.hi.clone(), x: [], loose: [], deadline }
+    for j in 0..n { if m.whole[j] { f.lo[j] = (f.lo[j] - WHOLE_TOL).ceil(); f.hi[j] = (f.hi[j] + WHOLE_TOL).floor(); if f.lo[j] > f.hi[j] { answer.status = .Infeasible; return answer } } }
+    let queue = Vec.from_fn<u64>(m.rows.len()) { i => i }; let waiting: Vec<bool> = Vec.filled(m.rows.len(), true)
+    let trail: Vec<(u64, f64, f64)> = []
+    if !follow(m, f.across, mut queue, mut waiting, mut f.lo, mut f.hi, mut trail) { answer.status = .Infeasible; return answer }
+
+    // Keep the model's own limits on continuous variables: the tighter ones are only implied.
+    let known_lo = f.lo.clone(); let known_hi = f.hi.clone()
+    for j in 0..n { if !m.whole[j] { f.lo[j] = m.lo[j]; f.hi[j] = m.hi[j] } }
+    let tight = m.clone()
+    tight.lo = f.lo.clone(); tight.hi = f.hi.clone()
+    let relaxed = tight.relax(RelaxOptions { time_ms: if opt.time_ms == 0 { 0 } else { opt.time_ms / 3 + 1 }, tolerance: 0.00001 })
+    f.x = Vec.from_fn<f64>(n) { j => std.f64.min(std.f64.max(relaxed.values[j], f.lo[j]), f.hi[j]) }
+    let floor = dual_bound(m.rows, f.across, f.cost, known_lo, known_hi, m.row_lo, m.row_hi, relaxed.prices)
+    // Room for rounding in that sum.
+    floor -= 0.0000000001 * std.f64.max(1.0, floor.abs())
+    let price: Vec<f64> = Vec.from_fn<f64>(n) { j => f.cost[j] - sparse_dot(f.across, j, relaxed.prices) }
+    let start_lo = f.lo.clone(); let start_hi = f.hi.clone()
+
+    let best: Vec<f64> = []
+    let value: f64 = std.f64.INFINITY
+    let step = objective_step(f.cost, m.whole)
+    let proved = false
+    let width = std.num.max(if opt.threads == 0 { std.tasks.Tasks.width() } else { opt.threads }, 1)
+    let team = Vec.from_fn<Try>(width) { i => Try { seed: 88_172_645_463_325_252 + i * 7_919_777, size: 20 + 15 * (i % 8), cost: std.f64.INFINITY, x: [], finished: false } }
+    let quiet: u64 = 0
+    let tried: u64 = 2 * n + 1
+    let round: u64 = 0
+    while !(deadline != 0 && std.perf.now_ns() > deadline) {
+        round += 1
+        f.loose = [j for j in 0..n if m.whole[j] && f.lo[j] != f.hi[j]]
+        if f.loose.len() == 0 && best.len() > 0 && round > 1 && f.x.len() == 0 { break }
+        let fresh = value == std.f64.INFINITY
+        let cutoff = std.f64.min(value - opt.gap * std.f64.max(1.0, value.abs()), value - step * 0.9999)
+        for i in 0..width { team[i].x = []; team[i].cost = std.f64.INFINITY }
+        if fresh { std.tasks.par_for_chunks_mut(mut team.slice_mut(0, width), 1) { _, mut one => one[0].round(m, f) } } else if f.loose.len() > 0 {
+            std.tasks.par_for_chunks_mut(mut team.slice_mut(0, width), 1) { _, mut one => one[0].improve(m, f, best, cutoff) }
+        }
+        let was = value
+        let base = best.clone()
+        // Take the best result, then add every other change that still fits with it.
+        let order = Vec.from_fn<u64>(width) { i => i }
+        order.sort_by { (a: u64, b: u64) -> Ordering => if team[a].cost < team[b].cost { .Less } else if team[a].cost > team[b].cost { .Greater } else { a.cmp(b) } }
+        for i in order {
+            if team[i].x.len() == 0 { continue }
+            let x = settled(m, team[i].x)
+            if best.len() > 0 && base.len() > 0 { for j in 0..n { if x[j] == base[j] { x[j] = best[j] } } }
+            let now = total(f.cost, x)
+            if now < value && m.accepts(x.view_of(), 0.000001) { best = x; value = now }
+        }
+        for i in 0..width { team[i].size = if team[i].finished { std.num.min(team[i].size * 5 / 4 + 1, 5000) } else { std.num.max(team[i].size * 2 / 3, 8) } }
+        quiet = if value < was { 0 } else { quiet + 1 }
+        if value == std.f64.INFINITY { if quiet > 10 && deadline == 0 { break }; continue }
+
+        // Prices rule out values that can't lead to a better answer.
+        let target = std.f64.min(value - opt.gap * std.f64.max(1.0, value.abs()), value - step * 0.9999)
+        if floor >= target { proved = true; break }
+        if value < was && floor > std.f64.NEG_INFINITY {
+            for j in 0..n {
+                if !m.whole[j] || price[j].abs() < 0.000001 || start_lo[j] == start_hi[j] { continue }
+                let reach = ((target - floor) / price[j].abs() + WHOLE_TOL).floor()
+                if price[j] > 0.0 && start_lo[j].is_finite() { f.hi[j] = std.f64.min(f.hi[j], start_lo[j] + reach) }
+                if price[j] < 0.0 && start_hi[j].is_finite() { f.lo[j] = std.f64.max(f.lo[j], start_hi[j] - reach) }
+            }
+        }
+        let left: u64 = 0
+        for j in 0..n { if m.whole[j] && f.lo[j] < f.hi[j] { left += 1 } }
+        // Once enough is ruled out, the rest may be small enough to settle completely.
+        if quiet >= 2 && left * 10 < tried * 9 {
+            let lo = f.lo.clone(); let hi = f.hi.clone()
+            let all = Vec.from_fn<u64>(m.rows.len()) { i => i }; let marks: Vec<bool> = Vec.filled(m.rows.len(), true)
+            let possible = follow(m, f.across, mut all, mut marks, mut lo, mut hi, mut trail)
+            if !possible { proved = true; break }
+            for j in 0..n { if !m.whole[j] { lo[j] = start_lo[j]; hi[j] = start_hi[j] } }
+            if cut_out(m, f.cost, lo, hi) is .Some(p) {
+                if p.cells() <= TEAM_CELLS {
+                    tried = left
+                    let now = std.perf.now_ns()
+                    let ms = if deadline == 0 { 20_000u64 } else { (std.num.max(deadline, now) - now) / 2_000_000 + 1 }
+                    let got = try { Option.Some(solve_parallel_below(p.model, Options { time_ms: ms, threads: width, gap: opt.gap }, target - p.paid)?) } catch { _ => .None }
+                    if got is .Some(g) {
+                        answer.nodes += g.nodes; answer.pivots += g.pivots
+                        if g.values.len() > 0 {
+                            let x = Vec.from_fn<f64>(n) { j => lo[j] }
+                            for q in 0..p.vars.len() { x[p.vars[q]] = g.values[q] }
+                            x = settled(m, x)
+                            let now_cost = total(f.cost, x)
+                            if m.accepts(x.view_of(), 0.000001) { if now_cost < value { best = x; value = now_cost } } else { continue }
+                        }
+                        if g.status is .Optimal | .Infeasible { proved = true; break }
+                    }
+                }
+            } else { proved = true; break }
+        }
+        if deadline == 0 && quiet > 30 { break }
+    }
+    if best.len() > 0 {
+        answer.objective = m.objective_at(best.view_of())
+        answer.values = best
+        answer.status = if proved { .Optimal } else { .Feasible }
+    }
+    answer.bound = if proved { answer.objective } else { sign * floor + m.offset }
+    answer
+}

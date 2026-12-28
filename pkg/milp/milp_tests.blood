@@ -232,3 +232,54 @@ test "threads change neither the answer nor its repeatability" (seed: u64) {
         }
     }
 }
+
+/// Covering with a side budget, at a size where the exact solver still gives the truth quickly.
+fn cover_model(seed: u64, rows: u64, n: u64) -> milp.Model fails { milp.Error } {
+    let r = Rng { state: seed * 104729 + 71 }
+    for _ in 0..5u64 { let _ = r.below(7) }
+    let m = milp.Model.new()
+    let vars: Vec<milp.Var> = []
+    for j in 0..n { vars.push(if j % 7 == 0 { m.real(0.0, 2.0, (r.below(30) + 5).to_f64())? } else { m.int(0.0, 1.0 + (j % 2).to_f64(), (r.below(20) + 1).to_f64())? }) }
+    for _ in 0..rows {
+        let terms: Vec<milp.Term> = []
+        for v in vars { if r.below(5) == 0 { terms.push(v.times((r.below(3) + 1).to_f64())) } }
+        terms.push(vars[r.below(n)].times(2.0))
+        m.at_least(terms, 2.0)?
+    }
+    m.at_most(vars.map { v => v.times(1.0) }, n.to_f64() * 0.7)?
+    m
+}
+
+test "large-model methods agree with the exact solver" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        for k in 0..12u64 {
+            let m = cover_model(seed * 100 + k, 12, 30)?
+            let exact = m.solve(milp.Options {})?
+            assert exact.status == .Optimal
+            let rough = m.relax(milp.RelaxOptions {})
+            assert rough.solved
+            // Answers may break a constraint by a millionth, which can move a cost by a few times that.
+            let room: f64 = 0.0001
+            assert rough.bound <= exact.objective + room && rough.objective <= exact.objective + 0.001
+            let big = m.solve_large(milp.Options { time_ms: 1000, threads: 4 })
+            assert big.status is .Optimal | .Feasible
+            assert m.accepts(big.values.view_of(), 0.000001)
+            assert big.objective >= exact.objective - room && big.bound <= exact.objective + room
+            if big.status == .Optimal { assert std.f64.abs(big.objective - exact.objective) <= room }
+        }
+    }
+}
+
+test "a rough bound holds for maximizing and unlimited variables" {
+    provide { std.tasks.PoolTasks } {
+        let m = milp.Model.maximizing()
+        let x = m.real(0.0, std.f64.INFINITY, 3.0)?
+        let y = m.real(0.0, std.f64.INFINITY, 5.0)?
+        m.at_most([x.times(1.0)], 4.0)?
+        m.at_most([y.times(2.0)], 12.0)?
+        m.at_most([x.times(3.0), y.times(2.0)], 18.0)?
+        let r = m.relax(milp.RelaxOptions {})
+        assert r.solved && std.f64.abs(r.objective - 36.0) < 0.001
+        assert r.bound >= 36.0 - 0.000001 && r.bound < 36.01
+    }
+}

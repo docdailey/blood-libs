@@ -623,8 +623,11 @@ priv fn Search.end(s: Search, m: Model) -> Solution {
 }
 
 /// Finds the best assignment for `m` on the calling thread.
-pub fn Model.solve(m: Model, opt: Options) -> Solution fails { Error } {
-    match move m.begin(opt, 1, std.f64.INFINITY, false)? {
+pub fn Model.solve(m: Model, opt: Options) -> Solution fails { Error } { solve_below(m, opt, std.f64.INFINITY)? }
+
+/// Like `solve`, but only for answers whose cost, before the model's offset, is below `ceiling`.
+fn solve_below(m: Model, opt: Options, ceiling: f64) -> Solution fails { Error } {
+    match move m.begin(opt, 1, ceiling, false)? {
         .Done(done) => done,
         .Going(s) => {
             while s.deal(opt) {
@@ -639,9 +642,11 @@ pub fn Model.solve(m: Model, opt: Options) -> Solution fails { Error } {
 
 /// Finds the best assignment for `m` on several threads. Without a time limit the result is the
 /// same on every run with the same thread count.
-pub fn Model.solve_parallel(m: Model, opt: Options) -> Solution needs { std.tasks.Tasks } fails { Error } {
+pub fn Model.solve_parallel(m: Model, opt: Options) -> Solution needs { std.tasks.Tasks } fails { Error } { solve_parallel_below(m, opt, std.f64.INFINITY)? }
+
+fn solve_parallel_below(m: Model, opt: Options, ceiling: f64) -> Solution needs { std.tasks.Tasks } fails { Error } {
     let width = if opt.threads == 0 { std.tasks.Tasks.width() } else { opt.threads }
-    match move m.begin(opt, std.num.max<u64>(width, 1), std.f64.INFINITY, false)? {
+    match move m.begin(opt, std.num.max<u64>(width, 1), ceiling, false)? {
         .Done(done) => done,
         .Going(s) => {
             while s.deal(opt) {
