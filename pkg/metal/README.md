@@ -1,0 +1,22 @@
+# metal
+
+Runs compute shaders on Apple GPUs from Blood. macOS only. Shaders compile while the program runs, so Xcode isn't needed; the Command Line Tools are, to build the small Objective-C part.
+
+```blood
+provide { metal.Driver } {
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let kit = metal.Kit.new(g)?
+    let a = g.of([3.0f32, 4.0])?
+    dbg(kit.fold(g, .Dot, a, a, 2)?) // 25
+}
+```
+
+- **Your own shaders:** `Gpu.compile`, then `Gpu.kernel`. Buffers bind from index 0, `Pass.values` at 29, and `uint2(round, rounds)` at 30. Math follows IEEE rules unless you use `compile_fast`.
+- **Plans:** a `Plan` lists passes, copies and fills, and can repeat many times in one call. `Plan.together` lets passes overlap, with `barrier` between them.
+- **Jobs:** `Gpu.run` waits; `Gpu.start` returns a `Job` to wait for later. Both report the GPU's time.
+- **`Kit`:** sums, minimum, maximum, dot products, running totals, a stable sort, sparse and dense matrix products, and random numbers.
+
+Metal has no 64-bit floating point. `metal.join` finishes sums in 64 bits on the processor.
+
+Limits: use a `Gpu` from one thread at a time. `add_matmul` is simple, not tuned. Buffers over 4 GiB can be made, but offsets and fills only reach the first 4 GiB.

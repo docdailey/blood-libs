@@ -40,24 +40,29 @@ pub struct Scaled {
     pub base: Vec<f64>
 }
 
-/// Where the method stands: current point, where this stretch started, and one plain step on.
-pub struct Progress {
-    pub x: Vec<f64>
-    pub y: Vec<f64>
-    pub start_x: Vec<f64>
-    pub start_y: Vec<f64>
-    pub next_x: Vec<f64>
-    pub next_y: Vec<f64>
+/// What an engine is asked to do next. It keeps the current point `x`, `y`, where this stretch started,
+/// and `next`, one plain step on from the current point.
+@derive(Copy) pub enum Act {
+    /// Take a new problem and start from zero. The matrix is the same every time.
+    Load
+    /// Make `count` steps numbered from `k`, ending with `next` one plain step beyond the current point.
+    /// Unless `k` is 0, first finish the step before by blending. Report how far that last step moves.
+    Advance { k: u64, count: u64, tau: f64, sigma: f64 }
+    /// Report how far `next` is from the start of this stretch, then make it the current point and the start.
+    Restart
+    /// Copy `next` to `next_x` and `next_y`.
+    Read
 }
 
-/// Steps to make: `count` of them, numbered from `k`, ending with `next` one plain step beyond `x`.
-@derive(Copy) pub struct Stretch {
-    /// The problem changed since the last call. The matrix never does.
-    pub fresh: bool
-    pub k: u64
-    pub count: u64
-    pub tau: f64
-    pub sigma: f64
+/// What an engine reports back.
+pub struct Report {
+    /// Squared distances, for `Advance` and `Restart`.
+    pub dx: f64
+    pub dy: f64
+    /// For `Advance`: the price change times the matrix times the variable change.
+    pub cross: f64
+    pub next_x: Vec<f64>
+    pub next_y: Vec<f64>
 }
 
 /// Least work worth handing to another thread, in nonzeros.
@@ -107,12 +112,12 @@ fn dual_bound(rows: Rows, across: Rows, cost: Vec<f64>, lo: Vec<f64>, hi: Vec<f6
 /// Solves the model without its whole-number rules. Meant for models too large for `solve`.
 pub fn Model.relax(m: Model, opt: RelaxOptions) -> Relaxed needs { std.tasks.Tasks } {
     let cores = Cores.new()
-    m.relax_on(opt, false) { (s: Scaled, mut p: Progress, go: Stretch) -> () => cores.advance(s, mut p, go) }
+    m.relax_on(opt, false) { (s: Scaled, mut r: Report, act: Act) -> () => cores.act(s, mut r, act) }
 }
 
 /// Like `relax`, with the inner loop run by `engine`, such as one on a GPU. `rough`: it calculates in
 /// 32 bits, so accuracy is built up in rounds.
-pub fn Model.relax_on(m: Model, opt: RelaxOptions, rough: bool, engine: |Scaled, mut Progress, Stretch| -> () from { engine }) -> Relaxed {
+pub fn Model.relax_on(m: Model, opt: RelaxOptions, rough: bool, engine: |Scaled, mut Report, Act| -> () from { engine }) -> Relaxed {
     let n = m.lo.len(); let rows = m.rows.len()
     let deadline = if opt.time_ms == 0 { 0u64 } else { std.perf.now_ns() + opt.time_ms * 1_000_000 }
     let cost = m.cost.map { c => if m.maximize { -c } else { c } }
@@ -178,10 +183,10 @@ pub fn Model.relax_on(m: Model, opt: RelaxOptions, rough: bool, engine: |Scaled,
         s.row_lo = Vec.from_fn<f64>(rows) { i => (m.row_lo[i] - ax[i]) * left[i] * up_x }
         s.row_hi = Vec.from_fn<f64>(rows) { i => (m.row_hi[i] - ax[i]) * left[i] * up_x }
         s.base = Vec.from_fn<f64>(rows) { i => done_y[i] / left[i] * up_y }
-        let fresh = true
 
-        let zero_x: Vec<f64> = Vec.filled(n, 0.0); let zero_y: Vec<f64> = Vec.filled(rows, 0.0)
-        let p = Progress { x: zero_x.clone(), y: zero_y.clone(), start_x: zero_x.clone(), start_y: zero_y.clone(), next_x: zero_x, next_y: zero_y }
+        let p = Report { dx: 0.0, dy: 0.0, cross: 0.0, next_x: Vec.filled(n, 0.0), next_y: Vec.filled(rows, 0.0) }
+        engine(s, mut p, .Load)
+        let since: u64 = 0
         let drift: f64 = 0.0
         let k: u64 = 0
         let first: f64 = std.f64.INFINITY; let previous: f64 = std.f64.INFINITY
@@ -192,27 +197,21 @@ pub fn Model.relax_on(m: Model, opt: RelaxOptions, rough: bool, engine: |Scaled,
             let tau = step / weight; let sigma = step * weight
             // The first step of a stretch is measured on its own, to judge later progress by.
             let count = if k == 0 { 1u64 } else { std.num.min(CHECK_EVERY, opt.iterations - total) }
-            engine(s, mut p, Stretch { fresh, k, count, tau, sigma })
-            fresh = false
+            engine(s, mut p, .Advance { k, count, tau, sigma })
             total += count
+            since += count
             k += count - 1
-
             // How far one step still moves the point, in the method's own norm.
-            let dx: f64 = 0.0; let dy: f64 = 0.0; let cross: f64 = 0.0
-            for j in 0..n { let d = p.x[j] - p.next_x[j]; dx += d * d }
-            for i in 0..rows {
-                let d = p.y[i] - p.next_y[i]
-                dy += d * d
-                let ad: f64 = 0.0
-                for q in s.a.start[i]..s.a.start[i + 1] { let j = s.a.idx[q]; ad += s.a.val[q] * (p.x[j] - p.next_x[j]) }
-                cross += d * ad
-            }
-            let moved = std.f64.max(dx / tau + 2.0 * cross + dy / sigma, 0.0).sqrt()
+            let moved = std.f64.max(p.dx / tau + 2.0 * p.cross + p.dy / sigma, 0.0).sqrt()
             let restart = false
             if k == 0 { first = moved } else { restart = moved <= 0.2 * first || (moved <= 0.5 * first && moved > previous) || k.to_f64() >= 0.36 * total.to_f64() }
             previous = moved
 
-            if count > 1 || total >= opt.iterations {
+            // The exact check is slow next to a GPU's steps, so do it less often there.
+            let late = deadline != 0 && std.perf.now_ns() > deadline
+            if (count > 1 && since >= if rough { 512u64 } else { CHECK_EVERY }) || late || total >= opt.iterations {
+                since = 0
+                engine(s, mut p, .Read)
                 let x = Vec.from_fn<f64>(n) { j => std.f64.min(std.f64.max(done_x[j] + p.next_x[j] * right[j] / up_x, m.lo[j]), m.hi[j]) }
                 let y = Vec.from_fn<f64>(rows) { i =>
                     let sum = done_y[i] + p.next_y[i] * left[i] / up_y
@@ -220,22 +219,21 @@ pub fn Model.relax_on(m: Model, opt: RelaxOptions, rough: bool, engine: |Scaled,
                     if (sum > 0.0 && !m.row_lo[i].is_finite()) || (sum < 0.0 && !m.row_hi[i].is_finite()) { 0.0 } else { sum }
                 }
                 let off: f64 = 0.0; let dual: f64 = 0.0; let primal: f64 = 0.0; let wrong: f64 = 0.0
+                let at = times(m.rows, x); let pull = times(across, y)
                 for i in 0..rows {
-                    let ax = sparse_dot(m.rows, i, x)
-                    let miss = std.f64.max(std.f64.max(m.row_lo[i] - ax, ax - m.row_hi[i]), 0.0)
+                    let miss = std.f64.max(std.f64.max(m.row_lo[i] - at[i], at[i] - m.row_hi[i]), 0.0)
                     off += miss * miss
                     dual += if y[i] > 0.0 { y[i] * m.row_lo[i] } else if y[i] < 0.0 { y[i] * m.row_hi[i] } else { 0.0 }
                 }
                 for j in 0..n {
                     primal += cost[j] * x[j]
-                    let d = cost[j] - sparse_dot(across, j, y)
+                    let d = cost[j] - pull[j]
                     let end = if d > 0.0 { m.lo[j] } else { m.hi[j] }
                     if end.is_finite() { dual += d * end } else { wrong += d * d }
                 }
                 let gap = (primal - dual).abs() / (1.0 + primal.abs() + dual.abs())
                 let off_x = off.sqrt() / (1.0 + true_rhs); let off_y = wrong.sqrt() / (1.0 + true_cost)
                 let error = std.f64.max(gap, std.f64.max(off_x, off_y))
-                let late = deadline != 0 && std.perf.now_ns() > deadline
                 if entry == std.f64.INFINITY { entry = error }
                 stuck = if error < 0.9 * lowest { 0 } else { stuck + 1 }
                 lowest = std.f64.min(lowest, error)
@@ -247,19 +245,15 @@ pub fn Model.relax_on(m: Model, opt: RelaxOptions, rough: bool, engine: |Scaled,
                 if error <= opt.tolerance { result.solved = true; over = true; break }
                 if late { over = true; break }
                 // In 32 bits a round can only gain a few digits: then magnify what is left.
-                if rough && result.error < 0.01 && ((lowest < 0.02 * entry && lowest < 0.0001) || stuck > 40) {
+                if rough && result.error < 0.01 && ((lowest < 0.02 * entry && lowest < 0.0001) || stuck > 8) {
                     zoom_x = std.f64.min(zoom_x_for(up_x, off_x, gap), up_x * 10000.0)
                     zoom_y = std.f64.min(zoom_x_for(up_y, off_y, gap), up_y * 10000.0)
                     break
                 }
             }
             if restart {
-                let dx: f64 = 0.0; let dy: f64 = 0.0
-                for j in 0..n { let d = p.next_x[j] - p.start_x[j]; dx += d * d }
-                for i in 0..rows { let d = p.next_y[i] - p.start_y[i]; dy += d * d }
-                dx = dx.sqrt(); dy = dy.sqrt()
-                p.x = p.next_x.clone(); p.start_x = p.next_x.clone()
-                p.y = p.next_y.clone(); p.start_y = p.next_y.clone()
+                engine(s, mut p, .Restart)
+                let dx = p.dx.sqrt(); let dy = p.dy.sqrt()
                 if dx > 0.0000000001 && dy > 0.0000000001 {
                     let e = std.f64.ln(weight * dx / dy)
                     drift += e
@@ -268,9 +262,6 @@ pub fn Model.relax_on(m: Model, opt: RelaxOptions, rough: bool, engine: |Scaled,
                 k = 0
                 continue
             }
-            let keep = (k + 1).to_f64() / (k + 2).to_f64()
-            for j in 0..n { p.x[j] = keep * (2.0 * p.next_x[j] - p.x[j]) + (1.0 - keep) * p.start_x[j] }
-            for i in 0..rows { p.y[i] = keep * (2.0 * p.next_y[i] - p.y[i]) + (1.0 - keep) * p.start_y[i] }
             k += 1
         }
         done_x = round_x; done_y = round_y
@@ -293,6 +284,8 @@ fn sparse_dot(r: Rows, i: u64, x: Vec<f64>) -> f64 {
     sum
 }
 
+priv fn times(r: Rows, x: Vec<f64>) -> Vec<f64> { Vec.from_fn<f64>(r.len()) { i => sparse_dot(r, i, x) } }
+
 priv fn length(v: Vec<f64>) -> f64 {
     let sum: f64 = 0.0
     for x in v { sum += x * x }
@@ -308,34 +301,54 @@ pub struct Cores { priv cols: Vec<Col>, priv lines: Vec<Line> }
 
 pub fn Cores.new() -> Cores { Cores { cols: [], lines: [] } }
 
-pub fn Cores.advance(mut e: Cores, s: Scaled, mut p: Progress, go: Stretch) needs { std.tasks.Tasks } {
-    let k = go.k; let count = go.count; let tau = go.tau; let sigma = go.sigma
-    if go.fresh {
-        e.cols = Vec.from_fn<Col>(s.cost.len()) { j => Col { bar: 0.0, x: 0.0, next: 0.0, start: 0.0, lo: s.lo[j], hi: s.hi[j], cost: s.cost[j] } }
-        e.lines = Vec.from_fn<Line>(s.base.len()) { i => Line { y: 0.0, next: 0.0, start: 0.0, lo: s.row_lo[i], hi: s.row_hi[i], base: s.base[i] } }
+pub fn Cores.act(mut e: Cores, s: Scaled, mut p: Report, act: Act) needs { std.tasks.Tasks } {
+    let n = s.cost.len(); let rows = s.base.len()
+    match act {
+        .Load => {
+            e.cols = Vec.from_fn<Col>(n) { j => Col { bar: 0.0, x: 0.0, next: 0.0, start: 0.0, lo: s.lo[j], hi: s.hi[j], cost: s.cost[j] } }
+            e.lines = Vec.from_fn<Line>(rows) { i => Line { y: 0.0, next: 0.0, start: 0.0, lo: s.row_lo[i], hi: s.row_hi[i], base: s.base[i] } }
+        },
+        .Advance { k, count, tau, sigma } => {
+            let parts = std.num.clamp(s.a.idx.len() / CHUNK_WORK, 1, std.tasks.Tasks.width() * 2)
+            let wide = n / parts + 1; let tall = rows / parts + 1
+            let cols = std.mem.take(mut e.cols); let lines = std.mem.take(mut e.lines)
+            for q in 0..count {
+                // Each step first blends in the one before: the price side at the end of its pass, except
+                // for the last, which waits until it's clear whether to restart instead.
+                let at = k + q
+                let keep = (at + 1).to_f64() / (at + 2).to_f64()
+                let old = at.to_f64() / (at + 1).to_f64()
+                let last = q + 1 == count
+                if q == 0 && at > 0 { for i in 0..rows { let r = lines[i]; r.y = old * (2.0 * r.next - r.y) + (1.0 - old) * r.start; lines[i] = r } }
+                if parts == 1 {
+                    col_pass(mut cols.slice_mut(0, n), 0, s.t, lines, tau, old, at > 0)
+                    row_pass(mut lines.slice_mut(0, rows), 0, s.a, cols, sigma, keep, !last)
+                } else {
+                    std.tasks.par_for_chunks_mut(mut cols.slice_mut(0, n), wide) { c, mut some => col_pass(mut some, c * wide, s.t, lines, tau, old, at > 0) }
+                    std.tasks.par_for_chunks_mut(mut lines.slice_mut(0, rows), tall) { c, mut some => row_pass(mut some, c * tall, s.a, cols, sigma, keep, !last) }
+                }
+            }
+            p.dx = 0.0; p.dy = 0.0; p.cross = 0.0
+            for c in cols { p.dx += (c.x - c.next) * (c.x - c.next) }
+            for i in 0..rows {
+                let d = lines[i].y - lines[i].next
+                p.dy += d * d
+                let ad: f64 = 0.0
+                for q in s.a.start[i]..s.a.start[i + 1] { let c = cols[s.a.idx[q]]; ad += s.a.val[q] * (c.x - c.next) }
+                p.cross += d * ad
+            }
+            e.cols = move cols; e.lines = move lines
+        },
+        .Restart => {
+            p.dx = 0.0; p.dy = 0.0
+            for j in 0..n { let c = e.cols[j]; p.dx += (c.next - c.start) * (c.next - c.start); c.x = c.next; c.start = c.next; e.cols[j] = c }
+            for i in 0..rows { let r = e.lines[i]; p.dy += (r.next - r.start) * (r.next - r.start); r.y = r.next; r.start = r.next; e.lines[i] = r }
+        },
+        .Read => {
+            for j in 0..n { p.next_x[j] = e.cols[j].next }
+            for i in 0..rows { p.next_y[i] = e.lines[i].next }
+        },
     }
-    let n = e.cols.len(); let rows = e.lines.len()
-    for j in 0..n { let c = e.cols[j]; c.x = p.x[j]; c.start = p.start_x[j]; e.cols[j] = c }
-    for i in 0..rows { let r = e.lines[i]; r.y = p.y[i]; r.start = p.start_y[i]; e.lines[i] = r }
-    let parts = std.num.clamp(s.a.idx.len() / CHUNK_WORK, 1, std.tasks.Tasks.width() * 2)
-    let wide = n / parts + 1; let tall = rows / parts + 1
-    let cols = std.mem.take(mut e.cols); let lines = std.mem.take(mut e.lines)
-    for q in 0..count {
-        let keep = (k + q + 1).to_f64() / (k + q + 2).to_f64()
-        let last = q + 1 == count
-        // Blending happens on the way into the next step, so each step is two passes.
-        let old = if q == 0 { 1.0 } else { (k + q).to_f64() / (k + q + 1).to_f64() }
-        if parts == 1 {
-            col_pass(mut cols.slice_mut(0, n), 0, s.t, lines, tau, old, q > 0)
-            row_pass(mut lines.slice_mut(0, rows), 0, s.a, cols, sigma, keep, !last)
-        } else {
-            std.tasks.par_for_chunks_mut(mut cols.slice_mut(0, n), wide) { c, mut some => col_pass(mut some, c * wide, s.t, lines, tau, old, q > 0) }
-            std.tasks.par_for_chunks_mut(mut lines.slice_mut(0, rows), tall) { c, mut some => row_pass(mut some, c * tall, s.a, cols, sigma, keep, !last) }
-        }
-    }
-    for j in 0..n { p.x[j] = cols[j].x; p.next_x[j] = cols[j].next }
-    for i in 0..rows { p.y[i] = lines[i].y; p.next_y[i] = lines[i].next }
-    e.cols = move cols; e.lines = move lines
 }
 
 priv fn col_pass(mut some: [Col], from: u64, t: Rows, lines: Vec<Line>, tau: f64, keep: f64, blend: bool) {

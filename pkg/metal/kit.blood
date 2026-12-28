@@ -1,0 +1,183 @@
+/// Common operations, ready made. Those named `add_*` go into a plan with other passes; the rest run at once.
+namespace metal
+
+priv const SOURCE: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+constant uint BLOCK = 256;
+
+// One partial result per block of 1024; the processor finishes in 64 bits.
+#define FOLD(NAME, T, START, EXPR, JOIN) \
+kernel void NAME(device const T *a [[buffer(0)]], device const T *b [[buffer(1)]], device T *out [[buffer(2)]], constant uint *v [[buffer(29)]], \
+    uint g [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], threadgroup T *part [[threadgroup(0)]], uint groups [[simdgroups_per_threadgroup]]) { \
+    T s = START; \
+    for (uint q = 0; q < 4; q++) { uint i = g * 1024 + t + q * 256; if (i < v[0]) { T x = EXPR; s = JOIN(s, x); } } \
+    s = simd_##JOIN(s); \
+    if (lane == 0) part[sg] = s; \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    if (t == 0) { T all = START; for (uint q = 0; q < groups; q++) all = JOIN(all, part[q]); out[g] = all; } \
+}
+template <typename T> T sum(T a, T b) { return a + b; }
+FOLD(fold_sum, float, 0.0f, a[i], sum)
+FOLD(fold_dot, float, 0.0f, a[i] * b[i], sum)
+FOLD(fold_gap, float, 0.0f, (a[i] - b[i]) * (a[i] - b[i]), sum)
+FOLD(fold_min, float, INFINITY, a[i], min)
+FOLD(fold_max, float, -INFINITY, a[i], max)
+
+kernel void axpby(device const float *x [[buffer(0)]], device float *y [[buffer(1)]], constant float *v [[buffer(29)]], uint i [[thread_position_in_grid]]) { y[i] = v[0] * x[i] + v[1] * y[i]; }
+
+kernel void spmv(device const uint *from [[buffer(0)]], device const uint *idx [[buffer(1)]], device const float *val [[buffer(2)]],
+                 device const float *x [[buffer(3)]], device float *y [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    float s = 0; for (uint q = from[i]; q < from[i + 1]; q++) s += val[q] * x[idx[q]]; y[i] = s;
+}
+
+// c = a * b, with a: rows x inner and b: inner x cols, stored by rows.
+kernel void matmul(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *c [[buffer(2)]], constant uint *v [[buffer(29)]], uint2 at [[thread_position_in_grid]]) {
+    float s = 0; for (uint k = 0; k < v[0]; k++) s += a[at.y * v[0] + k] * b[k * v[1] + at.x]; c[at.y * v[1] + at.x] = s;
+}
+
+// Running totals: total each block, total those (recursively), then spread the totals back.
+kernel void scan_up(device const uint *a [[buffer(0)]], device uint *up [[buffer(1)]], constant uint *v [[buffer(29)]], uint g [[thread_position_in_grid]]) {
+    uint s = 0; for (uint i = g * BLOCK; i < min((g + 1) * BLOCK, v[0]); i++) s += a[i]; up[g] = s;
+}
+kernel void scan_down(device uint *a [[buffer(0)]], device const uint *up [[buffer(1)]], constant uint *v [[buffer(29)]], uint g [[thread_position_in_grid]]) {
+    uint s = v[1] ? up[g] : 0; for (uint i = g * BLOCK; i < min((g + 1) * BLOCK, v[0]); i++) { uint x = a[i]; a[i] = s; s += x; }
+}
+
+// Sorting, 4 bits at a time: count each block's digits, total the counts, move every entry to its place.
+kernel void digit_count(device const uint *key [[buffer(0)]], device uint *count [[buffer(1)]], constant uint *v [[buffer(29)]], uint g [[thread_position_in_grid]]) {
+    uint c[16] = {0}; for (uint i = g * BLOCK; i < min((g + 1) * BLOCK, v[0]); i++) c[(key[i] >> v[1]) & 15]++;
+    for (uint d = 0; d < 16; d++) count[d * v[2] + g] = c[d];
+}
+kernel void digit_move(device const uint *key [[buffer(0)]], device const uint *item [[buffer(1)]], device const uint *count [[buffer(2)]], device uint *key2 [[buffer(3)]], device uint *item2 [[buffer(4)]], constant uint *v [[buffer(29)]], uint g [[thread_position_in_grid]]) {
+    uint c[16]; for (uint d = 0; d < 16; d++) c[d] = count[d * v[2] + g];
+    for (uint i = g * BLOCK; i < min((g + 1) * BLOCK, v[0]); i++) { uint to = c[(key[i] >> v[1]) & 15]++; key2[to] = key[i]; item2[to] = item[i]; }
+}
+
+// A well-mixed number for each (seed, round, position); after PCG3D by Jarzynski and Olano.
+kernel void random(device float *out [[buffer(0)]], constant uint *v [[buffer(29)]], constant uint2 &at [[buffer(30)]], uint i [[thread_position_in_grid]]) {
+    uint3 s = uint3(i, v[0], at.x) * 1664525u + 1013904223u;
+    s.x += s.y * s.z; s.y += s.z * s.x; s.z += s.x * s.y; s ^= s >> 16u; s.x += s.y * s.z; s.y += s.z * s.x; s.z += s.x * s.y;
+    out[i] = float(s.x >> 8) * 0x1p-24f;
+}
+"#
+
+/// Ready-made kernels on one GPU.
+pub struct Kit {
+    priv sum: Kernel, priv dot: Kernel, priv gap: Kernel, priv min: Kernel, priv max: Kernel
+    priv axpby: Kernel, priv spmv: Kernel, priv matmul: Kernel
+    priv scan_up: Kernel, priv scan_down: Kernel, priv digit_count: Kernel, priv digit_move: Kernel, priv random: Kernel
+}
+
+pub fn Kit.new(g: Gpu) -> Kit needs { Driver } fails { Error } {
+    g.compile(SOURCE)?
+    Kit {
+        sum: g.kernel("fold_sum")?, dot: g.kernel("fold_dot")?, gap: g.kernel("fold_gap")?, min: g.kernel("fold_min")?, max: g.kernel("fold_max")?
+        axpby: g.kernel("axpby")?, spmv: g.kernel("spmv")?, matmul: g.kernel("matmul")?
+        scan_up: g.kernel("scan_up")?, scan_down: g.kernel("scan_down")?, digit_count: g.kernel("digit_count")?, digit_move: g.kernel("digit_move")?, random: g.kernel("random")?
+    }
+}
+
+/// What a fold works out from `f32` numbers `a` and, for the last two, `b`.
+@derive(Copy, Eq, Show) pub enum Fold {
+    Sum
+    Min
+    Max
+    /// The sum of `a * b`.
+    Dot
+    /// The sum of `(a - b)` squared.
+    Gap
+}
+
+/// How many partial results a fold over `n` numbers leaves.
+pub fn parts_of(n: u64) -> u64 { (n + 1023) / 1024 }
+
+/// Adds a fold over the first `n` numbers. It leaves `parts_of(n)` partial results in `out`; pass them to `join`.
+pub fn Kit.add_fold(k: Kit, mut p: Plan, how: Fold, a: Buffer, b: Buffer, n: u64, out: Buffer) {
+    let kernel = match how { .Sum => k.sum, .Min => k.min, .Max => k.max, .Dot => k.dot, .Gap => k.gap }
+    p.pass(Pass { kernel, threads: Grid { x: parts_of(n) * 256 }, group: Grid { x: 256 }, buffers: [a, b, out], values: [n.to_u32()], local: [1024] })
+}
+
+/// Finishes a fold from its partial results, in 64 bits.
+pub fn join(how: Fold, parts: Vec<f32>) -> f64 {
+    let all: f64 = match how { .Min => std.f64.INFINITY, .Max => std.f64.NEG_INFINITY, _ => 0.0 }
+    for x in parts {
+        let v = x.to_f64()
+        all = match how { .Min => std.f64.min(all, v), .Max => std.f64.max(all, v), _ => all + v }
+    }
+    all
+}
+
+/// Folds the first `n` numbers now. `b` is only read by `Dot` and `Gap`; pass `a` again otherwise.
+pub fn Kit.fold(k: Kit, g: Gpu, how: Fold, a: Buffer, b: Buffer, n: u64) -> f64 needs { Driver } fails { Error } {
+    if a.bytes / 4 < n || b.bytes / 4 < n { fail .BadBuffer }
+    let out = g.buffer(parts_of(n))?
+    defer g.free(out)
+    let p = Plan.new()
+    k.add_fold(mut p, how, a, b, n, out)
+    let _ = g.run(p, 1)?
+    join(how, g.read(out, 0, parts_of(n))?)
+}
+
+/// Adds `y = s * x + t * y` over `n` numbers.
+pub fn Kit.add_axpby(k: Kit, mut p: Plan, s: f32, x: Buffer, t: f32, y: Buffer, n: u64) { p.add_with(k.axpby, n, [x, y], [s.to_bits(), t.to_bits()]) }
+
+/// A sparse matrix by rows: row `i` is entries `from[i]..from[i + 1]` of `idx` (columns) and `val`.
+@derive(Copy) pub struct Sparse { pub rows: u64, pub from: Buffer, pub idx: Buffer, pub val: Buffer }
+
+pub fn Gpu.sparse(g: Gpu, from: [u32], idx: [u32], val: [f32]) -> Sparse needs { Driver } fails { Error } {
+    if from.len() == 0 || idx.len() != val.len() { fail .BadBuffer }
+    Sparse { rows: from.len() - 1, from: g.of_u32(from)?, idx: g.of_u32(idx)?, val: g.of(val)? }
+}
+
+/// Adds `y = m * x`.
+pub fn Kit.add_spmv(k: Kit, mut p: Plan, m: Sparse, x: Buffer, y: Buffer) { p.add(k.spmv, m.rows, [m.from, m.idx, m.val, x, y]) }
+
+/// Adds `c = a * b` for dense matrices stored by rows: `a` is `rows x inner`, `b` is `inner x cols`.
+pub fn Kit.add_matmul(k: Kit, mut p: Plan, a: Buffer, b: Buffer, c: Buffer, rows: u64, inner: u64, cols: u64) {
+    p.pass(Pass { kernel: k.matmul, threads: Grid { x: cols, y: rows }, buffers: [a, b, c], values: [inner.to_u32(), cols.to_u32()] })
+}
+
+/// Fills `n` numbers with random values from 0 up to 1. The same seed gives the same numbers.
+pub fn Kit.add_random(k: Kit, mut p: Plan, out: Buffer, n: u64, seed: u32) { p.add_with(k.random, n, [out], [seed]) }
+
+/// Room that scans and sorts of up to `n` numbers need while they run.
+pub struct Scratch { priv n: u64, priv levels: Vec<Buffer>, priv counts: Buffer, priv key: Buffer, priv item: Buffer }
+
+pub fn Kit.scratch(k: Kit, g: Gpu, n: u64) -> Scratch needs { Driver } fails { Error } {
+    let _ = k
+    let blocks = (n + 255) / 256
+    let levels: Vec<Buffer> = []
+    // Sorting totals 16 counts per block, which can be more numbers than the `n` themselves.
+    let size = std.num.max(n, blocks * 16)
+    while size > 256 { size = (size + 255) / 256; levels.push(g.hidden(size)?) }
+    Scratch { n, levels, counts: g.hidden(blocks * 16)?, key: g.hidden(n)?, item: g.hidden(n)? }
+}
+
+pub fn Gpu.free_scratch(g: Gpu, s: Scratch) needs { Driver } { for b in s.levels { g.free(b) }; g.free(s.counts); g.free(s.key); g.free(s.item) }
+
+/// Adds running totals: each `u32` becomes the sum of those before it. `n` is at most what `s` was made for.
+pub fn Kit.add_scan(k: Kit, mut p: Plan, a: Buffer, n: u64, s: Scratch) requires n <= s.n || n <= (s.n + 255) / 256 * 16 { k.scan_level(mut p, a, n, s, 0) }
+
+priv fn Kit.scan_level(k: Kit, mut p: Plan, a: Buffer, n: u64, s: Scratch, level: u64) {
+    let blocks = (n + 255) / 256
+    if blocks <= 1 { p.add_with(k.scan_down, blocks, [a, a], [n.to_u32(), 0]); return () }
+    let up = s.levels[level]
+    p.add_with(k.scan_up, blocks, [a, up], [n.to_u32()])
+    k.scan_level(mut p, up, blocks, s, level + 1)
+    p.add_with(k.scan_down, blocks, [a, up], [n.to_u32(), 1])
+}
+
+/// Adds a sort of `n` `u32` keys, smallest first, carrying `item` along. Equal keys keep their order.
+pub fn Kit.add_sort(k: Kit, mut p: Plan, key: Buffer, item: Buffer, n: u64, s: Scratch) requires n <= s.n {
+    let blocks = (n + 255) / 256
+    for digit in 0..8u32 {
+        let flip = digit % 2 == 1
+        let k1 = if flip { s.key } else { key }; let i1 = if flip { s.item } else { item }
+        let k2 = if flip { key } else { s.key }; let i2 = if flip { item } else { s.item }
+        let v: Vec<u32> = [n.to_u32(), digit * 4, blocks.to_u32()]
+        p.add_with(k.digit_count, blocks, [k1, s.counts], v)
+        k.scan_level(mut p, s.counts, blocks * 16, s, 0)
+        p.add_with(k.digit_move, blocks, [k1, i1, s.counts, k2, i2], v)
+    }
+}

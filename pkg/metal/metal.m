@@ -1,4 +1,5 @@
-// The Objective-C half of `metal`: one device, its kernels and buffers, addressed by number.
+// The Objective-C half of `metal`: one device with its kernels, buffers and jobs, addressed by number.
+// Nothing here is reached with an unchecked number: every call validates what Blood passes in.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <stdint.h>
@@ -7,101 +8,250 @@
 @interface BloodMetal : NSObject
 @property id<MTLDevice> device;
 @property id<MTLCommandQueue> queue;
-@property id<MTLLibrary> library;
+@property NSMutableArray<id<MTLLibrary>> *libraries;
 @property NSMutableArray<id<MTLComputePipelineState>> *kernels;
-@property NSMutableArray<id<MTLBuffer>> *buffers;
+@property NSMutableArray *buffers; // NSNull once freed
+@property NSMutableIndexSet *spare;
+@property NSString *why;
 @end
 @implementation BloodMetal
 @end
+@interface BloodJob : NSObject
+@property NSMutableArray<id<MTLCommandBuffer>> *parts;
+@end
+@implementation BloodJob
+@end
 
-static void say(char *out, size_t room, NSString *text) {
-    if (room == 0) return;
-    const char *s = text.UTF8String;
-    size_t n = strlen(s);
-    if (n > room - 1) n = room - 1;
-    memcpy(out, s, n);
-    out[n] = 0;
+#define ME BloodMetal *m = (__bridge BloodMetal *)(void *)h
+enum { MAX_BUFFERS = 29, AT_VALUES = 29, AT_ROUND = 30 };
+enum { OP_RUN = 0, OP_BARRIER = 1, OP_COPY = 2, OP_FILL = 3, OP_INDIRECT = 4 };
+
+static uint64_t say(uint8_t *out, size_t room, NSString *text) {
+    NSData *d = [text ?: @"" dataUsingEncoding:NSUTF8StringEncoding];
+    size_t n = MIN(d.length, room);
+    if (n) memcpy(out, d.bytes, n);
+    return n;
 }
+static NSString *str(const uint8_t *s, size_t n) { return [[NSString alloc] initWithBytes:s length:n encoding:NSUTF8StringEncoding] ?: @""; }
+static id<MTLBuffer> buf(BloodMetal *m, uint64_t b) {
+    if (b >= m.buffers.count) return nil;
+    id x = m.buffers[b];
+    return x == NSNull.null ? nil : x;
+}
+static int fits(id<MTLBuffer> b, uint64_t at, uint64_t bytes) { return b && at <= b.length && bytes <= b.length - at; }
 
-// Returns 0 and writes the reason to `why` on failure.
-uint64_t blood_metal_open(const uint8_t *source, size_t len, uint8_t *why, size_t room) {
+uint64_t blood_metal_open(void) {
     @autoreleasepool {
+        id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+        if (!d) return 0;
         BloodMetal *m = [BloodMetal new];
-        m.device = MTLCreateSystemDefaultDevice();
-        if (!m.device) { say((char *)why, room, @"no Metal device"); return 0; }
-        NSString *text = [[NSString alloc] initWithBytes:source length:len encoding:NSUTF8StringEncoding];
-        NSError *error = nil;
-        m.library = [m.device newLibraryWithSource:text ?: @"" options:nil error:&error];
-        if (!m.library) { say((char *)why, room, error.localizedDescription ?: @"shader didn't compile"); return 0; }
-        m.queue = [m.device newCommandQueue];
-        m.kernels = [NSMutableArray new];
-        m.buffers = [NSMutableArray new];
+        m.device = d; m.queue = [d newCommandQueue];
+        m.libraries = [NSMutableArray new]; m.kernels = [NSMutableArray new]; m.buffers = [NSMutableArray new];
+        m.spare = [NSMutableIndexSet new]; m.why = @"";
         return (uint64_t)CFBridgingRetain(m);
     }
 }
-
 void blood_metal_close(uint64_t h) { if (h) CFRelease((CFTypeRef)h); }
+uint64_t blood_metal_why(uint64_t h, uint8_t *out, size_t room) { ME; return say(out, room, m.why); }
 
-int64_t blood_metal_kernel(uint64_t h, const uint8_t *name, size_t len) {
-    @autoreleasepool {
-        BloodMetal *m = (__bridge BloodMetal *)(void *)h;
-        id<MTLFunction> f = [m.library newFunctionWithName:[[NSString alloc] initWithBytes:name length:len encoding:NSUTF8StringEncoding]];
-        if (!f) return -1;
-        id<MTLComputePipelineState> p = [m.device newComputePipelineStateWithFunction:f error:nil];
-        if (!p) return -1;
-        [m.kernels addObject:p];
-        return (int64_t)m.kernels.count - 1;
+// `what`: 0 name (written to `out`), 1 suggested working memory, 2 largest buffer, 3 shared memory?, 4 threadgroup memory,
+// 5 memory in use now.
+uint64_t blood_metal_info(uint64_t h, uint32_t what, uint8_t *out, size_t room) {
+    ME;
+    switch (what) {
+        case 0: return say(out, room, m.device.name);
+        case 1: return m.device.recommendedMaxWorkingSetSize;
+        case 2: return m.device.maxBufferLength;
+        case 3: return m.device.hasUnifiedMemory;
+        case 4: return m.device.maxThreadgroupMemoryLength;
+        case 5: return m.device.currentAllocatedSize;
     }
-}
-
-int64_t blood_metal_buffer(uint64_t h, uint64_t bytes) {
-    @autoreleasepool {
-        BloodMetal *m = (__bridge BloodMetal *)(void *)h;
-        id<MTLBuffer> b = [m.device newBufferWithLength:bytes ? bytes : 16 options:MTLResourceStorageModeShared];
-        if (!b) return -1;
-        [m.buffers addObject:b];
-        return (int64_t)m.buffers.count - 1;
-    }
-}
-
-static int64_t copy(uint64_t h, uint64_t buffer, void *outside, uint64_t bytes, int in) {
-    BloodMetal *m = (__bridge BloodMetal *)(void *)h;
-    if (buffer >= m.buffers.count || bytes > m.buffers[buffer].length) return -1;
-    if (bytes) { if (in) memcpy(m.buffers[buffer].contents, outside, bytes); else memcpy(outside, m.buffers[buffer].contents, bytes); }
     return 0;
 }
-int64_t blood_metal_write_f32(uint64_t h, uint64_t b, const float *v, size_t n) { return copy(h, b, (void *)v, n * 4, 1); }
-int64_t blood_metal_write_u32(uint64_t h, uint64_t b, const uint32_t *v, size_t n) { return copy(h, b, (void *)v, n * 4, 1); }
-int64_t blood_metal_read_f32(uint64_t h, uint64_t b, float *v, size_t n) { return copy(h, b, v, n * 4, 0); }
 
-// `plan` lists passes one after another: kernel, threads, buffer count, then the buffers, bound from 0.
-// The whole list runs `rounds` times in order; shaders see {round, rounds} at buffer index 30.
-int64_t blood_metal_run(uint64_t h, const uint32_t *plan, size_t len, uint32_t rounds) {
+int64_t blood_metal_compile(uint64_t h, const uint8_t *source, size_t len, uint32_t fast) {
     @autoreleasepool {
-        BloodMetal *m = (__bridge BloodMetal *)(void *)h;
-        // Check it all first, so nothing half-runs.
-        for (size_t i = 0; i < len;) {
-            if (i + 3 > len || plan[i] >= m.kernels.count || plan[i + 2] > 30 || i + 3 + plan[i + 2] > len) return -1;
-            for (uint32_t q = 0; q < plan[i + 2]; q++) if (plan[i + 3 + q] >= m.buffers.count) return -1;
-            i += 3 + plan[i + 2];
+        ME;
+        MTLCompileOptions *o = [MTLCompileOptions new];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        o.fastMathEnabled = fast != 0;
+#pragma clang diagnostic pop
+        NSError *e = nil;
+        id<MTLLibrary> l = [m.device newLibraryWithSource:str(source, len) options:o error:&e];
+        if (!l) { m.why = e.localizedDescription ?: @"the shader didn't compile"; return -1; }
+        [m.libraries addObject:l];
+        return (int64_t)m.libraries.count - 1;
+    }
+}
+
+// `constants`: pairs of function-constant index and 32-bit value.
+int64_t blood_metal_kernel(uint64_t h, const uint8_t *name, size_t len, const uint32_t *constants, size_t count) {
+    @autoreleasepool {
+        ME;
+        NSString *s = str(name, len);
+        for (id<MTLLibrary> l in m.libraries.reverseObjectEnumerator) {
+            if (![l.functionNames containsObject:s]) continue;
+            MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+            for (size_t i = 0; i + 1 < count; i += 2) [v setConstantValue:&constants[i + 1] type:MTLDataTypeUInt atIndex:constants[i]];
+            NSError *e = nil;
+            id<MTLFunction> f = [l newFunctionWithName:s constantValues:v error:&e];
+            id<MTLComputePipelineState> p = f ? [m.device newComputePipelineStateWithFunction:f error:&e] : nil;
+            if (!p) { m.why = e.localizedDescription ?: @"the kernel couldn't be built"; return -2; }
+            [m.kernels addObject:p];
+            return (int64_t)m.kernels.count - 1;
         }
-        id<MTLCommandBuffer> commands = [m.queue commandBuffer];
-        // A serial encoder: each pass sees what the one before it wrote.
-        id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
+        return -1;
+    }
+}
+uint64_t blood_metal_kernel_info(uint64_t h, uint64_t k, uint32_t what) {
+    ME;
+    if (k >= m.kernels.count) return 0;
+    return what == 0 ? m.kernels[k].maxTotalThreadsPerThreadgroup : m.kernels[k].threadExecutionWidth;
+}
+
+int64_t blood_metal_buffer(uint64_t h, uint64_t bytes, uint32_t hidden) {
+    @autoreleasepool {
+        ME;
+        if (bytes > m.device.maxBufferLength) return -1;
+        id<MTLBuffer> b = [m.device newBufferWithLength:MAX(bytes, 16) options:hidden ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared];
+        if (!b) return -1;
+        NSUInteger at = m.spare.firstIndex;
+        if (at == NSNotFound) { [m.buffers addObject:b]; return (int64_t)m.buffers.count - 1; }
+        [m.spare removeIndex:at];
+        m.buffers[at] = b;
+        return (int64_t)at;
+    }
+}
+// Work already under way keeps the memory alive until it finishes.
+void blood_metal_free(uint64_t h, uint64_t b) { ME; if (buf(m, b)) { m.buffers[b] = NSNull.null; [m.spare addIndex:b]; } }
+
+static int64_t move(uint64_t h, uint64_t b, uint64_t at, void *outside, uint64_t bytes, int in) {
+    @autoreleasepool {
+        ME;
+        id<MTLBuffer> x = buf(m, b);
+        if (!fits(x, at, bytes)) return -1;
+        if (!bytes) return 0;
+        if (x.storageMode == MTLStorageModeShared) {
+            if (in) memcpy((char *)x.contents + at, outside, bytes); else memcpy(outside, (char *)x.contents + at, bytes);
+            return 0;
+        }
+        // GPU-only memory goes through a shared copy.
+        if (at % 4 || bytes % 4) return -1;
+        id<MTLBuffer> way = in ? [m.device newBufferWithBytes:outside length:bytes options:MTLResourceStorageModeShared] : [m.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!way) return -1;
+        id<MTLCommandBuffer> c = [m.queue commandBuffer];
+        id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
+        if (in) [e copyFromBuffer:way sourceOffset:0 toBuffer:x destinationOffset:at size:bytes]; else [e copyFromBuffer:x sourceOffset:at toBuffer:way destinationOffset:0 size:bytes];
+        [e endEncoding]; [c commit]; [c waitUntilCompleted];
+        if (c.status != MTLCommandBufferStatusCompleted) return -1;
+        if (!in) memcpy(outside, way.contents, bytes);
+        return 0;
+    }
+}
+#define MOVES(T, N) \
+    int64_t blood_metal_write_##N(uint64_t h, uint64_t b, uint64_t at, const T *v, size_t n) { return move(h, b, at * sizeof(T), (void *)v, n * sizeof(T), 1); } \
+    int64_t blood_metal_read_##N(uint64_t h, uint64_t b, uint64_t at, T *v, size_t n) { return move(h, b, at * sizeof(T), v, n * sizeof(T), 0); }
+MOVES(float, f32) MOVES(uint32_t, u32) MOVES(int32_t, i32) MOVES(uint8_t, u8) MOVES(uint64_t, u64)
+
+// One entry of a plan. Returns its length in words, or 0 if it's malformed. See `Plan` in metal.blood.
+static size_t check(BloodMetal *m, const uint32_t *p, size_t left) {
+    if (!left) return 0;
+    if (p[0] == OP_BARRIER) return 1;
+    if (p[0] == OP_COPY) return left >= 6 && p[5] % 4 == 0 && p[2] % 4 == 0 && p[4] % 4 == 0 && fits(buf(m, p[1]), p[2], p[5]) && fits(buf(m, p[3]), p[4], p[5]) ? 6 : 0;
+    if (p[0] == OP_FILL) return left >= 5 && p[2] % 4 == 0 && p[3] % 4 == 0 && fits(buf(m, p[1]), p[2], p[3]) ? 5 : 0;
+    if (p[0] != OP_RUN && p[0] != OP_INDIRECT) return 0;
+    // op kernel gx gy gz tx ty tz nbuf nval nlocal
+    if (left < 11 || p[1] >= m.kernels.count || p[8] > MAX_BUFFERS || p[9] > 1024 || p[10] > 8) return 0;
+    size_t len = 11 + 2 * (size_t)p[8] + p[9] + p[10];
+    if (len > left) return 0;
+    uint64_t group = (uint64_t)p[5] * p[6] * p[7];
+    if (group > m.kernels[p[1]].maxTotalThreadsPerThreadgroup) return 0;
+    if (p[0] == OP_INDIRECT && (!group || p[3] % 4 || !fits(buf(m, p[2]), p[3], 12))) return 0;
+    uint64_t local = 0;
+    for (uint32_t q = 0; q < p[8]; q++) { id<MTLBuffer> b = buf(m, p[11 + 2 * q]); if (!b || p[12 + 2 * q] >= b.length || p[12 + 2 * q] % 4) return 0; }
+    for (uint32_t q = 0; q < p[10]; q++) { uint32_t v = p[11 + 2 * p[8] + p[9] + q]; if (!v || v % 16) return 0; local += v; }
+    return local > m.device.maxThreadgroupMemoryLength ? 0 : len;
+}
+
+// Starts `plan`, run `rounds` times over. Shaders see {round, rounds} at index 30 and a pass's own values at 29.
+uint64_t blood_metal_start(uint64_t h, const uint32_t *plan, size_t len, uint32_t rounds, uint32_t together) {
+    @autoreleasepool {
+        ME;
+        for (size_t i = 0; i < len;) {
+            size_t n = check(m, plan + i, len - i);
+            if (!n) { m.why = @"a pass names a missing kernel or buffer, or asks for too much"; return 0; }
+            i += n;
+        }
+        BloodJob *job = [BloodJob new];
+        job.parts = [NSMutableArray new];
+        id<MTLCommandBuffer> c = nil;
+        id<MTLComputeCommandEncoder> e = nil;
+        id<MTLBlitCommandEncoder> blit = nil;
+        uint32_t passes = 0;
         for (uint32_t r = 0; r < rounds; r++) {
+            // Long jobs go out in parts, so the GPU starts early and the system can still draw the screen.
+            if (!c || passes > 2000) {
+                [e endEncoding]; [blit endEncoding]; e = nil; blit = nil;
+                [c commit];
+                c = [m.queue commandBuffer];
+                if (!c) { m.why = @"no command buffer"; return 0; }
+                [job.parts addObject:c];
+                passes = 0;
+            }
             uint32_t at[2] = {r, rounds};
-            [e setBytes:at length:sizeof at atIndex:30];
             for (size_t i = 0; i < len;) {
-                id<MTLComputePipelineState> p = m.kernels[plan[i]];
-                [e setComputePipelineState:p];
-                for (uint32_t q = 0; q < plan[i + 2]; q++) [e setBuffer:m.buffers[plan[i + 3 + q]] offset:0 atIndex:q];
-                if (plan[i + 1]) [e dispatchThreads:MTLSizeMake(plan[i + 1], 1, 1) threadsPerThreadgroup:MTLSizeMake(MIN(p.maxTotalThreadsPerThreadgroup, 256), 1, 1)];
-                i += 3 + plan[i + 2];
+                const uint32_t *p = plan + i;
+                i += check(m, p, len - i);
+                passes++;
+                if (p[0] == OP_BARRIER) { if (e && together) [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; continue; }
+                if (p[0] == OP_COPY || p[0] == OP_FILL) {
+                    if (e) { [e endEncoding]; e = nil; }
+                    if (!blit) blit = [c blitCommandEncoder];
+                    if (p[0] == OP_COPY) [blit copyFromBuffer:buf(m, p[1]) sourceOffset:p[2] toBuffer:buf(m, p[3]) destinationOffset:p[4] size:p[5]];
+                    else if (p[3]) [blit fillBuffer:buf(m, p[1]) range:NSMakeRange(p[2], p[3]) value:(uint8_t)p[4]];
+                    continue;
+                }
+                if (blit) { [blit endEncoding]; blit = nil; }
+                if (!e) e = [c computeCommandEncoderWithDispatchType:together ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
+                id<MTLComputePipelineState> k = m.kernels[p[1]];
+                [e setComputePipelineState:k];
+                [e setBytes:at length:sizeof at atIndex:AT_ROUND];
+                const uint32_t *q = p + 11;
+                for (uint32_t n = 0; n < p[8]; n++, q += 2) [e setBuffer:buf(m, q[0]) offset:q[1] atIndex:n];
+                if (p[9]) [e setBytes:q length:p[9] * 4 atIndex:AT_VALUES];
+                q += p[9];
+                for (uint32_t n = 0; n < p[10]; n++) [e setThreadgroupMemoryLength:q[n] atIndex:n];
+                MTLSize group = MTLSizeMake(p[5], p[6], p[7]);
+                if (p[0] == OP_INDIRECT) { [e dispatchThreadgroupsWithIndirectBuffer:buf(m, p[2]) indirectBufferOffset:p[3] threadsPerThreadgroup:group]; continue; }
+                if (!p[2] || !p[3] || !p[4]) continue;
+                NSUInteger most = k.maxTotalThreadsPerThreadgroup, simd = k.threadExecutionWidth;
+                if (!(p[5] && p[6] && p[7])) group = p[3] == 1 && p[4] == 1 ? MTLSizeMake(MIN(most, 256), 1, 1) : MTLSizeMake(simd, MAX(MIN(most / simd, 8), 1), 1);
+                [e dispatchThreads:MTLSizeMake(p[2], p[3], p[4]) threadsPerThreadgroup:group];
             }
         }
-        [e endEncoding];
-        [commands commit];
-        [commands waitUntilCompleted];
-        return commands.status == MTLCommandBufferStatusCompleted ? 0 : -2;
+        [e endEncoding]; [blit endEncoding];
+        [c commit];
+        return (uint64_t)CFBridgingRetain(job);
     }
+}
+
+// Waits, releases the job, and returns the GPU's time in nanoseconds, or -1.
+int64_t blood_metal_wait(uint64_t h, uint64_t j) {
+    @autoreleasepool {
+        ME;
+        BloodJob *job = CFBridgingRelease((CFTypeRef)j);
+        double seconds = 0;
+        int bad = 0;
+        for (id<MTLCommandBuffer> c in job.parts) {
+            [c waitUntilCompleted];
+            if (c.status != MTLCommandBufferStatusCompleted) { bad = 1; m.why = c.error.localizedDescription ?: @"the GPU stopped"; }
+            seconds += c.GPUEndTime - c.GPUStartTime;
+        }
+        return bad ? -1 : (int64_t)(seconds * 1e9);
+    }
+}
+uint32_t blood_metal_done(uint64_t j) {
+    BloodJob *job = (__bridge BloodJob *)(void *)j;
+    return !job.parts.count || job.parts.lastObject.status >= MTLCommandBufferStatusCompleted;
 }
