@@ -1,0 +1,120 @@
+/// The inner loop of `milp`'s first-order method as two Metal compute passes.
+namespace milp_metal
+
+priv const SHADER: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+// at.x is the round. set: first step number, tau, sigma.
+struct Set { float k; float tau; float sigma; float pad; };
+
+// Per variable: finish the last step's blend, then move against the reduced cost.
+kernel void cols(device float *x [[buffer(0)]], device float *next [[buffer(1)]], device float *bar [[buffer(2)]],
+                 device const float *start [[buffer(3)]], device const float *y [[buffer(4)]],
+                 device const float *cost [[buffer(5)]], device const float *lo [[buffer(6)]], device const float *hi [[buffer(7)]],
+                 device const uint *from [[buffer(8)]], device const uint *idx [[buffer(9)]], device const float *val [[buffer(10)]],
+                 constant Set &set [[buffer(11)]], constant uint2 &at [[buffer(30)]], uint j [[thread_position_in_grid]]) {
+    float v = x[j];
+    if (at.x > 0) {
+        float back = 1.0f / (set.k + float(at.x) + 1.0f);
+        float past = 2.0f * next[j] - v;
+        v = past + back * (start[j] - past);
+        x[j] = v;
+    }
+    float pull = 0.0f;
+    for (uint q = from[j]; q < from[j + 1]; q++) pull += val[q] * y[idx[q]];
+    float n = min(max(v - set.tau * (cost[j] - pull), lo[j]), hi[j]);
+    next[j] = n;
+    bar[j] = 2.0f * n - v;
+}
+
+// Per constraint: move the price, then blend unless this is the last step.
+kernel void rows(device float *y [[buffer(0)]], device float *next [[buffer(1)]], device const float *bar [[buffer(2)]],
+                 device const float *start [[buffer(3)]], device const float *base [[buffer(4)]],
+                 device const float *lo [[buffer(5)]], device const float *hi [[buffer(6)]],
+                 device const uint *from [[buffer(7)]], device const uint *idx [[buffer(8)]], device const float *val [[buffer(9)]],
+                 constant Set &set [[buffer(10)]], constant uint2 &at [[buffer(30)]], uint i [[thread_position_in_grid]]) {
+    float ax = 0.0f;
+    for (uint q = from[i]; q < from[i + 1]; q++) ax += val[q] * bar[idx[q]];
+    float v = y[i];
+    float low = isinf(lo[i]) ? -INFINITY : v - set.sigma * (ax - lo[i]);
+    float high = isinf(hi[i]) ? INFINITY : v - set.sigma * (ax - hi[i]);
+    float n = base[i] + low > 0.0f ? low : base[i] + high < 0.0f ? high : -base[i];
+    next[i] = n;
+    if (at.x + 1 < at.y) {
+        float back = 1.0f / (set.k + float(at.x) + 2.0f);
+        float past = 2.0f * n - v;
+        y[i] = past + back * (start[i] - past);
+    }
+}
+"#
+
+/// One model's matrix and working space on the GPU.
+priv struct Desk {
+    priv x: metal.Buffer, priv next_x: metal.Buffer, priv bar: metal.Buffer, priv start_x: metal.Buffer
+    priv cost: metal.Buffer, priv lo: metal.Buffer, priv hi: metal.Buffer
+    priv y: metal.Buffer, priv next_y: metal.Buffer, priv start_y: metal.Buffer, priv base: metal.Buffer
+    priv row_lo: metal.Buffer, priv row_hi: metal.Buffer
+    priv set: metal.Buffer
+    priv plan: metal.Plan
+}
+
+priv fn narrow(v: Vec<f64>) -> Vec<f32> { v.map { x => x.to_f32() } }
+priv fn small(v: Vec<u64>) -> Vec<u32> { v.map { x => x.to_u32() } }
+
+priv fn put(g: metal.Gpu, b: metal.Buffer, v: Vec<f64>) needs { metal.Driver } fails { metal.Error } { g.write(b, narrow(v).view_of())? }
+
+priv fn Desk.set_up(g: metal.Gpu, s: milp.Scaled) -> Desk needs { metal.Driver } fails { metal.Error } {
+    let n = s.cost.len(); let m = s.base.len(); let nz = s.a.idx.len()
+    let d = Desk {
+        x: g.buffer(n)?, next_x: g.buffer(n)?, bar: g.buffer(n)?, start_x: g.buffer(n)?, cost: g.buffer(n)?, lo: g.buffer(n)?, hi: g.buffer(n)?
+        y: g.buffer(m)?, next_y: g.buffer(m)?, start_y: g.buffer(m)?, base: g.buffer(m)?, row_lo: g.buffer(m)?, row_hi: g.buffer(m)?
+        set: g.buffer(4)?, plan: metal.Plan.new()
+    }
+    let a_from = g.buffer(m + 1)?; let a_idx = g.buffer(nz)?; let a_val = g.buffer(nz)?
+    let t_from = g.buffer(n + 1)?; let t_idx = g.buffer(nz)?; let t_val = g.buffer(nz)?
+    g.write_u32(a_from, small(s.a.start).view_of())?; g.write_u32(a_idx, small(s.a.idx).view_of())?; put(g, a_val, s.a.val)?
+    g.write_u32(t_from, small(s.t.start).view_of())?; g.write_u32(t_idx, small(s.t.idx).view_of())?; put(g, t_val, s.t.val)?
+    let cols = g.kernel("cols")?; let rows = g.kernel("rows")?
+    d.plan.add(cols, n, [d.x, d.next_x, d.bar, d.start_x, d.y, d.cost, d.lo, d.hi, t_from, t_idx, t_val, d.set])
+    d.plan.add(rows, m, [d.y, d.next_y, d.bar, d.start_y, d.base, d.row_lo, d.row_hi, a_from, a_idx, a_val, d.set])
+    d
+}
+
+priv fn Desk.advance(d: Desk, g: metal.Gpu, s: milp.Scaled, mut p: milp.Progress, go: milp.Stretch) needs { metal.Driver } fails { metal.Error } {
+    if go.fresh {
+        put(g, d.cost, s.cost)?; put(g, d.lo, s.lo)?; put(g, d.hi, s.hi)?
+        put(g, d.row_lo, s.row_lo)?; put(g, d.row_hi, s.row_hi)?; put(g, d.base, s.base)?
+    }
+    put(g, d.x, p.x)?; put(g, d.y, p.y)?; put(g, d.start_x, p.start_x)?; put(g, d.start_y, p.start_y)?
+    g.write(d.set, [go.k.to_f64().to_f32(), go.tau.to_f32(), go.sigma.to_f32(), 0.0f32])?
+    g.run(d.plan, go.count)?
+    let n = p.x.len(); let m = p.y.len()
+    let wide: Vec<f32> = Vec.filled(n, 0.0); let tall: Vec<f32> = Vec.filled(m, 0.0)
+    g.read(d.x, mut wide.slice_mut(0, n))?
+    for j in 0..n { p.x[j] = wide[j].to_f64() }
+    g.read(d.next_x, mut wide.slice_mut(0, n))?
+    for j in 0..n { p.next_x[j] = wide[j].to_f64() }
+    g.read(d.y, mut tall.slice_mut(0, m))?
+    for i in 0..m { p.y[i] = tall[i].to_f64() }
+    g.read(d.next_y, mut tall.slice_mut(0, m))?
+    for i in 0..m { p.next_y[i] = tall[i].to_f64() }
+}
+
+/// Like `milp.Model.relax`, on the default GPU. Accuracy and bounds are checked in 64 bits on the
+/// processor, so a GPU's rounding can slow the solve down but never make a bound wrong.
+pub fn relax(m: milp.Model, opt: milp.RelaxOptions) -> milp.Relaxed needs { metal.Driver } fails { metal.Error } {
+    let g = metal.Gpu.open(SHADER)?
+    defer metal.Gpu.close(move g)
+    let desk: Option<Desk> = .None
+    let broke: Option<metal.Error> = .None
+    let r = m.relax_on(opt, true) { (s: milp.Scaled, mut p: milp.Progress, go: milp.Stretch) -> () =>
+        if broke is .None {
+            try {
+                if desk is .None { desk = .Some(Desk.set_up(g, s)?) }
+                if desk is .Some(d) { d.advance(g, s, mut p, go)? }
+            } catch { e => { broke = .Some(e) } }
+        }
+    }
+    if move broke is .Some(e) { fail e }
+    r
+}

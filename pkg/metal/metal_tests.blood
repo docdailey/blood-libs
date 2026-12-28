@@ -1,0 +1,27 @@
+namespace metal.tests
+
+test "runs a kernel in rounds" {
+    provide { metal.Driver } {
+        let g = metal.Gpu.open("#include <metal_stdlib>\nusing namespace metal;\nkernel void add(device float *a [[buffer(0)]], constant uint2 &at [[buffer(30)]], uint i [[thread_position_in_grid]]) { a[i] += float(at.x) + 1.0; }")?
+        defer metal.Gpu.close(move g)
+        let add = g.kernel("add")?
+        let b = g.buffer(1000)?
+        g.write(b, Vec.from_fn<f32>(1000) { i => i.to_f32() }.view_of())?
+        let p = metal.Plan.new()
+        p.add(add, 1000, [b])
+        g.run(p, 4)?
+        let out: Vec<f32> = Vec.filled(1000, 0.0)
+        g.read(b, mut out.slice_mut(0, 1000))?
+        // 1 + 2 + 3 + 4 on top of what was there.
+        for i in 0..1000u64 { assert out[i] == i.to_f32() + 10.0 }
+        let missing = try { g.kernel("nope")?; false } catch { metal.Error.NoSuchKernel { .. } => true, _ => false }
+        assert missing
+    }
+}
+
+test "says why a shader doesn't compile" {
+    provide { metal.Driver } {
+        let why = try { let g = metal.Gpu.open("kernel nonsense")?; metal.Gpu.close(move g); "" } catch { metal.Error.CantOpen { why } => why, _ => "" }
+        assert why.len() > 0
+    }
+}

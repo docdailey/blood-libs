@@ -1,0 +1,11 @@
+/// `milp-metal`: solves the relaxation of large models on an Apple GPU, for `milp`.
+Package {
+    name: "milp-metal"
+    version: "0.1.0"
+    caps: [.Scheduler]
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "milp", caps: [.Scheduler] }
+        Dep { name: "metal", allow_ffi: true }
+    ]
+}

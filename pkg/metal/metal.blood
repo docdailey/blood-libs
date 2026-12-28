@@ -1,0 +1,82 @@
+/// Runs compute shaders, written in Metal's shading language, on an Apple GPU.
+namespace metal
+
+pub extern service Driver {
+    fn open(source: [u8], mut why: [u8]) -> u64 = "blood_metal_open";
+    fn close(h: u64) = "blood_metal_close";
+    fn kernel(h: u64, name: [u8]) -> i64 = "blood_metal_kernel";
+    fn buffer(h: u64, bytes: u64) -> i64 = "blood_metal_buffer";
+    fn write_f32(h: u64, b: u64, v: [f32]) -> i64 = "blood_metal_write_f32";
+    fn write_u32(h: u64, b: u64, v: [u32]) -> i64 = "blood_metal_write_u32";
+    fn read_f32(h: u64, b: u64, mut v: [f32]) -> i64 = "blood_metal_read_f32";
+    fn run(h: u64, plan: [u32], rounds: u32) -> i64 = "blood_metal_run";
+}
+
+@derive(Eq, Show) pub enum Error {
+    /// No GPU, or the shader source didn't compile.
+    CantOpen { why: str }
+    NoSuchKernel { name: str }
+    /// A buffer that is too small, or doesn't belong to this GPU.
+    BadBuffer
+    OutOfMemory
+    /// The GPU gave up partway through.
+    Failed
+}
+
+/// A GPU with compiled shaders. Close it when done.
+pub linear struct Gpu { priv handle: u64 }
+@derive(Copy) pub struct Kernel { priv at: u32 }
+@derive(Copy) pub struct Buffer { priv at: u32 }
+
+/// Compiles `source` for the default GPU.
+pub fn Gpu.open(source: str) -> Gpu needs { Driver } fails { Error } {
+    let why: Vec<u8> = Vec.filled(2000, 0u8)
+    let handle = Driver.open(std.bytes.of_str(source).view_of(), mut why.slice_mut(0, 2000))
+    if handle == 0 {
+        let end: u64 = 0
+        while end < why.len() && why[end] != 0 { end += 1 }
+        why.truncate(end)
+        fail .CantOpen { why: why.to_str() ?? "unknown reason" }
+    }
+    Gpu { handle }
+}
+
+pub fn Gpu.close(move g: Gpu) needs { Driver } {
+    let Gpu { handle } = move g
+    Driver.close(handle)
+}
+
+pub fn Gpu.kernel(g: Gpu, name: str) -> Kernel needs { Driver } fails { Error } {
+    let at = Driver.kernel(g.handle, std.bytes.of_str(name).view_of())
+    if at < 0 { fail .NoSuchKernel { name: name.clone() } }
+    Kernel { at: at.to_u32() }
+}
+
+/// Room for `count` 4-byte numbers, shared between the processor and the GPU.
+pub fn Gpu.buffer(g: Gpu, count: u64) -> Buffer needs { Driver } fails { Error } {
+    let at = Driver.buffer(g.handle, count * 4)
+    if at < 0 { fail .OutOfMemory }
+    Buffer { at: at.to_u32() }
+}
+
+pub fn Gpu.write(g: Gpu, b: Buffer, v: [f32]) needs { Driver } fails { Error } { if Driver.write_f32(g.handle, b.at.to_u64(), v) != 0 { fail .BadBuffer } }
+pub fn Gpu.write_u32(g: Gpu, b: Buffer, v: [u32]) needs { Driver } fails { Error } { if Driver.write_u32(g.handle, b.at.to_u64(), v) != 0 { fail .BadBuffer } }
+pub fn Gpu.read(g: Gpu, b: Buffer, mut v: [f32]) needs { Driver } fails { Error } { if Driver.read_f32(g.handle, b.at.to_u64(), mut v) != 0 { fail .BadBuffer } }
+
+/// Passes to run in order.
+pub struct Plan { priv words: Vec<u32> }
+
+pub fn Plan.new() -> Plan { Plan { words: [] } }
+
+/// Adds a pass: `kernel` on `threads` threads, with `buffers` bound from index 0 (30 at most).
+pub fn Plan.add(mut p: Plan, kernel: Kernel, threads: u64, buffers: [Buffer]) {
+    p.words.push(kernel.at)
+    p.words.push(threads.to_u32())
+    p.words.push(buffers.len().to_u32())
+    for b in buffers { p.words.push(b.at) }
+}
+
+/// Runs the plan `rounds` times and waits. Shaders find `uint2(round, rounds)` at buffer index 30.
+pub fn Gpu.run(g: Gpu, p: Plan, rounds: u64) needs { Driver } fails { Error } {
+    if Driver.run(g.handle, p.words.view_of(), rounds.to_u32()) != 0 { fail .Failed }
+}

@@ -1,0 +1,14 @@
+/// `metal`: runs compute shaders on Apple GPUs. macOS only.
+Package {
+    name: "metal"
+    version: "0.1.0"
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["blood_metal_*"]
+        macos: Link {
+            c_sources: ["metal.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["Foundation", "Metal"]
+        }
+    } }
+}
