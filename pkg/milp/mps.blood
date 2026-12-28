@@ -1,0 +1,160 @@
+/// Reads free-format MPS, the file format most solvers share. Names can't contain spaces.
+namespace milp
+
+@derive(Copy, Eq, Show) pub enum MpsError {
+    /// Line `line` (from 1) couldn't be understood.
+    BadLine { line: u64 }
+    /// Line `line` names a row or column that was never declared.
+    UnknownName { line: u64 }
+    /// The file ended without `ENDATA`.
+    Unfinished
+    /// The numbers don't make a valid model.
+    Invalid
+}
+
+@derive(Copy, Eq) priv enum Section { Start, Sense, Rows, Columns, Rhs, Ranges, Bounds }
+
+priv fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && (b[i] == 32 || b[i] == 9 || b[i] == 13) { i += 1 }
+        let from = i
+        while i < b.len() && b[i] != 32 && b[i] != 9 && b[i] != 13 { i += 1 }
+        if i > from { out.push(line[from..i].clone()) }
+    }
+    out
+}
+
+priv fn number(s: str, line: u64) -> f64 fails { MpsError } {
+    try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => fail .BadLine { line } }
+}
+
+/// Parses `text`. As in most readers, a whole-number column without bounds is 0 or 1, and `UP`
+/// below zero alone removes the lower bound.
+pub fn Model.from_mps(text: str) -> Model fails { MpsError } {
+    let m = Model.new()
+    let section: Section = .Start
+    let kinds: Vec<u8> = []
+    let row_at: Map<str, u64> = Map.new<str, u64>()
+    let col_at: Map<str, u64> = Map.new<str, u64>()
+    let terms: Vec<Vec<Term>> = []
+    let rhs: Vec<f64> = []; let spread: Vec<Option<f64>> = []
+    let bounded: Vec<bool> = []; let lower_set: Vec<bool> = []
+    let objective: Option<u64> = .None
+    let whole = false
+    let line_no: u64 = 0
+    let ended = false
+    for line in text.split("\n") {
+        line_no += 1
+        if line.starts_with("*") { continue }
+        let w = words(line)
+        if w.len() == 0 { continue }
+        let bad: MpsError = .BadLine { line: line_no }
+        let lost: MpsError = .UnknownName { line: line_no }
+        if !line.starts_with(" ") && !line.starts_with("\t") {
+            let head = w[0]
+            if head == "ENDATA" { ended = true; break }
+            if head == "NAME" { continue }
+            if head == "OBJSENSE" {
+                section = .Sense
+                if w.len() > 1 { m.maximize = w[1].starts_with("MAX") }
+            } else if head == "ROWS" { section = .Rows }
+            else if head == "COLUMNS" { section = .Columns }
+            else if head == "RHS" { section = .Rhs }
+            else if head == "RANGES" { section = .Ranges }
+            else if head == "BOUNDS" { section = .Bounds }
+            else { fail bad }
+            continue
+        }
+        match section {
+            .Start => fail bad,
+            .Sense => { m.maximize = w[0].starts_with("MAX") },
+            .Rows => {
+                if w.len() < 2 { fail bad }
+                let kind = w[0].byte(0)
+                if kind != 78 && kind != 76 && kind != 71 && kind != 69 { fail bad }
+                if kind == 78 && objective is .None { objective = .Some(kinds.len()) }
+                row_at.insert(w[1].clone(), kinds.len())
+                kinds.push(kind); terms.push([]); rhs.push(0.0); spread.push(.None)
+            },
+            .Columns => {
+                if w.len() >= 3 && w[1] == "'MARKER'" {
+                    whole = w[2] == "'INTORG'"
+                    continue
+                }
+                if w.len() != 3 && w.len() != 5 { fail bad }
+                let j = col_at.lookup(w[0]) ?? m.lo.len()
+                if j == m.lo.len() {
+                    col_at.insert(w[0].clone(), j)
+                    m.lo.push(0.0); m.hi.push(std.f64.INFINITY); m.cost.push(0.0); m.whole.push(whole)
+                    bounded.push(false); lower_set.push(false)
+                }
+                let k: u64 = 1
+                while k + 1 < w.len() {
+                    let .Some(r) = row_at.lookup(w[k]) else { fail lost }
+                    let v = number(w[k + 1], line_no)?
+                    if objective == .Some(r) { m.cost[j] = m.cost[j] + v } else if kinds[r] != 78 { terms[r].push(Term { at: Var { index: j }, coef: v }) }
+                    k += 2
+                }
+            },
+            .Rhs | .Ranges => {
+                // The set name in front is optional.
+                let k: u64 = w.len() % 2
+                while k + 1 < w.len() {
+                    let .Some(r) = row_at.lookup(w[k]) else { fail lost }
+                    let v = number(w[k + 1], line_no)?
+                    if section == .Rhs { rhs[r] = v } else { spread[r] = .Some(v) }
+                    k += 2
+                }
+            },
+            .Bounds => {
+                let kind = w[0]
+                let plain = kind == "FR" || kind == "MI" || kind == "PL" || kind == "BV"
+                let need: u64 = if plain { 2 } else { 3 }
+                if w.len() < need { fail bad }
+                // The set name between kind and column is optional.
+                let at: u64 = if w.len() > need { 2 } else { 1 }
+                let .Some(j) = col_at.lookup(w[at]) else { fail lost }
+                let v = if plain { 0.0 } else { number(w[at + 1], line_no)? }
+                bounded[j] = true
+                if kind == "UP" || kind == "UI" {
+                    m.hi[j] = v
+                    if v < 0.0 && !lower_set[j] { m.lo[j] = std.f64.NEG_INFINITY }
+                } else if kind == "LO" || kind == "LI" { m.lo[j] = v; lower_set[j] = true }
+                else if kind == "FX" { m.lo[j] = v; m.hi[j] = v; lower_set[j] = true }
+                else if kind == "FR" { m.lo[j] = std.f64.NEG_INFINITY; m.hi[j] = std.f64.INFINITY; lower_set[j] = true }
+                else if kind == "MI" { m.lo[j] = std.f64.NEG_INFINITY; lower_set[j] = true }
+                else if kind == "PL" { m.hi[j] = std.f64.INFINITY }
+                else if kind == "BV" { m.lo[j] = 0.0; m.hi[j] = 1.0; m.whole[j] = true; lower_set[j] = true }
+                else { fail bad }
+                if kind == "LI" || kind == "UI" { m.whole[j] = true }
+            },
+        }
+    }
+    if !ended { fail .Unfinished }
+    for j in 0..m.lo.len() {
+        if m.whole[j] && !bounded[j] { m.hi[j] = 1.0 }
+        // Many files write "no limit" as 1e20 or more.
+        if m.hi[j] >= 100000000000000000000.0 { m.hi[j] = std.f64.INFINITY }
+        if m.lo[j] <= -100000000000000000000.0 { m.lo[j] = std.f64.NEG_INFINITY }
+        if m.lo[j] > m.hi[j] || !m.cost[j].is_finite() { fail .Invalid }
+    }
+    for r in 0..kinds.len() {
+        if objective == .Some(r) { m.offset = -rhs[r]; continue }
+        if kinds[r] == 78 { continue }
+        let lo = rhs[r]; let hi = rhs[r]
+        if kinds[r] == 76 { lo = std.f64.NEG_INFINITY }
+        if kinds[r] == 71 { hi = std.f64.INFINITY }
+        if spread[r] is .Some(s) {
+            if kinds[r] == 76 { lo = rhs[r] - s.abs() }
+            else if kinds[r] == 71 { hi = rhs[r] + s.abs() }
+            else if s < 0.0 { lo = rhs[r] + s }
+            else { hi = rhs[r] + s }
+        }
+        let row = terms[r].clone()
+        try { m.range(lo, row, hi)? } catch { _ => fail .Invalid }
+    }
+    m
+}

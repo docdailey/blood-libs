@@ -1,0 +1,661 @@
+/// Branch and bound over one shared [[Lp]].
+namespace milp
+
+/// A value this close to whole counts as whole.
+priv const WHOLE_TOL: f64 = 0.000001
+/// Tableau cells one worker updates between syncs: about 10 ms of work.
+priv const ROUND_CELLS: u64 = 60_000_000
+/// Nodes a helper search for better answers may use.
+priv const HELPER_NODES: u64 = 60
+/// No tolerance goes below this: smaller differences are just rounding.
+priv const TIGHTEST: f64 = 0.000000000001
+
+/// One bound change made by branching.
+@derive(Copy)
+priv struct Step { priv at: u64, priv lo: f64, priv hi: f64 }
+
+/// A part of the search still to do: the root problem plus every bound change on the way here.
+priv struct Job {
+    priv path: Vec<Step>
+    priv bound: f64
+    /// The parent's objective and how far the last step pushed its variable, to learn from.
+    priv from: f64
+    priv push: f64
+    priv up: bool
+}
+
+/// Lowest bound first; among equals, the deepest.
+priv fn before(a: Job, b: Job) -> bool { a.bound < b.bound || (a.bound == b.bound && a.path.len() > b.path.len()) }
+
+priv fn heap_push(mut h: Vec<Job>, move x: Job) {
+    h.push(move x)
+    let i = h.len() - 1
+    while i > 0 && before(h[i], h[(i - 1) / 2]) {
+        h.swap(i, (i - 1) / 2)
+        i = (i - 1) / 2
+    }
+}
+
+priv fn heap_pop(mut h: Vec<Job>) -> Option<Job> {
+    if h.len() == 0 { return .None }
+    let last = h.len() - 1
+    h.swap(0, last)
+    let top = h.try_pop()
+    let i: u64 = 0
+    while 2 * i + 1 < last {
+        let c = 2 * i + 1
+        if c + 1 < last && before(h[c + 1], h[c]) { c += 1 }
+        if !before(h[c], h[i]) { break }
+        h.swap(i, c)
+        i = c
+    }
+    top
+}
+
+/// Tightens whole-number bounds from what each row can still reach. `false`: no answer fits.
+priv fn Lp.tighten(mut lp: Lp, whole: Vec<bool>, passes: u64) -> bool {
+    let n = lp.n
+    for pass in 0..passes {
+        let changed = false
+        for i in 0..lp.m {
+            let rlo = lp.lo[n + i]; let rhi = lp.hi[n + i]
+            let least: f64 = 0.0; let most: f64 = 0.0
+            let least_inf: u64 = 0; let most_inf: u64 = 0
+            for k in lp.rows.start[i]..lp.rows.start[i + 1] {
+                let a = lp.rows.val[k]; let j = lp.rows.idx[k]
+                let small = if a > 0.0 { a * lp.lo[j] } else { a * lp.hi[j] }
+                let large = if a > 0.0 { a * lp.hi[j] } else { a * lp.lo[j] }
+                if small.is_finite() { least += small } else { least_inf += 1 }
+                if large.is_finite() { most += large } else { most_inf += 1 }
+            }
+            if least_inf == 0 && least > rhi + 0.000001 * std.f64.max(1.0, rhi.abs()) { return false }
+            if most_inf == 0 && most < rlo - 0.000001 * std.f64.max(1.0, rlo.abs()) { return false }
+            let use_hi = rhi.is_finite() && least_inf <= 1
+            let use_lo = rlo.is_finite() && most_inf <= 1
+            if !use_hi && !use_lo { continue }
+            if (!use_hi || (least_inf == 0 && most_inf == 0 && most <= rhi)) && (!use_lo || (most_inf == 0 && least_inf == 0 && least >= rlo)) { continue }
+            for k in lp.rows.start[i]..lp.rows.start[i + 1] {
+                let j = lp.rows.idx[k]
+                if !whole[j] || lp.lo[j] == lp.hi[j] { continue }
+                let a = lp.rows.val[k]
+                let old_lo = lp.lo[j]; let old_hi = lp.hi[j]
+                let small = if a > 0.0 { a * old_lo } else { a * old_hi }
+                let large = if a > 0.0 { a * old_hi } else { a * old_lo }
+                let new_lo = old_lo; let new_hi = old_hi
+                if use_hi && (least_inf == 0 || !small.is_finite()) {
+                    let room = (rhi - (if small.is_finite() { least - small } else { least })) / a
+                    if a > 0.0 { new_hi = std.f64.min(new_hi, (room + WHOLE_TOL).floor()) } else { new_lo = std.f64.max(new_lo, (room - WHOLE_TOL).ceil()) }
+                }
+                if use_lo && (most_inf == 0 || !large.is_finite()) {
+                    let room = (rlo - (if large.is_finite() { most - large } else { most })) / a
+                    if a > 0.0 { new_lo = std.f64.max(new_lo, (room - WHOLE_TOL).ceil()) } else { new_hi = std.f64.min(new_hi, (room + WHOLE_TOL).floor()) }
+                }
+                if new_lo > new_hi { return false }
+                if new_lo > old_lo || new_hi < old_hi {
+                    lp.lo[j] = new_lo; lp.hi[j] = new_hi
+                    changed = true
+                    // Keep this row's totals in step with the change.
+                    let small2 = if a > 0.0 { a * new_lo } else { a * new_hi }
+                    let large2 = if a > 0.0 { a * new_hi } else { a * new_lo }
+                    if small2.is_finite() { if small.is_finite() { least += small2 - small } else { least += small2; least_inf -= 1 } }
+                    if large2.is_finite() { if large.is_finite() { most += large2 - large } else { most += large2; most_inf -= 1 } }
+                    use_hi = rhi.is_finite() && least_inf <= 1
+                    use_lo = rlo.is_finite() && most_inf <= 1
+                }
+            }
+        }
+        if !changed { break }
+    }
+    true
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    let x = a; let y = b
+    while y != 0 { let r = x % y; x = y; y = r }
+    x
+}
+
+/// The step every reachable objective moves in, or `0` when there isn't one.
+priv fn objective_step(cost: Vec<f64>, whole: Vec<bool>) -> f64 {
+    for scale in [1.0f64, 10.0, 100.0, 1000.0] {
+        let g: u64 = 0
+        let fits = true
+        for j in 0..cost.len() {
+            if cost[j] == 0.0 { continue }
+            let c = cost[j].abs() * scale
+            if !whole[j] || c > 1000000000000.0 || std.f64.abs(c - c.round()) > 0.000000001 * std.f64.max(1.0, c) { fits = false; break }
+            g = gcd(g, c.round().to_u64())
+        }
+        if fits && g > 0 { return g.to_f64() / scale }
+    }
+    0.0
+}
+
+/// The best answer so far, in minimizing terms.
+priv struct Best {
+    priv x: Vec<f64>
+    priv value: f64
+    priv step: f64
+    priv gap: f64
+    /// Only answers below this are wanted.
+    priv ceiling: f64
+}
+
+/// A node whose objective reaches this can't hold a better answer worth having.
+priv fn Best.cutoff(b: Best) -> f64 {
+    if b.value == std.f64.INFINITY { return b.ceiling }
+    std.f64.min(b.ceiling, std.f64.min(b.value - b.gap * std.f64.max(1.0, b.value.abs()), b.value - b.step * 0.9999))
+}
+
+/// Takes `x` if it passes the original constraints and beats the best so far.
+priv fn Best.offer(mut b: Best, m: Model, cost: Vec<f64>, x: Vec<f64>) -> bool {
+    let clean: Vec<f64> = x.clone()
+    let value: f64 = 0.0
+    for j in 0..clean.len() {
+        if m.whole[j] { clean[j] = clean[j].round() }
+        clean[j] = std.f64.min(std.f64.max(clean[j], m.lo[j]), m.hi[j])
+        value += cost[j] * clean[j]
+    }
+    if !m.accepts(clean.view_of(), WHOLE_TOL) { return false }
+    if value < b.value { b.value = value; b.x = clean }
+    true
+}
+
+priv fn finish(m: Model, best: Best, status: Status, bound: f64, nodes: u64, lp_pivots: u64, cuts: u64) -> Solution {
+    let sign = if m.maximize { -1.0 } else { 1.0 }
+    let found = status is .Optimal | .Feasible
+    let objective = if found { m.objective_at(best.x.view_of()) } else if status == .Infeasible { sign * std.f64.INFINITY } else { sign * best.value }
+    Solution {
+        status, objective, bound: if status == .Optimal { objective } else { sign * bound + m.offset },
+        values: if found { best.x.clone() } else { [] }, nodes, pivots: lp_pivots, cuts
+    }
+}
+
+/// The gain in objective that one dual step proves for pushing the basic variable of row `r`
+/// `far` up or down (`INFINITY`: it can't go there).
+priv fn Lp.push_cost(lp: Lp, r: u64, far: f64, up: bool) -> f64 {
+    let least: f64 = std.f64.INFINITY
+    let n = lp.w
+    for j in 0..n {
+        let a = lp.t[r * n + j]
+        if a.abs() < 0.00000000001 || !lp.can_move(j, (a > 0.0) == up) { continue }
+        least = std.f64.min(least, lp.d[j].abs() / a.abs())
+    }
+    least * far
+}
+
+/// Average objective gain per unit pushed, per variable and direction.
+priv struct Learned { priv sum: Vec<f64>, priv count: Vec<u64> }
+
+priv fn Learned.guess(l: Learned, j: u64, up: bool, far: f64) -> f64 {
+    let k = 2 * j + if up { 1u64 } else { 0u64 }
+    if l.count[k] == 0 { 0.0 } else { l.sum[k] / l.count[k].to_f64() * far }
+}
+
+priv fn Learned.new(n: u64) -> Learned { Learned { sum: Vec.filled(2 * n, 0.0), count: Vec.filled(2 * n, 0u64) } }
+
+priv fn Learned.add(mut l: Learned, k: u64, gain: f64, count: u64) {
+    l.sum[k] = l.sum[k] + gain
+    l.count[k] = l.count[k] + count
+}
+
+priv fn Job.child(j: Job, step: Step, bound: f64, from: f64, push: f64) -> Job {
+    let path: Vec<Step> = Vec.with_capacity(j.path.len() + 1)
+    path.append_copy(j.path)
+    path.push(step)
+    Job { path, bound, from, push, up: false }
+}
+
+/// What every worker needs to know about the root and nobody changes.
+priv struct Root {
+    priv cost: Vec<f64>
+    priv up_locks: Vec<u64>
+    priv down_locks: Vec<u64>
+    priv value: f64
+    priv d: Vec<f64>
+    priv x: Vec<f64>
+}
+
+/// One searcher with a tableau of its own.
+priv struct Worker {
+    priv lp: Lp
+    priv lo: Vec<f64>
+    priv hi: Vec<f64>
+    /// The best value the root bounds were last tightened for.
+    priv fixed_for: f64
+    priv best: Best
+    priv learned: Learned
+    /// What was learned since the workers last compared notes.
+    priv fresh: Learned
+    priv open: Vec<Job>
+    priv nodes: u64
+    priv lost: f64
+    priv late: bool
+}
+
+/// Works on `w.open` until it runs dry, or `pivots` or `nodes` are used up.
+priv fn Worker.run(mut w: Worker, m: Model, root: Root, pivots: u64, nodes: u64) {
+    let stop_pivots = w.lp.pivots + pivots
+    let stop_nodes = if nodes == 0 { std.u64.MAX } else { w.nodes + nodes }
+    let current: Option<Job> = .None
+    while !w.late {
+        if current is .None { current = heap_pop(mut w.open) }
+        let .Some(job) = move current else { break }
+        current = .None
+        if job.bound >= w.best.cutoff() { continue }
+        if w.lp.deadline != 0 && std.perf.now_ns() > w.lp.deadline { w.late = true }
+        if w.late || w.lp.pivots >= stop_pivots || w.nodes >= stop_nodes {
+            heap_push(mut w.open, move job)
+            break
+        }
+        current = w.visit(m, root, move job)
+    }
+}
+
+/// Uses the root's reduced costs to rule out values that can't beat the best answer.
+priv fn Worker.narrow(mut w: Worker, m: Model, root: Root) {
+    let limit = std.f64.min(w.best.value, w.best.ceiling)
+    if !(limit < w.fixed_for) { return () }
+    w.fixed_for = limit
+    let room = w.best.cutoff() - root.value
+    for j in 0..w.lo.len() {
+        if m.whole[j] && root.d[j].abs() >= 0.0000001 {
+            let reach = (room / root.d[j].abs() + WHOLE_TOL).floor()
+            if root.d[j] > 0.0 { w.hi[j] = std.f64.min(w.hi[j], root.x[j] + reach) } else { w.lo[j] = std.f64.max(w.lo[j], root.x[j] - reach) }
+        }
+        if w.lo[j] >= w.hi[j] && !w.lp.gone[j] { w.lp.fixed[j] = true; w.lp.lo[j] = w.lo[j]; w.lp.hi[j] = w.lo[j] }
+    }
+    w.lp.shrink()
+}
+
+/// Solves one node. Returns the child to dive into; anything else worth doing goes to `w.open`.
+priv fn Worker.visit(mut w: Worker, m: Model, root: Root, move job: Job) -> Option<Job> {
+    let n = w.lo.len()
+    w.nodes += 1
+    w.narrow(m, root)
+    for j in 0..n { w.lp.lo[j] = w.lo[j]; w.lp.hi[j] = w.hi[j] }
+    for step in job.path {
+        w.lp.lo[step.at] = std.f64.max(w.lp.lo[step.at], step.lo)
+        w.lp.hi[step.at] = std.f64.min(w.lp.hi[step.at], step.hi)
+    }
+    if !w.lp.tighten(m.whole, 4) { return .None }
+    let result = w.lp.solve(w.best.cutoff())
+    if result is .Infeasible | .Cutoff { return .None }
+    if result != .Optimal {
+        if w.lp.deadline != 0 && std.perf.now_ns() > w.lp.deadline {
+            w.late = true
+            heap_push(mut w.open, move job)
+            return .None
+        }
+        // The numbers defeated this node's relaxation. Never drop it silently: halve the range of
+        // an undecided variable and try the two smaller problems.
+        let wide = n
+        for j in 0..n {
+            if m.whole[j] && w.lp.hi[j] > w.lp.lo[j] && (w.lp.hi[j] - w.lp.lo[j]).is_finite() { wide = j; break }
+        }
+        if wide == n {
+            w.lost = std.f64.min(w.lost, job.bound)
+        } else {
+            let mid = ((w.lp.lo[wide] + w.lp.hi[wide]) / 2.0).floor()
+            heap_push(mut w.open, job.child(Step { at: wide, lo: std.f64.NEG_INFINITY, hi: mid }, job.bound, job.bound, 0.0))
+            heap_push(mut w.open, job.child(Step { at: wide, lo: mid + 1.0, hi: std.f64.INFINITY }, job.bound, job.bound, 0.0))
+        }
+        return .None
+    }
+    let value = std.f64.max(std.f64.min(w.lp.value(), w.lp.proved()), job.bound)
+    if job.push > 0.0 {
+        let k = 2 * job.path[job.path.len() - 1].at + if job.up { 1u64 } else { 0u64 }
+        let gain = std.f64.max(value - job.from, 0.0) / job.push
+        w.learned.add(k, gain, 1)
+        w.fresh.add(k, gain, 1)
+    }
+    if value >= w.best.cutoff() { return .None }
+
+    // Pick the fractional variable whose two branches raise the bound most.
+    let pick = w.lp.m
+    let pick_score: f64 = -1.0
+    let pick_down: f64 = 0.0; let pick_up: f64 = 0.0
+    let fractional = false
+    for r in 0..w.lp.m {
+        let v = w.lp.basis[r]
+        if v >= n || !m.whole[v] { continue }
+        let x = w.lp.x[v]
+        if std.f64.abs(x - x.round()) <= WHOLE_TOL { continue }
+        fractional = true
+        let f = part(x)
+        let down = w.lp.push_cost(r, f, false)
+        let up = w.lp.push_cost(r, 1.0 - f, true)
+        let a = std.f64.max(std.f64.min(down, 1000000000000.0), w.learned.guess(v, false, f))
+        let b = std.f64.max(std.f64.min(up, 1000000000000.0), w.learned.guess(v, true, 1.0 - f))
+        let score = std.f64.max(a, 0.000001) * std.f64.max(b, 0.000001) * (1.0 + std.f64.min(f, 1.0 - f) * 0.001)
+        if score > pick_score { pick_score = score; pick = r; pick_down = down; pick_up = up }
+    }
+    let point = w.lp.x.slice(0, n)
+    if !fractional {
+        if w.best.offer(m, root.cost, point) { return .None }
+        // Rounding broke a constraint, as when a tiny fraction multiplies a big number. Branch on
+        // the variable furthest from whole; the two sides settle it exactly.
+        let widest: f64 = 0.000000000001
+        for r in 0..w.lp.m {
+            let v = w.lp.basis[r]
+            if v >= n || !m.whole[v] || w.lp.lo[v] == w.lp.hi[v] { continue }
+            let off = std.f64.abs(w.lp.x[v] - w.lp.x[v].round())
+            if off > widest { widest = off; pick = r }
+        }
+        if pick == w.lp.m {
+            // Nothing left to branch on, so only built-up rounding is in the way: solve once more
+            // from a fresh tableau with the whole numbers fixed.
+            for j in 0..n { if m.whole[j] { let at = point[j].round(); w.lp.lo[j] = at; w.lp.hi[j] = at } }
+            w.lp.rebuild()
+            w.lp.strict = true
+            let last = w.lp.solve(std.f64.INFINITY)
+            w.lp.strict = false
+            let settled = last == .Infeasible || (last == .Optimal && w.best.offer(m, root.cost, w.lp.x.slice(0, n)) && w.best.cutoff() <= value)
+            if !settled { w.lost = std.f64.min(w.lost, value) }
+            return .None
+        }
+    }
+    let guess = point.clone()
+    for j in 0..n {
+        if !m.whole[j] { continue }
+        guess[j] = if root.up_locks[j] == 0 { (point[j] - WHOLE_TOL).ceil() } else if root.down_locks[j] == 0 { (point[j] + WHOLE_TOL).floor() } else { point[j].round() }
+    }
+    w.best.offer(m, root.cost, guess)
+
+    let v = w.lp.basis[pick]
+    let x = w.lp.x[v]
+    let f = part(x)
+    // Shave a little off each proved gain to stay on the safe side of rounding.
+    let slip = 0.000000001 * std.f64.max(1.0, value.abs())
+    let down_bound = std.f64.max(value, value + pick_down - slip)
+    let up_bound = std.f64.max(value, value + pick_up - slip)
+    let cut_at = w.best.cutoff()
+    let down = job.child(Step { at: v, lo: std.f64.NEG_INFINITY, hi: x.floor() }, down_bound, value, f)
+    let up = job.child(Step { at: v, lo: x.ceil(), hi: std.f64.INFINITY }, up_bound, value, 1.0 - f)
+    up.up = true
+    let first = f > 0.5
+    let near = if first { up.clone() } else { down.clone() }
+    let far = if first { move down } else { move up }
+    if far.bound < cut_at { heap_push(mut w.open, move far) }
+    if near.bound < cut_at { .Some(near) } else { .None }
+}
+
+priv enum Begun { Done(Solution), Going(Search) }
+
+/// A search in progress: what the workers share between rounds.
+priv struct Search {
+    priv root: Root
+    priv workers: Vec<Worker>
+    priv open: Vec<Job>
+    priv best: Best
+    priv learned: Learned
+    priv lost: f64
+    priv nodes: u64
+    priv cuts: u64
+    priv width: u64
+    priv stopped: bool
+    /// Pivots each worker may use in the round being set up.
+    priv budget: u64
+    priv helper_pivots: u64
+    /// The best value when the neighbourhood of an answer was last searched.
+    priv polished: f64
+}
+
+/// Everything up to the first branching: scaling, the root relaxation, cuts and a first answer.
+priv fn Model.begin(m: Model, opt: Options, width: u64, ceiling: f64, helper: bool) -> Begun fails { Error } {
+    let n = m.lo.len()
+    let base = m.rows.len()
+    let cells = (base + 1) * (n + 1)
+    if cells > opt.max_cells { fail .TooLarge { cells } }
+    let deadline = if opt.time_ms == 0 { 0u64 } else { std.perf.now_ns() + opt.time_ms * 1_000_000 }
+
+    let cost: Vec<f64> = []
+    let lo: Vec<f64> = []; let hi: Vec<f64> = []
+    let any_whole = false
+    for j in 0..n {
+        cost.push(if m.maximize { -m.cost[j] } else { m.cost[j] })
+        if m.whole[j] {
+            any_whole = true
+            lo.push((m.lo[j] - WHOLE_TOL).ceil()); hi.push((m.hi[j] + WHOLE_TOL).floor())
+        } else { lo.push(m.lo[j]); hi.push(m.hi[j]) }
+    }
+    let best = Best { x: [], value: std.f64.INFINITY, step: objective_step(cost, m.whole), gap: opt.gap, ceiling }
+    for j in 0..n { if lo[j] > hi[j] { return .Done(finish(m, best, .Infeasible, std.f64.INFINITY, 0, 0, 0)) } }
+
+    // Scale each row by a power of two so its largest entry is near 1.
+    let rows = m.rows.clone()
+    let row_lo: Vec<f64> = []; let row_hi: Vec<f64> = []; let unit: Vec<f64> = []
+    let reach: Vec<f64> = Vec.filled(n, 1.0); let row_tol: Vec<f64> = []
+    let up_locks: Vec<u64> = Vec.filled(n, 0u64); let down_locks: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..base {
+        let top: f64 = 0.0
+        let steps = true
+        for k in rows.start[i]..rows.start[i + 1] {
+            let a = rows.val[k]; let j = rows.idx[k]
+            top = std.f64.max(top, a.abs())
+            reach[j] = std.f64.max(reach[j], a.abs())
+            if !m.whole[j] || a != a.round() || a.abs() > 1000000000.0 { steps = false }
+            if m.row_hi[i].is_finite() { if a > 0.0 { up_locks[j] = up_locks[j] + 1 } else { down_locks[j] = down_locks[j] + 1 } }
+            if m.row_lo[i].is_finite() { if a > 0.0 { down_locks[j] = down_locks[j] + 1 } else { up_locks[j] = up_locks[j] + 1 } }
+        }
+        let s = if top > 0.0 { std.f64.exp2(-(top.log2().round())) } else { 1.0 }
+        for k in rows.start[i]..rows.start[i + 1] { rows.val[k] = rows.val[k] * s }
+        row_lo.push(m.row_lo[i] * s); row_hi.push(m.row_hi[i] * s)
+        row_tol.push(std.num.clamp(0.0000001 * s, TIGHTEST, FEAS_TOL))
+        unit.push(if steps { s } else { 0.0 })
+    }
+
+    let tol = reach.map { a => std.num.clamp(0.0000001 / a, TIGHTEST, FEAS_TOL) }
+    tol.append_copy(row_tol)
+    let lp = Lp.new(rows, cost, lo, hi, row_lo, row_hi, tol, deadline)
+    if any_whole && !lp.tighten(m.whole, 10) { return .Done(finish(m, best, .Infeasible, std.f64.INFINITY, 0, 0, 0)) }
+    for j in 0..n { if lp.lo[j] == lp.hi[j] { lp.fixed[j] = true } }
+    let end = lp.solve(std.f64.INFINITY)
+    if end == .Infeasible { return .Done(finish(m, best, .Infeasible, std.f64.INFINITY, 1, lp.pivots, 0)) }
+    if end == .Unbounded { return .Done(finish(m, best, .Unbounded, std.f64.NEG_INFINITY, 1, lp.pivots, 0)) }
+    if end == .Stalled { return .Done(finish(m, best, .Unknown, std.f64.NEG_INFINITY, 1, lp.pivots, 0)) }
+    if !any_whole {
+        let ok = best.offer(m, cost, lp.x.slice(0, n))
+        return .Done(finish(m, best, if ok { .Optimal } else { .Unknown }, lp.value(), 1, lp.pivots, 0))
+    }
+
+    // Cut rounds, stopping once they no longer move the bound.
+    let cuts: u64 = 0
+    let quiet: u64 = 0
+    for round in 0..opt.cut_rounds {
+        let was = lp.value()
+        let saved = lp.clone()
+        let saved_unit = unit.clone()
+        let added = lp.add_cuts(m.whole, mut unit, 20 + base / 4)
+        if added == 0 { break }
+        let after = lp.solve(std.f64.INFINITY)
+        if after == .Infeasible { return .Done(finish(m, best, .Infeasible, std.f64.INFINITY, 1, lp.pivots, cuts + added)) }
+        if after != .Optimal { lp = saved; unit = saved_unit; break }
+        cuts += added
+        lp.purge(base)
+        unit = Vec.from_fn<f64>(lp.m) { i => if i < base { unit[i] } else { 0.0 } }
+        quiet = if lp.value() - was > 0.001 * std.f64.max(1.0, was.abs()) { 0 } else { quiet + 1 }
+        if quiet >= 3 || lp.m > 2 * base + 100 { break }
+    }
+
+    // Root reduced costs let a better answer shrink the root bounds later on.
+    let d: Vec<f64> = Vec.filled(n, 0.0)
+    for j in 0..lp.w { if lp.nonbasic[j] < n { d[lp.nonbasic[j]] = lp.d[j] } }
+    let root = Root { cost, up_locks, down_locks, value: std.f64.min(lp.value(), lp.proved()), d, x: lp.x.slice(0, n) }
+    let first = Job { path: [], bound: root.value, from: root.value, push: 0.0, up: false }
+    let worker = Worker {
+        lo: lp.lo.slice(0, n), hi: lp.hi.slice(0, n), lp, fixed_for: std.f64.INFINITY, best: best.clone(),
+        learned: Learned.new(n), fresh: Learned.new(n), open: [], nodes: 0, lost: std.f64.INFINITY, late: false
+    }
+    let s = Search {
+        root, workers: [], open: [], best, learned: Learned.new(n), lost: std.f64.INFINITY, nodes: 0, cuts, width, stopped: false,
+        budget: 0, helper_pivots: 0, polished: std.f64.INFINITY
+    }
+    s.workers.push(move worker)
+    s.open.push(move first)
+    if !helper { s.first_answer(m, opt) }
+    .Going(s)
+}
+
+/// Solves `m` with extra bounds, briefly, and keeps any better answer.
+priv fn Search.try_small(mut s: Search, m: Model, opt: Options, lo: Vec<f64>, hi: Vec<f64>) {
+    let small = Model { lo: lo.clone(), hi: hi.clone(), cost: m.cost.clone(), whole: m.whole.clone(), rows: m.rows.clone(), row_lo: m.row_lo.clone(), row_hi: m.row_hi.clone(), offset: m.offset, maximize: m.maximize }
+    let deadline = s.workers[0].lp.deadline
+    let now = std.perf.now_ns()
+    if deadline != 0 && now >= deadline { return () }
+    let left = if deadline == 0 { 0u64 } else { (deadline - now) / 1_000_000 + 1 }
+    let part = Options { time_ms: left, nodes: HELPER_NODES, gap: opt.gap, cut_rounds: 0, max_cells: opt.max_cells }
+    let begun = try { small.begin(part, 1, s.best.cutoff(), true)? } catch { _ => return () }
+    let found = match move begun {
+        .Done(done) => done,
+        .Going(inner) => {
+            while inner.deal(part) {
+                inner.workers[0].run(small, inner.root, inner.budget, HELPER_NODES)
+                inner.collect()
+            }
+            inner.end(small)
+        },
+    }
+    s.helper_pivots += found.pivots
+    if found.values.len() > 0 { let _ = s.best.offer(m, s.root.cost, found.values) }
+}
+
+/// Fixes what the root relaxation already made whole and solves the small problem left over.
+priv fn Search.first_answer(mut s: Search, m: Model, opt: Options) {
+    let lo = s.workers[0].lo.clone(); let hi = s.workers[0].hi.clone()
+    let free: u64 = 0; let held: u64 = 0
+    for j in 0..lo.len() {
+        if !m.whole[j] || lo[j] == hi[j] { continue }
+        let x = s.root.x[j].round()
+        if std.f64.abs(s.root.x[j] - x) <= WHOLE_TOL { lo[j] = x; hi[j] = x; held += 1 } else { free += 1 }
+    }
+    if free == 0 || held * 2 < free { return () }
+    s.try_small(m, opt, lo, hi)
+}
+
+/// Searches around the best answer: holds every variable on which it agrees with the relaxation.
+priv fn Search.polish(mut s: Search, m: Model, opt: Options) {
+    s.polished = s.best.value
+    let lo = s.workers[0].lo.clone(); let hi = s.workers[0].hi.clone()
+    let free: u64 = 0; let held: u64 = 0
+    for j in 0..lo.len() {
+        if !m.whole[j] || lo[j] >= hi[j] { continue }
+        let x = s.best.x[j]
+        if std.f64.abs(s.root.x[j] - x) <= WHOLE_TOL { lo[j] = x; hi[j] = x; held += 1 } else { free += 1 }
+    }
+    if free == 0 || held * 2 < free { return () }
+    s.try_small(m, opt, lo, hi)
+}
+
+/// Hands each worker its next job. `false`: the search is over.
+priv fn Search.deal(mut s: Search, opt: Options) -> bool {
+    let cutoff = s.best.cutoff()
+    if s.open.len() == 0 { return false }
+    if s.open[0].bound >= cutoff { s.open.clear(); return false }
+    let deadline = s.workers[0].lp.deadline
+    if (opt.nodes != 0 && s.nodes >= opt.nodes) || (deadline != 0 && std.perf.now_ns() > deadline) {
+        s.stopped = true
+        return false
+    }
+    while s.workers.len() < s.width && s.workers.len() < s.open.len() {
+        let extra = s.workers[0].clone()
+        extra.lp.pivots = 0
+        extra.nodes = 0
+        extra.lost = std.f64.INFINITY
+        extra.open.clear()
+        s.workers.push(move extra)
+    }
+    // Rounds are counted in work, not time, so results don't depend on how busy the machine is.
+    let size = s.workers[0].lp.m * s.workers[0].lp.w + 1
+    s.budget = std.num.clamp(ROUND_CELLS / size, 20, 5000)
+    if s.width > 1 && s.open.len() < s.width { s.budget = s.budget / 8 + 5 }
+    for i in 0..s.workers.len() {
+        s.workers[i].best.value = s.best.value
+        if s.workers.len() > 1 { s.workers[i].learned = s.learned.clone() }
+        if heap_pop(mut s.open) is .Some(job) { s.workers[i].open.push(job.clone()) }
+    }
+    true
+}
+
+/// Gathers what the workers found, always in the same order.
+priv fn Search.collect(mut s: Search) {
+    let nodes: u64 = 0
+    for i in 0..s.workers.len() {
+        if s.workers[i].best.value < s.best.value { s.best = s.workers[i].best.clone() }
+        s.lost = std.f64.min(s.lost, s.workers[i].lost)
+        nodes += s.workers[i].nodes
+        if s.workers[i].late { s.stopped = true }
+        if s.width > 1 {
+            for k in 0..s.learned.count.len() {
+                let count = s.workers[i].fresh.count[k]
+                if count == 0 { continue }
+                s.learned.add(k, s.workers[i].fresh.sum[k], count)
+                s.workers[i].fresh.sum[k] = 0.0
+                s.workers[i].fresh.count[k] = 0
+            }
+        }
+    }
+    s.nodes = nodes
+    let cutoff = s.best.cutoff()
+    for i in 0..s.workers.len() {
+        let jobs = std.mem.take(mut s.workers[i].open)
+        for job in move jobs { if job.bound < cutoff { heap_push(mut s.open, move job) } }
+    }
+}
+
+/// Whether the neighbourhood of a new best answer deserves a look, within a share of the work.
+priv fn Search.worth_polishing(s: Search) -> bool {
+    if !(s.best.value < s.polished) || s.stopped || s.open.len() == 0 { return false }
+    let pivots: u64 = 0
+    for i in 0..s.workers.len() { pivots += s.workers[i].lp.pivots }
+    s.helper_pivots * 5 < pivots / s.width + 2000
+}
+
+priv fn Search.end(s: Search, m: Model) -> Solution {
+    let bound = std.f64.min(s.best.value, s.lost)
+    for o in s.open { bound = std.f64.min(bound, o.bound) }
+    let done = !s.stopped && s.lost >= s.best.cutoff()
+    let found = s.best.value < std.f64.INFINITY
+    let status: Status = if found { if done { .Optimal } else { .Feasible } } else if s.stopped || s.lost < std.f64.INFINITY { .Unknown } else { .Infeasible }
+    let pivots = s.helper_pivots
+    for i in 0..s.workers.len() { pivots += s.workers[i].lp.pivots }
+    finish(m, s.best, status, bound, s.nodes, pivots, s.cuts)
+}
+
+/// Finds the best assignment for `m` on the calling thread.
+pub fn Model.solve(m: Model, opt: Options) -> Solution fails { Error } {
+    match move m.begin(opt, 1, std.f64.INFINITY, false)? {
+        .Done(done) => done,
+        .Going(s) => {
+            while s.deal(opt) {
+                s.workers[0].run(m, s.root, s.budget, if opt.nodes == 0 { 0 } else { opt.nodes - s.nodes })
+                s.collect()
+                if s.worth_polishing() { s.polish(m, opt) }
+            }
+            s.end(m)
+        },
+    }
+}
+
+/// Finds the best assignment for `m` on several threads. Without a time limit the result is the
+/// same on every run with the same thread count.
+pub fn Model.solve_parallel(m: Model, opt: Options) -> Solution needs { std.tasks.Tasks } fails { Error } {
+    let width = if opt.threads == 0 { std.tasks.Tasks.width() } else { opt.threads }
+    match move m.begin(opt, std.num.max<u64>(width, 1), std.f64.INFINITY, false)? {
+        .Done(done) => done,
+        .Going(s) => {
+            while s.deal(opt) {
+                let budget = s.budget
+                let nodes = if opt.nodes == 0 { 0u64 } else { (opt.nodes - s.nodes) / s.workers.len() + 1 }
+                let crew = std.mem.take(mut s.workers)
+                std.tasks.par_for_chunks_mut(mut crew.slice_mut(0, crew.len()), 1) { _, mut one =>
+                    one[0].run(m, s.root, budget, nodes)
+                }
+                s.workers = move crew
+                s.collect()
+                if s.worth_polishing() { s.polish(m, opt) }
+            }
+            s.end(m)
+        },
+    }
+}

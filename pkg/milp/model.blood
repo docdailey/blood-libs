@@ -1,0 +1,182 @@
+/// The problem a caller builds, and what a solve returns.
+namespace milp
+
+/// A decision variable, by its position in the model it came from.
+@derive(Copy, Eq, Show) pub struct Var { pub index: u64 }
+
+/// One `coef * var` in a constraint.
+@derive(Copy) pub struct Term { pub at: Var, pub coef: f64 }
+
+pub fn Var.times(v: Var, coef: f64) -> Term { Term { at: v, coef } }
+
+@derive(Copy, Eq, Show) pub enum Error {
+    /// A variable from another model, or past the end of this one.
+    UnknownVar { index: u64 }
+    /// A NaN, or an infinite cost or coefficient.
+    BadNumber
+    /// A lower bound above its upper bound.
+    EmptyRange
+    /// The dense tableau would need more than `Options.max_cells` numbers.
+    TooLarge { cells: u64 }
+}
+
+@derive(Copy, Eq, Show) pub enum Status {
+    /// Proved best, within `Options.gap`.
+    Optimal
+    /// No assignment satisfies the constraints.
+    Infeasible
+    /// The objective improves forever once whole-number rules are ignored.
+    Unbounded
+    /// A valid answer, but a limit stopped the proof that it is best.
+    Feasible
+    /// A limit was hit before any valid answer turned up.
+    Unknown
+}
+
+pub struct Options {
+    /// Stops after this many milliseconds (`0`: no limit).
+    pub time_ms: u64 = 0
+    /// Stops after this many branch-and-bound nodes (`0`: no limit).
+    pub nodes: u64 = 0
+    /// Relative distance from the bound that still counts as optimal.
+    pub gap: f64 = 0.000001
+    /// Rounds of Gomory cuts at the root (`0`: none).
+    pub cut_rounds: u64 = 12
+    /// Threads for `solve_parallel` (`0`: all).
+    pub threads: u64 = 0
+    /// Largest tableau, in 8-byte numbers (default 1 GiB).
+    pub max_cells: u64 = 134_217_728
+}
+
+pub struct Solution {
+    pub status: Status
+    /// The objective at `values`, in the model's own sense.
+    pub objective: f64
+    /// No answer can beat this value (by more than `Options.gap` when `status` is `.Optimal`).
+    pub bound: f64
+    /// One value per variable; empty unless `status` is `.Optimal` or `.Feasible`.
+    pub values: Vec<f64>
+    pub nodes: u64
+    pub pivots: u64
+    pub cuts: u64
+}
+
+pub fn Solution.value(s: Solution, v: Var) -> f64 { s.values[v.index] }
+
+/// Rows stored one after another: row `i` is `start[i]..start[i + 1]` of `idx`/`val`.
+pub struct Rows {
+    pub start: Vec<u64>
+    pub idx: Vec<u64>
+    pub val: Vec<f64>
+}
+
+pub fn Rows.empty() -> Rows { Rows { start: [0u64], idx: [], val: [] } }
+pub fn Rows.len(r: Rows) -> u64 { r.start.len() - 1 }
+
+pub struct Model {
+    pub lo: Vec<f64>
+    pub hi: Vec<f64>
+    pub cost: Vec<f64>
+    pub whole: Vec<bool>
+    pub rows: Rows
+    pub row_lo: Vec<f64>
+    pub row_hi: Vec<f64>
+    pub offset: f64
+    pub maximize: bool
+}
+
+/// An empty model that minimizes.
+pub fn Model.new() -> Model {
+    Model { lo: [], hi: [], cost: [], whole: [], rows: Rows.empty(), row_lo: [], row_hi: [], offset: 0.0, maximize: false }
+}
+
+/// An empty model that maximizes.
+pub fn Model.maximizing() -> Model {
+    let m = Model.new()
+    m.maximize = true
+    m
+}
+
+priv fn check_range(lo: f64, hi: f64) fails { Error } {
+    if lo.is_nan() || hi.is_nan() { fail .BadNumber }
+    if lo > hi || lo == std.f64.INFINITY || hi == std.f64.NEG_INFINITY { fail .EmptyRange }
+}
+
+priv fn Model.add(mut m: Model, lo: f64, hi: f64, cost: f64, whole: bool) -> Var fails { Error } {
+    check_range(lo, hi)?
+    if !cost.is_finite() { fail .BadNumber }
+    m.lo.push(lo); m.hi.push(hi); m.cost.push(cost); m.whole.push(whole)
+    Var { index: m.lo.len() - 1 }
+}
+
+/// A variable that may take any value in `lo..=hi`; bounds may be infinite.
+pub fn Model.real(mut m: Model, lo: f64, hi: f64, cost: f64) -> Var fails { Error } { m.add(lo, hi, cost, false)? }
+
+/// A whole-number variable in `lo..=hi`.
+pub fn Model.int(mut m: Model, lo: f64, hi: f64, cost: f64) -> Var fails { Error } { m.add(lo, hi, cost, true)? }
+
+/// A yes/no variable: 0 or 1.
+pub fn Model.bin(mut m: Model, cost: f64) -> Var fails { Error } { m.add(0.0, 1.0, cost, true)? }
+
+/// Requires `lo <= sum(terms) <= hi`. Repeated variables add up.
+pub fn Model.range(mut m: Model, lo: f64, terms: Vec<Term>, hi: f64) fails { Error } {
+    check_range(lo, hi)?
+    for t in terms {
+        if t.at.index >= m.lo.len() { fail .UnknownVar { index: t.at.index } }
+        if !t.coef.is_finite() { fail .BadNumber }
+    }
+    let sorted: Vec<Term> = terms.clone()
+    sorted.sort_by { (a: Term, b: Term) -> Ordering => a.at.index.cmp(b.at.index) }
+    let i: u64 = 0
+    while i < sorted.len() {
+        let k = sorted[i].at.index
+        let sum: f64 = 0.0
+        while i < sorted.len() && sorted[i].at.index == k {
+            sum += sorted[i].coef
+            i += 1
+        }
+        if sum != 0.0 { m.rows.idx.push(k); m.rows.val.push(sum) }
+    }
+    m.rows.start.push(m.rows.idx.len())
+    m.row_lo.push(lo)
+    m.row_hi.push(hi)
+}
+
+/// Requires `sum(terms) <= rhs`.
+pub fn Model.at_most(mut m: Model, terms: Vec<Term>, rhs: f64) fails { Error } { m.range(std.f64.NEG_INFINITY, terms, rhs)? }
+
+/// Requires `sum(terms) >= rhs`.
+pub fn Model.at_least(mut m: Model, terms: Vec<Term>, rhs: f64) fails { Error } { m.range(rhs, terms, std.f64.INFINITY)? }
+
+/// Requires `sum(terms) == rhs`.
+pub fn Model.exactly(mut m: Model, terms: Vec<Term>, rhs: f64) fails { Error } { m.range(rhs, terms, rhs)? }
+
+/// The objective at `x`, in the model's own sense.
+pub fn Model.objective_at(m: Model, x: [f64]) -> f64 {
+    let sum: f64 = m.offset
+    for j in 0..m.cost.len() { sum += m.cost[j] * x[j] }
+    sum
+}
+
+/// Whether `x` meets every bound, constraint and whole-number rule within `tol`. Only expected
+/// rounding is added on top for rows that sum large numbers.
+pub fn Model.accepts(m: Model, x: [f64], tol: f64) -> bool {
+    if x.len() != m.lo.len() { return false }
+    for j in 0..m.lo.len() {
+        let v = x[j]
+        if v.is_nan() || v < m.lo[j] - tol || v > m.hi[j] + tol { return false }
+        if m.whole[j] && std.f64.abs(v - v.round()) > tol { return false }
+    }
+    for i in 0..m.rows.len() {
+        let sum: f64 = 0.0
+        let size: f64 = 0.0
+        for k in m.rows.start[i]..m.rows.start[i + 1] {
+            let v = m.rows.val[k] * x[m.rows.idx[k]]
+            sum += v
+            size += v.abs()
+        }
+        let room = tol + 0.000000000001 * size
+        if sum < m.row_lo[i] - room || sum > m.row_hi[i] + room { return false }
+    }
+    true
+}

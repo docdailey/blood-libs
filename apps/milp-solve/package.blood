@@ -1,0 +1,7 @@
+/// `milp-solve FILE.mps [SECONDS]`: solves an MPS file and prints one JSON line.
+Package {
+    name: "milp-solve"
+    version: "0.1.0"
+    entry: "milp_solve.main"
+    deps: [Dep { name: "milp", caps: [.Scheduler] }]
+}

@@ -1,0 +1,711 @@
+/// A bounded-variable simplex on a dense, condensed tableau.
+///
+/// Every row `i` gets a slack `n + i` equal to its left-hand side, so the system is homogeneous:
+/// each basic variable is `sum(t[i][j] * nonbasic[j])`. Basic values can therefore always be
+/// recomputed from the nonbasic ones, and a bound change never makes the reduced costs wrong. That
+/// lets one tableau serve a whole branch-and-bound search.
+///
+/// The last variable is a constant 1. Columns whose variable can never change again are folded into
+/// its column, so the tableau shrinks as the search learns.
+namespace milp
+
+/// How far a value may sit outside its bound.
+pub const FEAS_TOL: f64 = 0.000000001
+/// How far a reduced cost may have the wrong sign.
+pub const COST_TOL: f64 = 0.000000001
+/// Tableau entries below this are treated as zero.
+priv const DROP: f64 = 0.00000000000001
+/// Rounding to expect in a value, relative to its size.
+priv const NOISE: f64 = 0.0000000000001
+/// Accumulated rounding, relative to a row's size, that calls for a rebuild.
+priv const DRIFT_TOL: f64 = 0.000000001
+/// The smallest entry worth pivoting on.
+priv const PIVOT_TOL: f64 = 0.0000001
+
+@derive(Copy, Eq, Show) pub enum LpEnd { Optimal, Infeasible, Unbounded, Cutoff, Stalled }
+
+/// A column that could repair a row: its entry there and how soon its reduced cost runs out.
+@derive(Copy) pub struct Reach { pub j: u64, pub a: f64, pub ratio: f64 }
+
+pub struct Lp {
+    pub n: u64
+    pub m: u64
+    /// Columns left in the tableau.
+    pub w: u64
+    pub rows: Rows
+    pub cost: Vec<f64>
+    /// Bounds and values: variables first, then one slack per row.
+    pub lo: Vec<f64>
+    pub hi: Vec<f64>
+    pub x: Vec<f64>
+    /// How far each may sit outside its bounds: tighter for rows that were scaled down and for
+    /// variables with large coefficients, so the original rows stay within tolerance too.
+    pub tol: Vec<f64>
+    pub t: Vec<f64>
+    /// Reduced costs, by column.
+    pub d: Vec<f64>
+    /// Stand-in reduced costs that are always dual feasible, for finding a first valid point.
+    pub e: Vec<f64>
+    pub basis: Vec<u64>
+    pub nonbasic: Vec<u64>
+    pub weight: Vec<f64>
+    pub pivots: u64
+    pub deadline: u64
+    /// Set right after a rebuild, when rounding is small enough to judge rows by their own `tol`.
+    pub strict: bool
+    pub seed: u64
+    pub scratch: Vec<f64>
+    pub hits: Vec<u64>
+    /// Variables that can never change again, and those already folded away.
+    pub fixed: Vec<bool>
+    pub gone: Vec<bool>
+    /// Pivots since basic values were last recomputed in full.
+    pub stale: u64
+    /// Pivots since the tableau was last rebuilt from the original rows.
+    pub age: u64
+    pub moves: Vec<Reach>
+    pub flips: Vec<Reach>
+    /// A random point that meets every row, to test the tableau against (empty: draw a new one).
+    pub probe: Vec<f64>
+}
+
+pub fn Lp.new(rows: Rows, cost: Vec<f64>, lo: Vec<f64>, hi: Vec<f64>, row_lo: Vec<f64>, row_hi: Vec<f64>, tol: Vec<f64>, deadline: u64) -> Lp {
+    let n = cost.len() + 1
+    let m = rows.len()
+    let all_cost = cost.clone(); all_cost.push(0.0)
+    let all_lo = lo.clone(); all_lo.push(1.0); all_lo.append_copy(row_lo)
+    let all_hi = hi.clone(); all_hi.push(1.0); all_hi.append_copy(row_hi)
+    let all_tol = tol.slice(0, n - 1); all_tol.push(FEAS_TOL); all_tol.append_copy(tol.slice(n - 1, tol.len()))
+    let lp = Lp {
+        n, m, w: n, rows: rows.clone(), cost: all_cost, lo: all_lo, hi: all_hi, x: Vec.filled(n + m, 0.0), tol: all_tol,
+        t: [], d: [], e: Vec.filled(n, 0.0), basis: [], nonbasic: [], weight: [], pivots: 0, deadline, strict: false, seed: 88172645463325252u64,
+        scratch: Vec.filled(n, 0.0), hits: [], fixed: Vec.filled(n, false), gone: Vec.filled(n, false), stale: 0, age: 0, moves: [], flips: [], probe: []
+    }
+    lp.x[n - 1] = 1.0
+    lp.reset()
+    lp.place(true)
+    lp
+}
+
+/// Goes back to the all-slack basis, leaving out variables that are folded away.
+priv fn Lp.reset(mut lp: Lp) {
+    let at: Vec<u64> = Vec.filled(lp.n, 0u64)
+    lp.nonbasic.clear()
+    lp.d.clear()
+    for j in 0..lp.n {
+        if lp.gone[j] { continue }
+        at[j] = lp.nonbasic.len()
+        lp.nonbasic.push(j)
+        lp.d.push(lp.cost[j])
+    }
+    let w = lp.nonbasic.len()
+    lp.w = w
+    lp.t = Vec.filled(lp.m * w, 0.0)
+    for i in 0..lp.m {
+        for k in lp.rows.start[i]..lp.rows.start[i + 1] {
+            let j = lp.rows.idx[k]
+            if lp.gone[j] { lp.t[i * w + w - 1] = lp.t[i * w + w - 1] + lp.rows.val[k] * lp.x[j] } else { lp.t[i * w + at[j]] = lp.rows.val[k] }
+        }
+    }
+    for j in 0..lp.n { if lp.gone[j] { lp.d[w - 1] = lp.d[w - 1] + lp.cost[j] * lp.x[j] } }
+    lp.e = Vec.filled(w, 0.0)
+    lp.basis = Vec.from_fn<u64>(lp.m) { i => lp.n + i }
+    lp.weight = Vec.filled(lp.m, 1.0)
+}
+
+/// Whether column `j`'s variable can never move again.
+priv fn Lp.settled(lp: Lp, j: u64) -> bool {
+    let v = lp.nonbasic[j]
+    v < lp.n && lp.fixed[v]
+}
+
+/// Folds settled columns into the constant one, once there are enough to be worth a pass.
+pub fn Lp.shrink(mut lp: Lp) {
+    let w = lp.w
+    let keep: Vec<u64> = []
+    let drop: Vec<u64> = []
+    let one = w
+    for j in 0..w {
+        if lp.nonbasic[j] == lp.n - 1 { one = j } else if lp.settled(j) { drop.push(j) } else { keep.push(j) }
+    }
+    if drop.len() * 40 < w || drop.len() == 0 || one == w { return () }
+    for j in drop { let v = lp.nonbasic[j]; lp.x[v] = lp.lo[v] }
+    let k = keep.len() + 1
+    let out: u64 = 0
+    for i in 0..lp.m {
+        let sum = lp.t[i * w + one]
+        for j in drop { sum += lp.t[i * w + j] * lp.x[lp.nonbasic[j]] }
+        // Columns only ever move left, so writing in place is safe.
+        for j in keep { lp.t[out] = lp.t[i * w + j]; out += 1 }
+        lp.t[out] = sum
+        out += 1
+    }
+    lp.t.truncate(out)
+    let sum = lp.d[one]
+    for j in drop {
+        let v = lp.nonbasic[j]
+        sum += lp.d[j] * lp.x[v]
+        lp.gone[v] = true
+    }
+    for at in 0..keep.len() { lp.d[at] = lp.d[keep[at]]; lp.nonbasic[at] = lp.nonbasic[keep[at]] }
+    lp.d[k - 1] = sum
+    lp.nonbasic[k - 1] = lp.n - 1
+    lp.d.truncate(k); lp.nonbasic.truncate(k); lp.e.truncate(k)
+    lp.w = k
+    // A folded variable may have moved to its final value just now.
+    lp.stale = 1000
+    lp.probe.clear()
+}
+
+/// `dst += f * src`.
+priv fn axpy(mut dst: [f64], f: f64, src: [f64]) {
+    let n = dst.len()
+    assert src.len() == n
+    let fv = std.simd.f64x2.splat(f)
+    let j: u64 = 0
+    while j + 8 <= n {
+        std.simd.f64x2.store_slice(std.simd.f64x2.fma(fv, std.simd.f64x2.load_slice(src, j), std.simd.f64x2.load_slice(dst, j)), mut dst, j)
+        std.simd.f64x2.store_slice(std.simd.f64x2.fma(fv, std.simd.f64x2.load_slice(src, j + 2), std.simd.f64x2.load_slice(dst, j + 2)), mut dst, j + 2)
+        std.simd.f64x2.store_slice(std.simd.f64x2.fma(fv, std.simd.f64x2.load_slice(src, j + 4), std.simd.f64x2.load_slice(dst, j + 4)), mut dst, j + 4)
+        std.simd.f64x2.store_slice(std.simd.f64x2.fma(fv, std.simd.f64x2.load_slice(src, j + 6), std.simd.f64x2.load_slice(dst, j + 6)), mut dst, j + 6)
+        j += 8
+    }
+    while j < n {
+        dst[j] = dst[j] + f * src[j]
+        j += 1
+    }
+}
+
+/// Swaps the basic variable of row `r` with the nonbasic one of column `q`.
+priv fn Lp.pivot(mut lp: Lp, r: u64, q: u64) {
+    let n = lp.w
+    let inv = 1.0 / lp.t[r * n + q]
+    lp.hits.clear()
+    for j in 0..n {
+        let v = lp.t[r * n + j]
+        let w = if j == q { inv } else { -(v * inv) }
+        if w.abs() < DROP { w = 0.0 } else { lp.hits.push(j) }
+        lp.scratch[j] = w
+        lp.t[r * n + j] = w
+    }
+    let sparse = lp.hits.len() * 4 < n
+    for i in 0..lp.m {
+        if i == r { continue }
+        let f = lp.t[i * n + q]
+        if f == 0.0 { continue }
+        lp.t[i * n + q] = 0.0
+        if f.abs() < DROP { continue }
+        if sparse {
+            let row = lp.t.slice_mut(i * n, i * n + n)
+            for j in lp.hits { row[j] = row[j] + f * lp.scratch[j] }
+        } else {
+            axpy(mut lp.t.slice_mut(i * n, i * n + n), f, lp.scratch.view_of()[0..n])
+        }
+    }
+    let fd = lp.d[q]
+    lp.d[q] = 0.0
+    if fd != 0.0 { axpy(mut lp.d.slice_mut(0, n), fd, lp.scratch.view_of()[0..n]) }
+    let fe = lp.e[q]
+    lp.e[q] = 0.0
+    if fe != 0.0 { axpy(mut lp.e.slice_mut(0, n), fe, lp.scratch.view_of()[0..n]) }
+    let out = lp.basis[r]
+    lp.basis[r] = lp.nonbasic[q]
+    lp.nonbasic[q] = out
+    lp.pivots += 1
+    lp.stale += 1
+    lp.age += 1
+}
+
+/// Recomputes every basic value from the nonbasic ones.
+pub fn Lp.refresh(mut lp: Lp) {
+    let w = lp.w
+    for j in 0..w { lp.scratch[j] = lp.x[lp.nonbasic[j]] }
+    for i in 0..lp.m {
+        lp.x[lp.basis[i]] = dot(lp.t.view_of()[i * w..i * w + w], lp.scratch.view_of()[0..w])
+    }
+    lp.stale = 0
+}
+
+priv fn dot(a: [f64], b: [f64]) -> f64 {
+    let n = a.len()
+    assert b.len() == n
+    let s0 = std.simd.f64x2.splat(0.0); let s1 = s0; let s2 = s0; let s3 = s0
+    let j: u64 = 0
+    while j + 8 <= n {
+        s0 = std.simd.f64x2.fma(std.simd.f64x2.load_slice(a, j), std.simd.f64x2.load_slice(b, j), s0)
+        s1 = std.simd.f64x2.fma(std.simd.f64x2.load_slice(a, j + 2), std.simd.f64x2.load_slice(b, j + 2), s1)
+        s2 = std.simd.f64x2.fma(std.simd.f64x2.load_slice(a, j + 4), std.simd.f64x2.load_slice(b, j + 4), s2)
+        s3 = std.simd.f64x2.fma(std.simd.f64x2.load_slice(a, j + 6), std.simd.f64x2.load_slice(b, j + 6), s3)
+        j += 8
+    }
+    let sum = std.simd.f64x2.reduce_add(std.simd.f64x2.add(std.simd.f64x2.add(s0, s1), std.simd.f64x2.add(s2, s3)))
+    while j < n { sum += a[j] * b[j]; j += 1 }
+    sum
+}
+
+/// Puts each nonbasic variable on the bound its reduced cost favours and brings the rest in line.
+/// Returns whether every reduced cost then has the right sign.
+pub fn Lp.place(mut lp: Lp, real: bool) -> bool {
+    let good = true
+    lp.flips.clear()
+    for j in 0..lp.w {
+        let v = lp.nonbasic[j]
+        let lo = lp.lo[v]
+        let hi = lp.hi[v]
+        let was = lp.x[v]
+        let to = was
+        let d = if real { lp.d[j] } else { lp.e[j] }
+        if lo == hi { to = lo }
+        else if d > COST_TOL {
+            if lo.is_finite() { to = lo } else { good = false; to = if hi.is_finite() { hi } else { 0.0 } }
+        } else if d < -COST_TOL {
+            if hi.is_finite() { to = hi } else { good = false; to = if lo.is_finite() { lo } else { 0.0 } }
+        } else if was != lo && was != hi {
+            to = if lo.is_finite() && (!hi.is_finite() || was - lo <= hi - was) { lo } else if hi.is_finite() { hi } else { 0.0 }
+        }
+        if to != was {
+            lp.x[v] = to
+            lp.flips.push(Reach { j, a: to - was, ratio: 0.0 })
+        }
+    }
+    if lp.stale > 50 || lp.flips.len() * 8 > lp.w { lp.refresh() } else { lp.spread() }
+    good
+}
+
+/// Passes the moves in `flips` (`a`: the change) on to the basic variables.
+priv fn Lp.spread(mut lp: Lp) {
+    if lp.flips.len() == 0 { return () }
+    for i in 0..lp.m {
+        let sum: f64 = 0.0
+        for f in lp.flips { sum += lp.t[i * lp.w + f.j] * f.a }
+        if sum != 0.0 { lp.x[lp.basis[i]] = lp.x[lp.basis[i]] + sum }
+    }
+}
+
+/// The largest gap between a slack and the row it stands for, or between the objective and what the
+/// reduced costs say it is: how far rounding has drifted.
+pub fn Lp.drift(lp: Lp) -> f64 {
+    let worst: f64 = 0.0
+    for i in 0..lp.m {
+        let sum: f64 = 0.0
+        let size: f64 = 1.0
+        for k in lp.rows.start[i]..lp.rows.start[i + 1] {
+            let v = lp.rows.val[k] * lp.x[lp.rows.idx[k]]
+            sum += v
+            size = std.f64.max(size, v.abs())
+        }
+        worst = std.f64.max(worst, (sum - lp.x[lp.n + i]).abs() / size)
+    }
+    let sum: f64 = 0.0
+    let size: f64 = 1.0
+    for j in 0..lp.n {
+        let v = lp.cost[j] * lp.x[j]
+        sum += v
+        size = std.f64.max(size, v.abs())
+    }
+    for j in 0..lp.w { sum -= lp.d[j] * lp.x[lp.nonbasic[j]] }
+    std.f64.max(worst, sum.abs() / size)
+}
+
+/// Rebuilds the tableau from the original rows, keeping the basis, to shed rounding errors.
+pub fn Lp.rebuild(mut lp: Lp) {
+    let want: Vec<bool> = Vec.filled(lp.n + lp.m, false)
+    for v in lp.basis { want[v] = true }
+    lp.reset()
+    for j in 0..lp.w {
+        // Until its turn, a variable still sits in the column `reset` gave it.
+        if !want[lp.nonbasic[j]] || lp.nonbasic[j] >= lp.n { continue }
+        let best: f64 = PIVOT_TOL * 0.01
+        let row = lp.m
+        for i in 0..lp.m {
+            if want[lp.basis[i]] { continue }
+            let v = lp.t[i * lp.w + j].abs()
+            if v > best { best = v; row = i }
+        }
+        if row < lp.m { lp.pivot(row, j) }
+    }
+    lp.shrink()
+    lp.stale = 1000
+    lp.age = 0
+}
+
+priv fn Lp.objective(lp: Lp) -> f64 {
+    let sum: f64 = 0.0
+    for j in 0..lp.n { sum += lp.cost[j] * lp.x[j] }
+    sum
+}
+
+/// A bound no valid point can beat, from every reduced cost at its least favourable end. Unlike
+/// the objective, it holds even when some reduced costs have the wrong sign.
+pub fn Lp.proved(lp: Lp) -> f64 {
+    let sum: f64 = 0.0
+    for j in 0..lp.w {
+        let d = lp.d[j]
+        if d == 0.0 { continue }
+        let v = lp.nonbasic[j]
+        let x = if d > 0.0 { lp.lo[v] } else { lp.hi[v] }
+        if x.is_finite() { sum += d * x } else if d.abs() > COST_TOL { return std.f64.NEG_INFINITY } else { sum += d * lp.x[v] }
+    }
+    sum
+}
+
+/// Whether the tableau still says what the original rows and costs say, tested on a random point.
+/// Checking only the current point isn't enough: most errors don't show there, yet they make a
+/// branch look hopeless when it isn't.
+priv fn Lp.sound(mut lp: Lp) -> bool {
+    let n = lp.n
+    if lp.probe.len() != n + lp.m {
+        lp.probe.clear()
+        for j in 0..n {
+            let z = if lp.gone[j] || j == n - 1 { lp.x[j] } else {
+                let span = lp.hi[j] - lp.lo[j]
+                (lp.random() - 0.5) * 2.0 * std.f64.max(1.0, if span.is_finite() { std.f64.min(span, 10000.0) } else { 10.0 * (1.0 + lp.x[j].abs()) })
+            }
+            lp.probe.push(z)
+        }
+        for i in 0..lp.m {
+            let sum: f64 = 0.0
+            for k in lp.rows.start[i]..lp.rows.start[i + 1] { sum += lp.rows.val[k] * lp.probe[lp.rows.idx[k]] }
+            lp.probe.push(sum)
+        }
+    }
+    let w = lp.w
+    for j in 0..w { lp.scratch[j] = lp.probe[lp.nonbasic[j]] }
+    for i in 0..lp.m {
+        let want = lp.probe[lp.basis[i]]
+        if !((dot(lp.t.view_of()[i * w..i * w + w], lp.scratch.view_of()[0..w]) - want).abs() < 0.000001) { return false }
+    }
+    let cost: f64 = 0.0
+    for j in 0..n { cost += lp.cost[j] * lp.probe[j] }
+    (dot(lp.d.view_of()[0..w], lp.scratch.view_of()[0..w]) - cost).abs() < 0.0000001 * std.f64.max(1.0, cost.abs())
+}
+
+pub fn Lp.value(lp: Lp) -> f64 { lp.objective() }
+
+priv fn Lp.late(lp: Lp) -> bool { lp.deadline != 0 && lp.pivots % 16 == 0 && std.perf.now_ns() > lp.deadline }
+
+/// Dual simplex: keeps the reduced costs right and repairs values that break their bounds.
+/// `real` picks the true costs or the stand-ins; stops early once the objective passes `cutoff`.
+priv fn Lp.dual(mut lp: Lp, real: bool, cutoff: f64) -> LpEnd {
+    let n = lp.w
+    let limit = lp.pivots + 200 + 20 * (lp.m + lp.n)
+    let repairs: u64 = 0
+    for i in 0..lp.m { lp.weight[i] = 1.0 }
+    while true {
+        if lp.pivots >= limit || lp.late() { return .Stalled }
+        if lp.stale >= 100 { lp.refresh() }
+        if real && cutoff.is_finite() && lp.objective() >= cutoff {
+            if lp.proved() >= cutoff { return .Cutoff }
+            // Skipped tiny entries left some reduced costs on the wrong side. Move those variables to
+            // the bound they now favour and carry on from the honest objective.
+            repairs += 1
+            if repairs > 20 || !lp.place(true) { return .Stalled }
+        }
+        let r = lp.m
+        let best: f64 = 0.0
+        for i in 0..lp.m {
+            let v = lp.basis[i]
+            let x = lp.x[v]
+            let tol = lp.tol[v] + NOISE * x.abs()
+            let miss = if x < lp.lo[v] - tol { lp.lo[v] - x } else if x > lp.hi[v] + tol { x - lp.hi[v] } else { 0.0 }
+            if miss > 0.0 {
+                let score = miss * miss / lp.weight[i]
+                if score > best { best = score; r = i }
+            }
+        }
+        if r == lp.m { return .Optimal }
+        let out = lp.basis[r]
+        let up = lp.x[out] < lp.lo[out]
+        let target = if up { lp.lo[out] } else { lp.hi[out] }
+        lp.moves.clear()
+        for j in 0..n {
+            let a = lp.t[r * n + j]
+            if a.abs() < PIVOT_TOL || !lp.can_move(j, (a > 0.0) == up) { continue }
+            let c = if real { lp.d[j] } else { lp.e[j] }
+            lp.moves.push(Reach { j, a, ratio: c.abs() / a.abs() })
+        }
+        let q = lp.long_step((target - lp.x[out]).abs())
+        if q == n {
+            if lp.out_of_reach(r, up, target) { return .Infeasible }
+            // Only rounding separates this row from its bound: leave it be. `solve` checks it again.
+            lp.weight[r] = std.f64.INFINITY
+            continue
+        }
+        if lp.flips.len() > 0 {
+            for f in lp.flips { let v = lp.nonbasic[f.j]; lp.x[v] = if f.a > 0.0 { lp.hi[v] } else { lp.lo[v] } }
+            lp.spread()
+        }
+        lp.step(r, q, target)
+    }
+    .Stalled
+}
+
+/// Picks the entering column for a row that is `miss` outside its bound, from `moves`. Columns
+/// whose whole range isn't enough to close the gap jump to their other bound (into `flips`), so one
+/// pivot does the work of several. Returns `w` when even all of them together can't close it.
+priv fn Lp.long_step(mut lp: Lp, miss: f64) -> u64 {
+    lp.flips.clear()
+    let left = miss
+    while lp.moves.len() > 0 {
+        // How far reduced costs may go, then everything in reach.
+        let reach: f64 = std.f64.INFINITY
+        for c in lp.moves { reach = std.f64.min(reach, c.ratio + COST_TOL / c.a.abs()) }
+        let q = lp.w
+        let big: f64 = 0.0
+        let range: f64 = 0.0
+        for c in lp.moves {
+            if c.ratio > reach { continue }
+            let v = lp.nonbasic[c.j]
+            range += c.a.abs() * (lp.hi[v] - lp.lo[v])
+            if c.a.abs() > big { big = c.a.abs(); q = c.j }
+        }
+        if !(range < left - FEAS_TOL) { return q }
+        left -= range
+        let kept: u64 = 0
+        for k in 0..lp.moves.len() {
+            let c = lp.moves[k]
+            if c.ratio > reach { lp.moves[kept] = c; kept += 1; continue }
+            let v = lp.nonbasic[c.j]
+            lp.flips.push(Reach { j: c.j, a: if lp.x[v] == lp.lo[v] { lp.hi[v] - lp.lo[v] } else { lp.lo[v] - lp.hi[v] }, ratio: 0.0 })
+        }
+        lp.moves.truncate(kept)
+    }
+    lp.w
+}
+
+/// Proves that row `r` can't get to `target`, counting every entry, even those too small to pivot
+/// on: ignoring them would discard valid answers when values are large.
+priv fn Lp.out_of_reach(lp: Lp, r: u64, up: bool, target: f64) -> bool {
+    let far: f64 = 0.0
+    let size: f64 = target.abs()
+    for j in 0..lp.w {
+        let a = lp.t[r * lp.w + j]
+        if a == 0.0 { continue }
+        let v = lp.nonbasic[j]
+        let x = if (a > 0.0) == up { lp.hi[v] } else { lp.lo[v] }
+        if !x.is_finite() {
+            if a.abs() < 0.00000000001 { continue }
+            return false
+        }
+        far += a * x
+        size += (a * x).abs()
+    }
+    let short = if up { target - far } else { far - target }
+    let margin = if lp.strict { 10.0 * lp.tol[lp.basis[r]] } else { 0.0000001 }
+    short > margin + 0.000000000001 * size
+}
+
+/// Whether the nonbasic variable of column `j` has room to go up (or down).
+fn Lp.can_move(lp: Lp, j: u64, up: bool) -> bool {
+    let v = lp.nonbasic[j]
+    if up { lp.x[v] < lp.hi[v] } else { lp.x[v] > lp.lo[v] }
+}
+
+/// Moves column `q` until row `r` reaches `target`, then pivots.
+priv fn Lp.step(mut lp: Lp, r: u64, q: u64, target: f64) {
+    let n = lp.w
+    let pr = lp.t[r * n + q]
+    let out = lp.basis[r]
+    let enter = lp.nonbasic[q]
+    let delta = (target - lp.x[out]) / pr
+    let wr = lp.weight[r]
+    for i in 0..lp.m {
+        let a = lp.t[i * n + q]
+        if a == 0.0 { continue }
+        lp.x[lp.basis[i]] = lp.x[lp.basis[i]] + a * delta
+        let ratio = a / pr
+        lp.weight[i] = std.f64.max(lp.weight[i], ratio * ratio * wr)
+    }
+    lp.x[enter] = lp.x[enter] + delta
+    lp.x[out] = target
+    lp.weight[r] = std.f64.max(wr / (pr * pr), 1.0)
+    lp.pivot(r, q)
+}
+
+/// Primal simplex: keeps values inside their bounds and improves the true objective.
+priv fn Lp.primal(mut lp: Lp) -> LpEnd {
+    let n = lp.w
+    let limit = lp.pivots + 1000 + 50 * (lp.m + lp.n)
+    let stuck: u64 = 0
+    let turns: u64 = 0
+    while true {
+        turns += 1
+        if lp.pivots >= limit || turns > 2 * limit || lp.late() { return .Stalled }
+        if lp.stale >= 100 { lp.refresh() }
+        // After a long run without progress, Bland's rule guarantees an end.
+        let bland = stuck > 50 + lp.m
+        let q = n
+        let best: f64 = COST_TOL
+        for j in 0..n {
+            let d = lp.d[j]
+            if d.abs() <= COST_TOL || !lp.can_move(j, d < 0.0) { continue }
+            if bland {
+                if q == n || lp.nonbasic[j] < lp.nonbasic[q] { q = j }
+            } else if d.abs() > best { best = d.abs(); q = j }
+        }
+        if q == n { return .Optimal }
+        let up = lp.d[q] < 0.0
+        let sign = if up { 1.0 } else { -1.0 }
+        let enter = lp.nonbasic[q]
+        let own = lp.hi[enter] - lp.lo[enter]
+        let reach: f64 = std.f64.INFINITY
+        for i in 0..lp.m {
+            let a = lp.t[i * n + q] * sign
+            if a.abs() < PIVOT_TOL { continue }
+            let v = lp.basis[i]
+            let room = if a > 0.0 { lp.hi[v] - lp.x[v] } else { lp.x[v] - lp.lo[v] }
+            if !room.is_finite() { continue }
+            let slack = if bland { 0.0 } else { lp.tol[v] }
+            reach = std.f64.min(reach, (std.f64.max(room, 0.0) + slack) / a.abs())
+        }
+        if own <= reach {
+            if own == std.f64.INFINITY { return .Unbounded }
+            // The variable reaches its own far bound first: no pivot needed.
+            for i in 0..lp.m { lp.x[lp.basis[i]] = lp.x[lp.basis[i]] + lp.t[i * n + q] * sign * own }
+            lp.x[enter] = if up { lp.hi[enter] } else { lp.lo[enter] }
+            stuck = 0
+            continue
+        }
+        let r = lp.m
+        let big: f64 = 0.0
+        for i in 0..lp.m {
+            let a = lp.t[i * n + q] * sign
+            if a.abs() < PIVOT_TOL { continue }
+            let v = lp.basis[i]
+            let room = if a > 0.0 { lp.hi[v] - lp.x[v] } else { lp.x[v] - lp.lo[v] }
+            if !room.is_finite() || std.f64.max(room, 0.0) / a.abs() > reach { continue }
+            if bland {
+                if r == lp.m || v < lp.basis[r] { r = i }
+            } else if a.abs() > big { big = a.abs(); r = i }
+        }
+        if r == lp.m { return .Stalled }
+        let out = lp.basis[r]
+        let target = if lp.t[r * n + q] * sign > 0.0 { lp.hi[out] } else { lp.lo[out] }
+        let moved = ((target - lp.x[out]) / lp.t[r * n + q]).abs()
+        stuck = if moved > FEAS_TOL { 0 } else { stuck + 1 }
+        lp.step(r, q, target)
+    }
+    .Stalled
+}
+
+priv fn Lp.random(mut lp: Lp) -> f64 {
+    let s = lp.seed
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    lp.seed = s
+    (s >> 12).to_f64() / 4503599627370496.0
+}
+
+/// Finds a valid point with stand-in costs, then improves the true objective from there.
+priv fn Lp.two_phase(mut lp: Lp) -> LpEnd {
+    for j in 0..lp.w {
+        let v = lp.nonbasic[j]
+        let size = 1.0 + lp.random()
+        let at_hi = lp.hi[v].is_finite() && (!lp.lo[v].is_finite() || lp.x[v] == lp.hi[v])
+        lp.e[j] = if at_hi { -size } else if lp.lo[v].is_finite() { size } else { 0.0 }
+    }
+    lp.place(false)
+    let first = lp.dual(false, std.f64.INFINITY)
+    if first != .Optimal { return first }
+    lp.primal()
+}
+
+/// Solves from the current basis. `Cutoff` means the objective provably reaches `cutoff`.
+pub fn Lp.solve(mut lp: Lp, cutoff: f64) -> LpEnd {
+    for v in 0..lp.lo.len() { if lp.lo[v] > lp.hi[v] { return .Infeasible } }
+    lp.shrink()
+    if lp.age > 1000 + 20 * lp.m { lp.rebuild() }
+    let end: LpEnd = .Stalled
+    for attempt in 0..3u64 {
+        let good = lp.place(true)
+        end = .Stalled
+        if good && attempt < 2 { end = lp.dual(true, cutoff) }
+        if end == .Optimal { end = lp.primal() }
+        if end == .Stalled && !lp.late() { end = lp.two_phase() }
+        // Recompute from the tableau first, so the check below judges the tableau and not just `x`.
+        if lp.stale > 0 { lp.refresh() }
+        let drift = lp.drift()
+        if end != .Stalled && drift < DRIFT_TOL && (end != .Optimal || lp.inside()) && lp.sound() { return end }
+        if lp.deadline != 0 && std.perf.now_ns() > lp.deadline { return .Stalled }
+        lp.rebuild()
+    }
+    .Stalled
+}
+
+/// Whether every value respects its bounds, a little looser than while solving. Being loose here
+/// is safe: it can only keep a branch alive, and answers are checked against the original model.
+priv fn Lp.inside(lp: Lp) -> bool {
+    for v in 0..lp.x.len() {
+        let tol = 0.0000002 + 10.0 * NOISE * lp.x[v].abs()
+        if lp.x[v] < lp.lo[v] - tol || lp.x[v] > lp.hi[v] + tol { return false }
+    }
+    true
+}
+
+/// Adds `sum(val * x[idx]) >= rhs`, with its slack basic.
+pub fn Lp.add_row(mut lp: Lp, idx: Vec<u64>, val: Vec<f64>, rhs: f64) {
+    let n = lp.n
+    let w = lp.w
+    let row: Vec<f64> = Vec.filled(w, 0.0)
+    let coef: Vec<f64> = Vec.filled(n, 0.0)
+    for k in 0..idx.len() {
+        coef[idx[k]] = val[k]
+        lp.rows.idx.push(idx[k])
+        lp.rows.val.push(val[k])
+    }
+    lp.rows.start.push(lp.rows.idx.len())
+    lp.probe.clear()
+    for j in 0..w {
+        let v = lp.nonbasic[j]
+        if v == n - 1 { for k in 0..n { if lp.gone[k] { row[j] = row[j] + coef[k] * lp.x[k] } } } else if v < n { row[j] = coef[v] }
+    }
+    for i in 0..lp.m {
+        let v = lp.basis[i]
+        if v < n && coef[v] != 0.0 { axpy(mut row.slice_mut(0, w), coef[v], lp.t.view_of()[i * w..i * w + w]) }
+    }
+    lp.t.append_copy(row)
+    lp.basis.push(n + lp.m)
+    lp.weight.push(1.0)
+    lp.lo.push(rhs)
+    lp.hi.push(std.f64.INFINITY)
+    lp.tol.push(FEAS_TOL)
+    lp.x.push(0.0)
+    lp.m += 1
+}
+
+/// Drops rows from `keep` on that aren't tight (their slack is basic).
+pub fn Lp.purge(mut lp: Lp, keep: u64) {
+    let n = lp.n
+    let gone: Vec<bool> = Vec.filled(lp.m, false)
+    let count: u64 = 0
+    for v in lp.basis { if v >= n + keep { gone[v - n] = true; count += 1 } }
+    if count == 0 { return () }
+    let fresh = Rows.empty()
+    let name: Vec<u64> = Vec.filled(lp.m, 0u64)
+    let lo = lp.lo.slice(0, n); let hi = lp.hi.slice(0, n); let x = lp.x.slice(0, n); let tol = lp.tol.slice(0, n)
+    for i in 0..lp.m {
+        if gone[i] { continue }
+        name[i] = fresh.len()
+        for k in lp.rows.start[i]..lp.rows.start[i + 1] { fresh.idx.push(lp.rows.idx[k]); fresh.val.push(lp.rows.val[k]) }
+        fresh.start.push(fresh.idx.len())
+        lo.push(lp.lo[n + i]); hi.push(lp.hi[n + i]); x.push(lp.x[n + i]); tol.push(lp.tol[n + i])
+    }
+    let w = lp.w
+    let t: Vec<f64> = Vec.with_capacity((lp.m - count) * w)
+    let basis: Vec<u64> = []
+    for i in 0..lp.m {
+        let v = lp.basis[i]
+        if v >= n && gone[v - n] { continue }
+        for j in 0..w { t.push(lp.t[i * w + j]) }
+        basis.push(if v >= n { n + name[v - n] } else { v })
+    }
+    for j in 0..w {
+        let v = lp.nonbasic[j]
+        if v >= n { lp.nonbasic[j] = n + name[v - n] }
+    }
+    lp.rows = fresh; lp.lo = lo; lp.hi = hi; lp.x = x; lp.tol = tol; lp.t = t; lp.basis = basis
+    lp.m -= count
+    lp.weight.truncate(lp.m)
+    lp.probe.clear()
+}

@@ -1,0 +1,7 @@
+/// `milp`: linear and mixed-integer linear programs, solved in pure Blood with no FFI.
+Package {
+    name: "milp"
+    version: "0.1.0"
+    caps: [.Scheduler]
+    test_caps: [.Scheduler]
+}

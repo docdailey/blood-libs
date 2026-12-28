@@ -1,0 +1,234 @@
+namespace milp.tests
+
+fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) <= 0.000001 * std.f64.max(1.0, b.abs()) }
+
+test "linear program with a known answer" {
+    let m = milp.Model.maximizing()
+    let x = m.real(0.0, std.f64.INFINITY, 3.0)?
+    let y = m.real(0.0, std.f64.INFINITY, 5.0)?
+    m.at_most([x.times(1.0)], 4.0)?
+    m.at_most([y.times(2.0)], 12.0)?
+    m.at_most([x.times(3.0), y.times(2.0)], 18.0)?
+    let s = m.solve(milp.Options {})?
+    assert s.status == .Optimal
+    assert near(s.objective, 36.0)
+    assert near(s.value(x), 2.0) && near(s.value(y), 6.0)
+}
+
+test "knapsack" {
+    let m = milp.Model.maximizing()
+    let a = m.bin(60.0)?
+    let b = m.bin(100.0)?
+    let c = m.bin(120.0)?
+    m.at_most([a.times(10.0), b.times(20.0), c.times(30.0)], 50.0)?
+    let s = m.solve(milp.Options {})?
+    assert s.status == .Optimal
+    assert near(s.objective, 220.0)
+    assert s.value(a) == 0.0 && s.value(b) == 1.0 && s.value(c) == 1.0
+}
+
+test "infeasible, both plainly and only for whole numbers" {
+    let m = milp.Model.new()
+    let x = m.real(0.0, 1.0, 1.0)?
+    m.at_least([x.times(1.0)], 2.0)?
+    assert m.solve(milp.Options {})?.status == .Infeasible
+
+    let w = milp.Model.new()
+    let p = w.int(0.0, 10.0, 1.0)?
+    let q = w.int(0.0, 10.0, 1.0)?
+    w.exactly([p.times(2.0), q.times(4.0)], 7.0)?
+    assert w.solve(milp.Options {})?.status == .Infeasible
+}
+
+test "unbounded" {
+    let m = milp.Model.maximizing()
+    let x = m.real(0.0, std.f64.INFINITY, 1.0)?
+    let y = m.real(0.0, std.f64.INFINITY, 0.0)?
+    m.at_most([x.times(1.0), y.times(-1.0)], 1.0)?
+    assert m.solve(milp.Options {})?.status == .Unbounded
+}
+
+test "free variables, ranges and repeated terms" {
+    let m = milp.Model.new()
+    let x = m.real(std.f64.NEG_INFINITY, std.f64.INFINITY, 1.0)?
+    let y = m.real(-5.0, 5.0, 1.0)?
+    m.range(-3.0, [x.times(1.0), x.times(1.0), y.times(1.0)], 8.0)?
+    m.at_least([x.times(1.0), y.times(-1.0)], -4.0)?
+    let s = m.solve(milp.Options {})?
+    assert s.status == .Optimal
+    // y goes to its lower bound, -5; then 2x + y >= -3 holds x at 1.
+    assert near(s.objective, -4.0)
+    assert near(s.value(x), 1.0) && near(s.value(y), -5.0)
+}
+
+test "no variables, no constraints" {
+    let s = milp.Model.new().solve(milp.Options {})?
+    assert s.status == .Optimal && s.objective == 0.0
+    let m = milp.Model.new()
+    let x = m.int(-2.5, 7.5, 1.0)?
+    let t = m.solve(milp.Options {})?
+    assert t.status == .Optimal && t.value(x) == -2.0
+}
+
+test "bad input is refused" {
+    let m = milp.Model.new()
+    assert (try m.real(2.0, 1.0, 0.0)) == .Err(milp.Error.EmptyRange)
+    assert (try m.real(0.0, 1.0, std.f64.NAN)) == .Err(milp.Error.BadNumber)
+    assert (try m.at_most([milp.Var { index: 4 }.times(1.0)], 1.0)) == .Err(milp.Error.UnknownVar { index: 4 })
+}
+
+test "a node limit never claims optimality" {
+    let m = milp.Model.maximizing()
+    let vars: Vec<milp.Var> = []
+    for i in 0..30u64 { vars.push(m.bin((7 * i % 23 + 11).to_f64())?) }
+    for r in 0..6u64 {
+        let terms = vars.map { v => v.times(((v.index * 13 + r * 17) % 29 + 5).to_f64()) }
+        m.at_most(terms, 120.0)?
+    }
+    let s = m.solve(milp.Options { nodes: 1, cut_rounds: 0 })?
+    assert s.status is .Feasible | .Unknown
+    if s.status == .Feasible { assert s.bound >= s.objective }
+}
+
+/// The best objective over every whole-number point of a small box, by trying them all.
+fn brute(m: milp.Model) -> Option<f64> {
+    let n = m.lo.len()
+    let x = m.lo.clone()
+    let best: Option<f64> = .None
+    while true {
+        if m.accepts(x.view_of(), 0.0000001) {
+            let v = m.objective_at(x.view_of())
+            best = if best is .Some(b) { .Some(if m.maximize { std.f64.max(b, v) } else { std.f64.min(b, v) }) } else { .Some(v) }
+        }
+        let j: u64 = 0
+        while j < n && x[j] == m.hi[j] { x[j] = m.lo[j]; j += 1 }
+        if j == n { break }
+        x[j] = x[j] + 1.0
+    }
+    best
+}
+
+/// A cheap repeatable random stream.
+struct Rng { state: u64 }
+
+fn Rng.below(mut r: Rng, n: u64) -> u64 {
+    let s = r.state
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    r.state = s
+    (s >> 11) % n
+}
+
+fn random_model(seed: u64) -> milp.Model fails { milp.Error } {
+    let r = Rng { state: seed * 7919 + 104729 }
+    let m = if r.below(2) == 0 { milp.Model.new() } else { milp.Model.maximizing() }
+    let n = 2 + r.below(5)
+    for _ in 0..n {
+        let lo = r.below(4).to_f64() - 2.0
+        m.int(lo, lo + r.below(4).to_f64(), r.below(21).to_f64() - 10.0)?
+    }
+    for _ in 0..1 + r.below(5) {
+        let terms: Vec<milp.Term> = []
+        for j in 0..n { if r.below(4) != 0 { terms.push(milp.Var { index: j }.times(r.below(15).to_f64() - 7.0)) } }
+        let rhs = r.below(25).to_f64() - 8.0
+        let kind = r.below(5)
+        if kind == 0 { m.exactly(terms, rhs)? } else if kind < 3 { m.at_most(terms, rhs)? } else if kind == 3 { m.at_least(terms, rhs)? } else { m.range(rhs - 6.0, terms, rhs)? }
+    }
+    m
+}
+
+test "matches trying every point" (seed: u64) {
+    for k in 0..150u64 {
+        let m = random_model(seed * 1000 + k)?
+        let want = brute(m)
+        for rounds in [0u64, 8] {
+            let s = m.solve(milp.Options { cut_rounds: rounds })?
+            if want is .Some(v) {
+                assert s.status == .Optimal
+                assert near(s.objective, v)
+                assert m.accepts(s.values.view_of(), 0.000001)
+            } else { assert s.status == .Infeasible }
+        }
+    }
+}
+
+test "reads MPS" {
+    let text = "NAME T\nROWS\n N COST\n L LIM1\n G LIM2\n E MYEQN\nCOLUMNS\n MARKER 'MARKER' 'INTORG'\n X COST 1 LIM1 1\n X LIM2 1\n MARKER 'MARKER' 'INTEND'\n Y COST 2 LIM1 1\n Y MYEQN -1\n Z COST -1 MYEQN 1\nRHS\n RHS LIM1 4 LIM2 1\n RHS MYEQN 7 COST -10\nBOUNDS\n UP BND X 4\n LO BND Y -1\n UP BND Y 1\nENDATA\n"
+    let m = milp.Model.from_mps(text)?
+    assert m.whole[0] && !m.whole[1]
+    let s = m.solve(milp.Options {})?
+    assert s.status == .Optimal
+    // Z = 7 + Y, so the cost is X + Y - 7 + 10, least at X = 1, Y = -1.
+    assert near(s.objective, 3.0)
+    assert (try milp.Model.from_mps("ROWS\n N C\n")) is .Err(_)
+}
+
+/// Opening a site costs a fixed amount and unlocks a large capacity, so a hair of rounding on the
+/// yes/no variable is worth real volume. Checked by solving every open/closed pattern as an LP.
+test "big capacities behind yes/no choices" (seed: u64) {
+    let r = Rng { state: seed * 6151 + 98317 }
+    for _ in 0..12u64 {
+        let sites = 3 + r.below(3); let stores = 3 + r.below(4)
+        let fixed = Vec.from_fn<f64>(sites) { _ => (r.below(900000) + 100000).to_f64() }
+        let ship = Vec.from_fn<f64>(sites * stores) { _ => (r.below(9000) + 100).to_f64() / 10.0 }
+        let need = Vec.from_fn<f64>(stores) { _ => (r.below(1500) + 10).to_f64() }
+        let best: f64 = std.f64.INFINITY
+        for mask in 0..(1u64 << sites) {
+            let s = depots(fixed, ship, need, .Some(mask))?.solve(milp.Options {})?
+            if s.status == .Optimal { best = std.f64.min(best, s.objective) }
+        }
+        let m = depots(fixed, ship, need, .None)?
+        for rounds in [0u64, 12] {
+            let s = m.solve(milp.Options { cut_rounds: rounds })?
+            assert s.status == .Optimal
+            assert near(s.objective, best)
+            assert m.accepts(s.values.view_of(), 0.000001)
+        }
+    }
+}
+
+fn depots(fixed: Vec<f64>, ship: Vec<f64>, need: Vec<f64>, open: Option<u64>) -> milp.Model fails { milp.Error } {
+    let m = milp.Model.new()
+    let cap: f64 = 5000.0
+    for i in 0..fixed.len() {
+        if open is .Some(mask) {
+            let on = ((mask >> i) & 1).to_f64()
+            m.real(on, on, fixed[i])?
+        } else { m.bin(fixed[i])? }
+    }
+    let at = fixed.len()
+    for c in ship { m.real(0.0, std.f64.INFINITY, c)? }
+    for j in 0..need.len() {
+        let terms = Vec.from_fn<milp.Term>(at) { i => milp.Var { index: at + i * need.len() + j }.times(1.0) }
+        m.exactly(terms, need[j])?
+    }
+    for i in 0..at {
+        let terms = Vec.from_fn<milp.Term>(need.len()) { j => milp.Var { index: at + i * need.len() + j }.times(1.0) }
+        terms.push(milp.Var { index: i }.times(-cap))
+        m.at_most(terms, 0.0)?
+    }
+    m
+}
+
+test "threads change neither the answer nor its repeatability" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        for k in 0..20u64 {
+            let r = Rng { state: seed * 3571 + k * 97 + 11 }
+            let m = milp.Model.maximizing()
+            let vars: Vec<milp.Var> = []
+            for _ in 0..25u64 { vars.push(m.bin((r.below(40) + 10).to_f64())?) }
+            for _ in 0..4u64 {
+                let terms = vars.map { v => v.times((r.below(40) + 5).to_f64()) }
+                m.at_most(terms, 250.0)?
+            }
+            let one = m.solve(milp.Options {})?
+            let a = m.solve_parallel(milp.Options { threads: 6 })?
+            let b = m.solve_parallel(milp.Options { threads: 6 })?
+            assert one.status == .Optimal && a.status == .Optimal
+            assert near(a.objective, one.objective)
+            assert m.accepts(a.values.view_of(), 0.000001)
+            assert a.values == b.values && a.nodes == b.nodes && a.pivots == b.pivots
+        }
+    }
+}

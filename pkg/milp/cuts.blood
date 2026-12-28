@@ -1,0 +1,109 @@
+/// Gomory mixed-integer cuts, read straight off the tableau. Only used with root bounds, so every
+/// cut holds for the whole search.
+namespace milp
+
+priv struct Cut { priv idx: Vec<u64>, priv val: Vec<f64>, priv rhs: f64, priv power: f64 }
+
+/// How far `x` is above a whole number.
+priv fn part(x: f64) -> f64 { x - x.floor() }
+
+/// The cut from tableau row `r`, or `.None` when it would be weak or numerically risky.
+/// `unit[i]` is the step row `i`'s slack moves in (`0`: any amount).
+priv fn cut_from(lp: Lp, r: u64, whole: Vec<bool>, unit: Vec<f64>) -> Option<Cut> {
+    let n = lp.n
+    let f0 = part(lp.x[lp.basis[r]])
+    if f0 < 0.01 || f0 > 0.99 { return .None }
+    let pi: Vec<f64> = Vec.filled(n, 0.0)
+    let rhs: f64 = 1.0
+    for j in 0..lp.w {
+        let g = lp.t[r * lp.w + j]
+        let v = lp.nonbasic[j]
+        if g == 0.0 || lp.lo[v] == lp.hi[v] { continue }
+        let at_lo = lp.x[v] == lp.lo[v]
+        if !at_lo && lp.x[v] != lp.hi[v] {
+            if g.abs() < 0.000000000001 { continue }
+            return .None
+        }
+        let bound = lp.x[v]
+        let a = if at_lo { -g } else { g }
+        let u = if v < n { if whole[v] { 1.0 } else { 0.0 } } else { unit[v - n] }
+        let steps = u > 0.0 && std.f64.abs(bound / u - (bound / u).round()) < 0.000000001
+        let c: f64 = 0.0
+        if steps {
+            let f = part(a * u)
+            // A hair away from whole is rounding noise; the weaker reading keeps the cut valid.
+            c = if f < 0.0000000001 || f > 0.9999999999 { 0.0000000001 / std.f64.min(f0, 1.0 - f0) } else if f <= f0 { f / f0 } else { (1.0 - f) / (1.0 - f0) }
+            c = c / u
+        } else {
+            c = if a > 0.0 { a / f0 } else { -(a / (1.0 - f0)) }
+        }
+        let signed = if at_lo { c } else { -c }
+        rhs += signed * bound
+        if v < n { pi[v] = pi[v] + signed } else {
+            for k in lp.rows.start[v - n]..lp.rows.start[v - n + 1] {
+                let at = lp.rows.idx[k]
+                pi[at] = pi[at] + signed * lp.rows.val[k]
+            }
+        }
+    }
+    let top: f64 = 0.0
+    for p in pi { top = std.f64.max(top, p.abs()) }
+    if !(top > 0.0000001) || !top.is_finite() { return .None }
+    let idx: Vec<u64> = []; let val: Vec<f64> = []
+    let activity: f64 = 0.0
+    let norm: f64 = 0.0
+    for j in 0..n {
+        let p = pi[j] / top
+        if p == 0.0 { continue }
+        if p.abs() < 0.000001 {
+            // Too small to keep: replace it by its largest possible contribution.
+            let far = if p > 0.0 { lp.hi[j] } else { lp.lo[j] }
+            if !far.is_finite() { return .None }
+            rhs -= p * top * far
+            continue
+        }
+        idx.push(j); val.push(p)
+        activity += p * lp.x[j]
+        norm += p * p
+    }
+    if idx.len() == 0 || idx.len() > 200 + n / 5 { return .None }
+    let level = rhs / top
+    level -= 0.000000001 * std.f64.max(1.0, level.abs())
+    let power = (level - activity) / norm.sqrt()
+    if !(power > 0.0001) { return .None }
+    .Some(Cut { idx, val, rhs: level, power })
+}
+
+/// Adds the strongest cuts that aren't near-copies of each other. Returns how many.
+pub fn Lp.add_cuts(mut lp: Lp, whole: Vec<bool>, mut unit: Vec<f64>, limit: u64) -> u64 {
+    let found: Vec<Cut> = []
+    for r in 0..lp.m {
+        let v = lp.basis[r]
+        if v >= lp.n || !whole[v] { continue }
+        if cut_from(lp, r, whole, unit) is .Some(cut) { found.push(cut.clone()) }
+        if found.len() >= 400 { break }
+    }
+    found.sort_by { (a: Cut, b: Cut) -> Ordering => if a.power > b.power { .Less } else if a.power < b.power { .Greater } else { .Equal } }
+    let kept: Vec<Vec<f64>> = []
+    let count: u64 = 0
+    for cut in found {
+        if count == limit { break }
+        let size: f64 = 0.0
+        for v in cut.val { size += v * v }
+        size = size.sqrt()
+        let dense: Vec<f64> = Vec.filled(lp.n, 0.0)
+        for k in 0..cut.idx.len() { dense[cut.idx[k]] = cut.val[k] / size }
+        let alike = false
+        for other in kept {
+            let dot: f64 = 0.0
+            for k in 0..cut.idx.len() { dot += other[cut.idx[k]] * cut.val[k] / size }
+            if dot > 0.95 { alike = true; break }
+        }
+        if alike { continue }
+        lp.add_row(cut.idx, cut.val, cut.rhs)
+        unit.push(0.0)
+        kept.push(move dense)
+        count += 1
+    }
+    count
+}
