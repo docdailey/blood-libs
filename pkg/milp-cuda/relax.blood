@@ -11,11 +11,12 @@ priv const SOURCE: str = r#"
 //   A_CUT, T_CUT      long rows come cut into pieces: then `val` holds a sum for each piece
 //   A_EACH, T_EACH    how long every row is, if they are all alike, or 0
 //   NO_HI             no variable has an upper limit
+//   SPLIT              every entry is a row's factor times a column's: scale what goes in and what comes out instead of reading entries
 // Fetches go out four at a time, so a thread waits for them together rather than one by one.
 template <bool CUT, unsigned SAME, typename INDEX> __device__ __forceinline__ REAL along(IN(unsigned) from, IN(INDEX) idx, IN(REAL) val, IN(REAL) x, unsigned i) {
     REAL s = 0;
     unsigned q = SAME ? i * SAME : from[i], end = SAME ? q + SAME : from[i + 1];
-#define ONE(q) (CUT ? val[q] : val[q] * x[idx[q]])
+#define ONE(q) (CUT ? val[q] : SPLIT ? x[idx[q]] : val[q] * x[idx[q]])
     for (; q + 4 <= end; q += 4) s += (ONE(q) + ONE(q + 1)) + (ONE(q + 2) + ONE(q + 3));
     for (; q < end; q++) s += ONE(q);
     return s;
@@ -25,26 +26,29 @@ extern "C" {
 // Per variable: move against the reduced cost. Per constraint: move the price. Unless this is the last step
 // for now, each blends its result for the next one, and only the last writes `next`.
 __global__ void cols(OUT(REAL) x, OUT(REAL) next, OUT(REAL) bar, IN(REAL) start, IN(REAL) y, IN(REAL) cost, IN(REAL) lo, IN(REAL) hi,
-    IN(unsigned) from, IN(T_INDEX) idx, IN(REAL) val, double k, double tau, TAIL) {
+    IN(unsigned) from, IN(T_INDEX) idx, IN(REAL) val, IN(REAL) by, double k, double tau, TAIL) {
     EACH
-    REAL v = x[i], n = v - (REAL)tau * (cost[i] - along<T_CUT, T_EACH>(from, idx, val, y, i));
+    REAL scale = SPLIT ? by[i] : 1, v = x[i], n = v - (REAL)tau * (cost[i] - scale * along<T_CUT, T_EACH>(from, idx, val, y, i));
     if (n < lo[i]) n = lo[i];
 #if !NO_HI
     if (n > hi[i]) n = hi[i];
 #endif
-    bar[i] = 2 * n - v;
+    bar[i] = scale * (2 * n - v);
     if (round + 1 == rounds) next[i] = n; else x[i] = mix(v, n, start[i], (REAL)(k + round + 1));
 }
 __global__ void rows(OUT(REAL) y, OUT(REAL) next, IN(REAL) bar, IN(REAL) start, IN(REAL) base, IN(REAL) lo, IN(REAL) hi,
-    IN(unsigned) from, IN(A_INDEX) idx, IN(REAL) val, double k, double sigma, TAIL) {
+    IN(unsigned) from, IN(A_INDEX) idx, IN(REAL) val, IN(REAL) by, OUT(REAL) price, double k, double sigma, TAIL) {
     EACH
-    REAL v = y[i], ax = along<A_CUT, A_EACH>(from, idx, val, bar, i);
+    REAL scale = SPLIT ? by[i] : 1, v = y[i], ax = scale * along<A_CUT, A_EACH>(from, idx, val, bar, i);
     REAL low = v - (REAL)sigma * (ax - lo[i]), high = v - (REAL)sigma * (ax - hi[i]); // a missing side gives an infinity of the right sign
     REAL n = base[i] + low > 0 ? low : base[i] + high < 0 ? high : -base[i];
-    if (round + 1 == rounds) next[i] = n; else y[i] = mix(v, n, start[i], (REAL)(k + round + 1));
+    if (round + 1 == rounds) next[i] = n;
+    else { REAL w = mix(v, n, start[i], (REAL)(k + round + 1)); y[i] = w; if (SPLIT) price[i] = scale * w; }
 }
 __global__ void blend(OUT(REAL) y, IN(REAL) next, IN(REAL) start, double k, TAIL) { EACH y[i] = mix(y[i], next[i], start[i], (REAL)k); }
 __global__ void minus(IN(REAL) a, IN(REAL) b, OUT(REAL) out, TAIL) { EACH out[i] = a[i] - b[i]; }
+__global__ void minus_by(IN(REAL) a, IN(REAL) b, OUT(REAL) out, IN(REAL) by, TAIL) { EACH out[i] = (a[i] - b[i]) * by[i]; }
+__global__ void times(IN(REAL) a, IN(REAL) by, OUT(REAL) out, TAIL) { EACH out[i] = a[i] * by[i]; }
 }
 "#
 
@@ -52,7 +56,9 @@ __global__ void minus(IN(REAL) a, IN(REAL) b, OUT(REAL) out, TAIL) { EACH out[i]
 priv struct Desk {
     priv n: u64, priv m: u64
     priv kit: cuda.Kit
-    priv cols: cuda.Kernel, priv rows: cuda.Kernel, priv blend: cuda.Kernel
+    priv cols: cuda.Kernel, priv rows: cuda.Kernel, priv blend: cuda.Kernel, priv times: cuda.Kernel
+    // Where every entry is a row's factor times a column's: the scales, and `y` times its scale. Otherwise unused.
+    priv split: bool, priv left: cuda.Buffer, priv right: cuda.Buffer, priv price: cuda.Buffer
     priv a: cuda.Sparse, priv t: cuda.Sparse
     priv x: cuda.Buffer, priv next_x: cuda.Buffer, priv bar: cuda.Buffer, priv start_x: cuda.Buffer
     priv cost: cuda.Buffer, priv lo: cuda.Buffer, priv hi: cuda.Buffer
@@ -66,6 +72,9 @@ priv fn define(name: str, v: u64) -> str { "#define $name $v\n" }
 priv fn one(yes: bool) -> u64 { if yes { 1 } else { 0 } }
 priv fn index(short: bool) -> str { if short { "unsigned short" } else { "unsigned" } }
 
+/// A buffer can't be empty, even one that is never read.
+priv fn or_none(v: Vec<f64>) -> Vec<f64> { if v.len() > 0 { v } else { [0.0] } }
+
 /// How long every row is, or 0 if they differ or are cut.
 priv fn alike(m: cuda.Sparse, from: Vec<u64>) -> u64 {
     if m.pieces > 0 || m.rows == 0 { return 0 }
@@ -75,26 +84,35 @@ priv fn alike(m: cuda.Sparse, from: Vec<u64>) -> u64 {
 
 priv fn Desk.set_up(g: cuda.Gpu, model: milp.Model, s: milp.Scaled, wide: bool) -> Desk needs { cuda.Driver } fails { cuda.Error } {
     let n = s.t.len(); let m = s.a.len()
+    let split = s.by_row.len() > 0
     let kit = cuda.Kit.new(g, wide)?
-    let a = kit.sparse(g, s.a.start, s.a.idx, s.a.val)?
-    let t = kit.sparse(g, s.t.start, s.t.idx, s.t.val)?
+    let plain: Vec<f64> = if split { Vec.filled(s.a.val.len(), 1.0) } else { [] }
+    let a = kit.sparse(g, s.a.start, s.a.idx, if split { plain } else { s.a.val })?
+    let t = kit.sparse(g, s.t.start, s.t.idx, if split { plain } else { s.t.val })?
     let open = for v in model.hi { if v.is_finite() { break false } } else { true }
-    g.compile("#define REAL ${if wide { "double" } else { "float" }}\n#define A_INDEX ${index(a.short)}\n#define T_INDEX ${index(t.short)}\n${define("A_CUT", one(a.pieces > 0))}${define("T_CUT", one(t.pieces > 0))}${define("A_EACH", alike(a, s.a.start))}${define("T_EACH", alike(t, s.t.start))}${define("NO_HI", one(open))}$SOURCE")?
+    g.compile("#define REAL ${if wide { "double" } else { "float" }}\n#define A_INDEX ${index(a.short)}\n#define T_INDEX ${index(t.short)}\n${define("A_CUT", one(a.pieces > 0))}${define("T_CUT", one(t.pieces > 0))}${define("A_EACH", alike(a, s.a.start))}${define("T_EACH", alike(t, s.t.start))}${define("NO_HI", one(open))}${define("SPLIT", one(split))}$SOURCE")?
     let d = Desk {
         n, m, kit, a, t
-        cols: g.kernel("cols")?, rows: g.kernel("rows")?, blend: g.kernel("blend")?
+        cols: g.kernel("cols")?, rows: g.kernel("rows")?, blend: g.kernel("blend")?, times: g.kernel("times")?
+        split, left: kit.buffer_from(g, or_none(s.by_row))?, right: kit.buffer_from(g, or_none(s.by_col))?, price: kit.buffer(g, m)?
         x: kit.buffer(g, n)?, next_x: kit.buffer(g, n)?, bar: kit.buffer(g, n)?, start_x: kit.buffer(g, n)?, cost: kit.buffer(g, n)?, lo: kit.buffer(g, n)?, hi: kit.buffer(g, n)?
         y: kit.buffer(g, m)?, next_y: kit.buffer(g, m)?, start_y: kit.buffer(g, m)?, base: kit.buffer(g, m)?, row_lo: kit.buffer(g, m)?, row_hi: kit.buffer(g, m)?
         part_x: g.buffer_bytes(cuda.parts_of(n) * 8)?, part_y: g.buffer_bytes(cuda.parts_of(m) * 8)?, part_c: g.buffer_bytes(cuda.parts_of(m) * 8)?
         measure: cuda.Plan.new(), restart: cuda.Plan.new()
     }
     let dx = d.kit.buffer(g, n)?; let dy = d.kit.buffer(g, m)?; let adx = d.kit.buffer(g, m)?
-    let minus = g.kernel("minus")?
-    d.measure.add(minus, n, [d.x, d.next_x, dx], [])
-    d.measure.add(minus, m, [d.y, d.next_y, dy], [])
+    if split {
+        let minus = g.kernel("minus_by")?
+        d.measure.add(minus, n, [d.x, d.next_x, dx, d.right], [])
+        d.measure.add(minus, m, [d.y, d.next_y, dy, d.left], [])
+    } else {
+        let minus = g.kernel("minus")?
+        d.measure.add(minus, n, [d.x, d.next_x, dx], [])
+        d.measure.add(minus, m, [d.y, d.next_y, dy], [])
+    }
     d.kit.add_spmv(mut d.measure, d.a, dx, adx)
-    d.kit.add_fold(mut d.measure, .Dot, dx, dx, n, d.part_x)
-    d.kit.add_fold(mut d.measure, .Dot, dy, dy, m, d.part_y)
+    d.kit.add_fold(mut d.measure, .Gap, d.x, d.next_x, n, d.part_x)
+    d.kit.add_fold(mut d.measure, .Gap, d.y, d.next_y, m, d.part_y)
     d.kit.add_fold(mut d.measure, .Dot, dy, adx, m, d.part_c)
     d.kit.add_fold(mut d.restart, .Gap, d.start_x, d.next_x, n, d.part_x)
     d.kit.add_fold(mut d.restart, .Gap, d.start_y, d.next_y, m, d.part_y)
@@ -128,11 +146,17 @@ priv fn Desk.act(d: Desk, g: cuda.Gpu, s: milp.Scaled, mut p: milp.Report, act: 
             }
             let (t_from, t_val) = if d.t.pieces > 0 { (d.t.first, d.t.part) } else { (d.t.from, d.t.val) }
             let (a_from, a_val) = if d.a.pieces > 0 { (d.a.first, d.a.part) } else { (d.a.from, d.a.val) }
+            if d.split {
+                let ready = cuda.Plan.new()
+                ready.add(d.times, d.m, [d.y, d.left, d.price], [])
+                let _ = g.run(ready, 1)?
+            }
             let steps = cuda.Plan.new()
-            d.kit.add_pieces(mut steps, d.t, d.y)
-            steps.add(d.cols, d.n, [d.x, d.next_x, d.bar, d.start_x, d.y, d.cost, d.lo, d.hi, t_from, d.t.idx, t_val], [at.0, at.1, t.0, t.1])
+            let price = if d.split { d.price } else { d.y }
+            d.kit.add_pieces(mut steps, d.t, price)
+            steps.add(d.cols, d.n, [d.x, d.next_x, d.bar, d.start_x, price, d.cost, d.lo, d.hi, t_from, d.t.idx, t_val, d.right], [at.0, at.1, t.0, t.1])
             d.kit.add_pieces(mut steps, d.a, d.bar)
-            steps.add(d.rows, d.m, [d.y, d.next_y, d.bar, d.start_y, d.base, d.row_lo, d.row_hi, a_from, d.a.idx, a_val], [at.0, at.1, u.0, u.1])
+            steps.add(d.rows, d.m, [d.y, d.next_y, d.bar, d.start_y, d.base, d.row_lo, d.row_hi, a_from, d.a.idx, a_val, d.left, d.price], [at.0, at.1, u.0, u.1])
             let work = g.start(steps, count)?
             // Queue the measuring too, rather than wait twice.
             let measuring = try { g.start(d.measure, 1)? } catch { e => { let _ = g.wait(move work)?; fail e } }
@@ -150,6 +174,8 @@ priv fn Desk.act(d: Desk, g: cuda.Gpu, s: milp.Scaled, mut p: milp.Report, act: 
 /// Like `milp.Model.relax`, on the first NVIDIA GPU, in 64 bits if `wide` and otherwise 32. Accuracy and
 /// bounds are checked in 64 bits on the processor either way.
 pub fn relax(m: milp.Model, opt: milp.RelaxOptions, wide: bool) -> milp.Relaxed needs { cuda.Driver, std.tasks.Tasks } fails { cuda.Error } {
+    let from = std.perf.now_ns()
+    if m.trimmed() is .Some(t) { return t.restored(m, relax(t.model, opt.after(from), wide)?) }
     let g = cuda.Gpu.open()?
     defer cuda.Gpu.close(move g)
     let run = m.begin_relax(opt, true)

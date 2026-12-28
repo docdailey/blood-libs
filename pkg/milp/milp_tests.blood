@@ -270,6 +270,48 @@ test "large-model methods agree with the exact solver" (seed: u64) {
     }
 }
 
+/// The bound that `prices` prove for `m`, where every variable has both limits and `m` minimizes.
+fn proved(m: milp.Model, prices: Vec<f64>) -> f64 {
+    let sum = m.offset; let d = m.cost.clone()
+    for i in 0..m.rows.len() {
+        let y = prices[i]
+        if y != 0.0 { sum += y * if y > 0.0 { m.row_lo[i] } else { m.row_hi[i] } }
+        for k in m.rows.start[i]..m.rows.start[i + 1] { let j = m.rows.idx[k]; d[j] = d[j] - y * m.rows.val[k] }
+    }
+    for j in 0..d.len() { sum += d[j] * if d[j] > 0.0 { m.lo[j] } else { m.hi[j] } }
+    sum
+}
+
+test "trimming a model changes neither its answer nor what the prices prove" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let trimmed: u64 = 0
+        for k in 0..20u64 {
+            // A covering model with some variables fixed, directly or by constraints on one variable, some of them in a chain.
+            let m = cover_model(seed * 100 + k, 12, 30)?
+            for j in 0..30u64 { m.whole[j] = false }
+            let at = seed * 7 + k * 13
+            let v = Vec.from_fn<milp.Var>(6) { q => milp.Var { index: (at + q * 5) % 30 } }
+            m.exactly([v[0].times(2.0)], 1.0)?
+            m.at_most([v[0].times(1.0), v[1].times(-4.0)], -1.5)?
+            m.at_least([v[2].times(-3.0)], -1.2)?
+            m.exactly([v[0].times(1.0), v[3].times(2.0)], 1.5)?
+            m.at_least([v[5].times(1.0)], 0.25)?
+            m.at_least([v[5].times(4.0)], 2.0)?
+            m.lo[v[4].index] = 0.75; m.hi[v[4].index] = 0.75
+            let exact = m.solve(milp.Options {})?
+            let r = m.relax(milp.RelaxOptions { tolerance: 0.0000001 })
+            if exact.status != .Optimal { continue }
+            assert m.trimmed() is .Some(t) && t.model.rows.len() < m.rows.len() && t.model.lo.len() < m.lo.len()
+            trimmed += 1
+            assert r.solved && r.values.len() == m.lo.len() && r.prices.len() == m.rows.len()
+            assert std.f64.abs(r.objective - exact.objective) < 0.0001
+            assert std.f64.abs(proved(m, r.prices) - exact.objective) < 0.0001
+            assert std.f64.abs(r.values[v[0].index] - 0.5) < 0.000001 && std.f64.abs(r.values[v[3].index] - 0.5) < 0.000001
+        }
+        assert trimmed > 5
+    }
+}
+
 test "a rough bound holds for maximizing and unlimited variables" {
     provide { std.tasks.PoolTasks } {
         let m = milp.Model.maximizing()

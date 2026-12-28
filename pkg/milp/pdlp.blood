@@ -13,6 +13,12 @@ namespace milp
     pub iterations: u64 = 1_000_000
 }
 
+/// The same options with the time since `from` (by `std.perf.now_ns`) already spent.
+pub fn RelaxOptions.after(o: RelaxOptions, from: u64) -> RelaxOptions {
+    let spent = (std.perf.now_ns() - from) / 1_000_000
+    RelaxOptions { tolerance: o.tolerance, iterations: o.iterations, time_ms: if o.time_ms == 0 { 0 } else if o.time_ms > spent { o.time_ms - spent } else { 1 } }
+}
+
 /// What a relaxation found.
 pub struct Relaxed {
     /// Whether `tolerance` was reached.
@@ -37,6 +43,11 @@ pub struct Scaled {
     pub a: Rows
     /// `a` by columns.
     pub t: Rows
+    /// Factors for the rows and, in `by_col`, for the columns whose products are the entries of `a`, if there are
+    /// such; otherwise both are empty. An engine can then work from these alone, without reading any entry.
+    pub by_row: Vec<f64>
+    /// See `by_row`.
+    pub by_col: Vec<f64>
     /// Cost of each variable, less what `base` already pays.
     pub cost: Vec<f64>
     /// Lowest value of each variable.
@@ -101,7 +112,7 @@ fn Rows.flip(r: Rows, n: u64) -> Rows {
 }
 
 /// A bound on the minimum of `cost` that holds for any prices `y`, from the unscaled model.
-fn dual_bound(rows: Rows, across: Rows, cost: Vec<f64>, lo: Vec<f64>, hi: Vec<f64>, row_lo: Vec<f64>, row_hi: Vec<f64>, y: Vec<f64>) -> f64 {
+fn dual_bound(rows: Rows, across: Rows, cost: Vec<f64>, lo: Vec<f64>, hi: Vec<f64>, row_lo: Vec<f64>, row_hi: Vec<f64>, y: Vec<f64>) -> f64 needs { std.tasks.Tasks } {
     let first = bound_at(rows, across, cost, lo, hi, row_lo, row_hi, y)
     if first.is_finite() { return first }
     // Some price is a hair too high for a variable with no limit. Shrinking them all can mend that.
@@ -122,30 +133,38 @@ fn dual_bound(rows: Rows, across: Rows, cost: Vec<f64>, lo: Vec<f64>, hi: Vec<f6
 }
 
 /// The bound these exact prices prove, or minus infinity.
-priv fn bound_at(rows: Rows, across: Rows, cost: Vec<f64>, lo: Vec<f64>, hi: Vec<f64>, row_lo: Vec<f64>, row_hi: Vec<f64>, y: Vec<f64>) -> f64 {
+priv fn bound_at(rows: Rows, across: Rows, cost: Vec<f64>, lo: Vec<f64>, hi: Vec<f64>, row_lo: Vec<f64>, row_hi: Vec<f64>, y: Vec<f64>) -> f64 needs { std.tasks.Tasks } {
     let sum = 0.0
     for i in 0..rows.len() {
         if y[i] > 0.0 { if row_lo[i].is_finite() { sum += y[i] * row_lo[i] } } else if y[i] < 0.0 { if row_hi[i].is_finite() { sum += y[i] * row_hi[i] } }
     }
-    for j in 0..cost.len() {
-        let d = cost[j]
-        let size = d.abs()
-        for k in across.start[j]..across.start[j + 1] {
-            let i = across.idx[k]
-            // A price that points at a missing side counts as zero.
-            if (y[i] > 0.0 && !row_lo[i].is_finite()) || (y[i] < 0.0 && !row_hi[i].is_finite()) { continue }
-            let v = y[i] * across.val[k]
-            d -= v
-            size += v.abs()
-        }
-        let end = if d > 0.0 { lo[j] } else { hi[j] }
-        if end.is_finite() { sum += d * end } else if d.abs() > 0.000000000000001 * size { return std.f64.NEG_INFINITY }
-    }
+    let n = cost.len()
+    let part: Vec<f64> = Vec.filled(n, 0.0)
+    let size = share(n, across.idx.len())
+    std.tasks.par_for_chunks_mut(mut part.slice_mut(0, n), size) { c, mut some => for q in 0..some.len() { let j = c * size + q; some[q] = bound_of(j, across, cost[j], lo[j], hi[j], row_lo, row_hi, y) } }
+    for v in part { sum += v }
     sum
+}
+
+/// What variable `j` adds to the bound: minus infinity if its reduced cost points at a missing limit.
+priv fn bound_of(j: u64, across: Rows, cost: f64, lo: f64, hi: f64, row_lo: Vec<f64>, row_hi: Vec<f64>, y: Vec<f64>) -> f64 {
+    let d = cost; let size = cost.abs()
+    for k in across.start[j]..across.start[j + 1] {
+        let i = across.idx[k]
+        // A price that points at a missing side counts as zero.
+        if (y[i] > 0.0 && !row_lo[i].is_finite()) || (y[i] < 0.0 && !row_hi[i].is_finite()) { continue }
+        let v = y[i] * across.val[k]
+        d -= v
+        size += v.abs()
+    }
+    let end = if d > 0.0 { lo } else { hi }
+    if end.is_finite() { d * end } else if d.abs() > 0.000000000000001 * size { std.f64.NEG_INFINITY } else { 0.0 }
 }
 
 /// Solves the model without its whole-number rules. Meant for models too large for `solve`.
 pub fn Model.relax(m: Model, opt: RelaxOptions) -> Relaxed needs { std.tasks.Tasks } {
+    let from = std.perf.now_ns()
+    if m.trimmed() is .Some(t) { return t.restored(m, t.model.relax(opt.after(from))) }
     let cores = Cores.new()
     let run = m.begin_relax(opt, false)
     while run.next(m) is .Some(act) { cores.act(run.scaled, mut run.report, act) }
@@ -175,12 +194,13 @@ pub struct Run {
     priv done_x: Vec<f64>, priv done_y: Vec<f64>
     /// How much this round magnifies variables and prices, and what the first round did.
     priv up_x: f64, priv up_y: f64, priv base_x: f64, priv base_y: f64
-    /// The latest relative errors in the constraints and in the prices.
-    priv off_x: f64, priv off_y: f64
+    /// The latest relative error, and the lowest so far with the weight that gave it.
+    priv error: f64, priv best_error: f64, priv best_weight: f64
     priv round: u64, priv total: u64, priv since: u64
     priv k: u64, priv count: u64
-    priv drift: f64, priv first: f64, priv previous: f64, priv entry: f64, priv lowest: f64
-    priv stuck: u64
+    priv first: f64, priv previous: f64, priv entry: f64, priv lowest: f64
+    /// The step at which this round last made real progress.
+    priv gained: u64
     priv restart: bool, priv late: bool
 }
 
@@ -195,8 +215,8 @@ pub fn Model.begin_relax(m: Model, opt: RelaxOptions, rough: bool) -> Run needs 
     let cost = m.cost.map { c => if m.maximize { -c } else { c } }
     let across = m.rows.flip(n)
 
-    // Scale rows and columns so their largest entries are near 1, then by their sums.
-    let left: Vec<f64> = Vec.filled(rows, 1.0); let right: Vec<f64> = Vec.filled(n, 1.0)
+    // Scale rows and columns so entries are near 1 overall, then the largest ones, then by their sums.
+    let (left, right) = evened(m.rows, across)
     for round in 0..11u64 {
         let top = eases(m.rows, left, right, round < 10)
         let side = eases(across, right, left, round < 10)
@@ -205,6 +225,12 @@ pub fn Model.begin_relax(m: Model, opt: RelaxOptions, rough: bool) -> Run needs 
     }
     let a = Rows { start: m.rows.start.clone(), idx: m.rows.idx.clone(), val: scaled_by(m.rows, left, right) }
     let t = Rows { start: across.start.clone(), idx: across.idx.clone(), val: scaled_by(across, right, left) }
+
+    let by_row: Vec<f64> = []; let by_col: Vec<f64> = []
+    if factors(m.rows, across) is .Some((u, v)) {
+        by_row = Vec.from_fn<f64>(rows) { i => left[i] * u[i] }
+        by_col = Vec.from_fn<f64>(n) { j => right[j] * v[j] }
+    }
 
     // Limits the constraints imply let a bound be proved even where the model gives none.
     let lo_known = m.lo.clone(); let hi_known = m.hi.clone()
@@ -231,16 +257,16 @@ pub fn Model.begin_relax(m: Model, opt: RelaxOptions, rough: bool) -> Run needs 
 
     Run {
         true_cost: length(cost), true_rhs: length(Vec.from_fn<f64>(rows) { i => widest(m.row_lo[i], m.row_hi[i]) })
-        scaled: Scaled { a, t, cost: [], lo: [], hi: [], row_lo: [], row_hi: [], base: [] }
+        scaled: Scaled { a, t, by_row, by_col, cost: [], lo: [], hi: [], row_lo: [], row_hi: [], base: [] }
         report: Report { dx: 0.0, dy: 0.0, cross: 0.0, next_x: Vec.filled(n, 0.0), next_y: Vec.filled(rows, 0.0) }
         result: Relaxed { solved: false, values: [], prices: [], objective: std.f64.INFINITY, bound: std.f64.NEG_INFINITY, iterations: 0, error: std.f64.INFINITY }
         opt, rough, deadline, at: .Begin, cost, across, left, right, lo_known, hi_known
         // Power iteration comes from below, so leave some room.
         step: 0.99 / (norm * 1.01), weight: 1.0
         done_x: Vec.from_fn<f64>(n) { j => std.f64.min(std.f64.max(0.0, m.lo[j]), m.hi[j]) }, done_y: Vec.filled(rows, 0.0)
-        up_x: 1.0, up_y: 1.0, base_x: 1.0, base_y: 1.0, off_x: 0.0, off_y: 0.0
+        up_x: 1.0, up_y: 1.0, base_x: 1.0, base_y: 1.0, error: 0.0, best_error: std.f64.INFINITY, best_weight: 1.0
         round: 0, total: 0, since: 0, k: 0, count: 0
-        drift: 0.0, first: 0.0, previous: 0.0, entry: 0.0, lowest: 0.0, stuck: 0, restart: false, late: false
+        first: 0.0, previous: 0.0, entry: 0.0, lowest: 0.0, gained: 0, restart: false, late: false
     }
 }
 
@@ -259,9 +285,9 @@ pub fn Run.next(mut r: Run, m: Model) -> Option<Act> needs { std.tasks.Tasks } {
             r.restart = false
             if r.k == 0 { r.first = moved } else { r.restart = moved <= 0.2 * r.first || (moved <= 0.5 * r.first && moved > r.previous) || r.k.to_f64() >= 0.36 * r.total.to_f64() }
             r.previous = moved
-            // The exact check is slow next to a GPU's steps, so do it less often there.
+            // The exact check is slow next to a GPU's steps, so do it less often there, and less still in a long run.
             r.late = r.deadline != 0 && std.perf.now_ns() > r.deadline
-            if (r.count > 1 && r.since >= if r.rough { 512u64 } else { CHECK_EVERY }) || r.late || r.total >= r.opt.iterations {
+            if (r.count > 1 && r.since >= if r.rough { std.num.max(512, r.total / 32) } else { CHECK_EVERY }) || r.late || r.total >= r.opt.iterations {
                 r.since = 0
                 r.at = .Read
                 return .Some(.Read)
@@ -275,11 +301,11 @@ pub fn Run.next(mut r: Run, m: Model) -> Option<Act> needs { std.tasks.Tasks } {
         .Restarted => {
             let dx = r.report.dx.sqrt(); let dy = r.report.dy.sqrt()
             if dx > 0.0000000001 && dy > 0.0000000001 {
-                let e = std.f64.ln(r.lean() * dx / dy)
-                r.drift += e
-                // Favour whichever of the constraints and the prices is further off, a little.
-                let behind = if r.off_x > 0.0 && r.off_y > 0.0 { std.num.clamp(std.f64.ln(r.off_x / r.off_y), -2.0, 2.0) } else { 0.0 }
-                r.weight = std.num.clamp(std.f64.exp(std.f64.ln(r.weight) - (0.99 * e + 0.01 * r.drift) + 0.1 * behind), 0.00001, 100000.0)
+                // Aim for steps as long in prices as in variables, but go back towards the best weight so far
+                // the further the error has grown since.
+                let trust = std.f64.exp(-0.05 * std.num.clamp(r.error / r.best_error, 1.0, 1000.0))
+                let even = std.f64.ln(r.weight) - std.f64.ln(r.lean() * dx / dy)
+                r.weight = std.num.clamp(std.f64.exp(trust * even + (1.0 - trust) * std.f64.ln(r.best_weight)), 0.00001, 100000.0)
             }
             r.k = 0
         },
@@ -319,7 +345,7 @@ priv fn Run.load(mut r: Run, m: Model) -> Act needs { std.tasks.Tasks } {
     r.scaled.row_hi = Vec.from_fn<f64>(rows) { i => (m.row_hi[i] - ax[i]) * r.left[i] * up_x }
     r.scaled.base = Vec.from_fn<f64>(rows) { i => r.done_y[i] / r.left[i] * up_y }
     r.round += 1
-    r.since = 0; r.k = 0; r.stuck = 0; r.drift = 0.0
+    r.since = 0; r.k = 0; r.gained = r.total
     r.first = std.f64.INFINITY; r.previous = std.f64.INFINITY; r.entry = std.f64.INFINITY; r.lowest = std.f64.INFINITY
     r.at = .Loaded
     .Load
@@ -351,11 +377,12 @@ priv fn Run.check(mut r: Run, m: Model) -> bool needs { std.tasks.Tasks } {
     let gap = (primal - dual).abs() / (1.0 + primal.abs() + dual.abs())
     let off_x = off.sqrt() / (1.0 + r.true_rhs); let off_y = wrong.sqrt() / (1.0 + r.true_cost)
     let error = std.f64.max(gap, std.f64.max(off_x, off_y))
-    r.off_x = off_x; r.off_y = off_y
+    r.error = error
+    if error < r.best_error { r.best_error = error; r.best_weight = r.weight }
     // An engine that ran out of range can't recover: keep the best point so far.
     let last = !error.is_finite() || r.late || r.total >= r.opt.iterations
     if r.entry == std.f64.INFINITY { r.entry = error }
-    r.stuck = if error < 0.9 * r.lowest { 0 } else { r.stuck + 1 }
+    if error < 0.9 * r.lowest { r.gained = r.total }
     r.lowest = std.f64.min(r.lowest, error)
     if error.is_finite() && (error <= r.result.error || last) {
         r.result.bound = std.f64.max(r.result.bound, dual_bound(m.rows, r.across, r.cost, r.lo_known, r.hi_known, m.row_lo, m.row_hi, y))
@@ -365,7 +392,7 @@ priv fn Run.check(mut r: Run, m: Model) -> bool needs { std.tasks.Tasks } {
     if error <= r.opt.tolerance { r.result.solved = true }
     if r.result.solved || last { r.at = .Over; return false }
     // In 32 bits a round can only gain a few digits: then magnify what is left.
-    if r.rough && r.lowest < 0.01 && ((r.lowest < 0.02 * r.entry && r.lowest < 0.0001) || r.stuck > 16) {
+    if r.rough && r.lowest < 0.01 && ((r.lowest < 0.02 * r.entry && r.lowest < 0.0001) || r.total - r.gained > std.num.max(8192, r.total / 3)) {
         r.up_x = r.base_x * zoom(off_x)
         r.up_y = r.base_y * zoom(off_y)
         // Go on from here, not from the best point so far: that can go round in circles.
@@ -387,6 +414,68 @@ priv fn Run.finish(mut r: Run, m: Model) {
 
 /// How many of `n` items each worker should take at a time, given how much `work` they are in all.
 priv fn share(n: u64, work: u64) -> u64 needs { std.tasks.Tasks } { n / std.num.clamp(work / CHUNK_WORK, 1, std.tasks.Tasks.width() * 2) + 1 }
+
+/// Numbers `u` for the rows and `v` for the columns such that every entry is `u[i] * v[j]`, if there are any.
+/// Many models have them: all those with only ones, for a start.
+priv fn factors(r: Rows, across: Rows) -> Option<(Vec<f64>, Vec<f64>)> {
+    let u: Vec<f64> = Vec.filled(r.len(), 0.0); let v: Vec<f64> = Vec.filled(across.len(), 0.0)
+    let due: Vec<u64> = []; let at: u64 = 0
+    for root in 0..r.len() {
+        if u[root] != 0.0 { continue }
+        // Fix one row; that settles its columns, which settle their rows, and so on.
+        u[root] = 1.0; due.push(root)
+        while at < due.len() {
+            let i = due[at]; at += 1
+            for k in r.start[i]..r.start[i + 1] {
+                let j = r.idx[k]; let a = r.val[k]
+                if v[j] != 0.0 {
+                    if (u[i] * v[j] - a).abs() > 0.00000000000001 * a.abs() { return .None }
+                    continue
+                }
+                if a == 0.0 { return .None }
+                v[j] = a / u[i]
+                for q in across.start[j]..across.start[j + 1] {
+                    let to = across.idx[q]
+                    if u[to] == 0.0 { if across.val[q] == 0.0 { return .None }; u[to] = across.val[q] / v[j]; due.push(to) }
+                }
+            }
+        }
+    }
+    .Some((u, v))
+}
+
+/// Scales for the rows and the columns that bring the entries as near to 1 as they can, by least squares on their
+/// logarithms (Curtis and Reid, 1972). All 1 if that would take very uneven scales.
+priv fn evened(r: Rows, across: Rows) -> (Vec<f64>, Vec<f64>) needs { std.tasks.Tasks } {
+    let down = logs_of(r); let over = logs_of(across)
+    let row: Vec<f64> = Vec.filled(r.len(), 0.0); let col: Vec<f64> = Vec.filled(across.len(), 0.0)
+    for _ in 0..20u64 {
+        let was = col.clone()
+        row = averages(down, col); col = averages(over, row)
+        if was == col { break }
+    }
+    if spread(row) > 18.0 || spread(col) > 18.0 { return (row.map { _ => 1.0 }, col.map { _ => 1.0 }) }
+    (row.map { v => std.f64.exp(v) }, col.map { v => std.f64.exp(v) })
+}
+
+priv fn logs_of(r: Rows) -> Rows { Rows { start: r.start.clone(), idx: r.idx.clone(), val: r.val.map { v => if v == 0.0 { 0.0 } else { std.f64.ln(v.abs()) } } } }
+
+priv fn spread(v: Vec<f64>) -> f64 { let lo = 0.0; let hi = 0.0; for x in v { lo = std.f64.min(lo, x); hi = std.f64.max(hi, x) }; hi - lo }
+
+/// What to add to each row of logarithms, given what each column gets, to make it average 0.
+priv fn averages(r: Rows, others: Vec<f64>) -> Vec<f64> needs { std.tasks.Tasks } {
+    let n = r.len()
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let size = share(n, r.idx.len())
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(0, n), size) { c, mut some => for q in 0..some.len() { some[q] = average(r, c * size + q, others) } }
+    out
+}
+
+priv fn average(r: Rows, i: u64, others: Vec<f64>) -> f64 {
+    let sum = 0.0; let count = r.start[i + 1] - r.start[i]
+    for k in r.start[i]..r.start[i + 1] { sum -= r.val[k] + others[r.idx[k]] }
+    if count > 0 { sum / count.to_f64() } else { 0.0 }
+}
 
 /// What to scale every row by, given the scaling so far.
 priv fn eases(r: Rows, mine: Vec<f64>, others: Vec<f64>, largest: bool) -> Vec<f64> needs { std.tasks.Tasks } {

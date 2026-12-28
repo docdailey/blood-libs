@@ -1,26 +1,36 @@
 namespace milp_metal.tests
 
+/// Ship from 12 places to 80 at the lowest cost. The numbers are arbitrary, and so is how the coefficients are written.
+fn shipping(kind: u64) -> milp.Model fails { milp.Error } {
+    let m = milp.Model.new()
+    let out: Vec<Vec<milp.Term>> = Vec.from_fn<Vec<milp.Term>>(12) { _ => [] }
+    for to in 0..80u64 {
+        let into: Vec<milp.Term> = []
+        // Kind 1: each row has its own scale and sign. Kind 2: the coefficients follow no pattern.
+        let scale = if kind == 1 { ((to % 5 + 1).to_f64()) * if to % 2 == 0 { -1.0 } else { 1.0 } } else { 1.0 }
+        for from in 0..12u64 {
+            let v = m.real(0.0, std.f64.INFINITY, ((from * 37 + to * 61) % 89 + 10).to_f64())?
+            into.push(v.times(if kind == 2 { 1.0 + (from * to % 5).to_f64() / 10.0 } else { scale })); out[from].push(v.times(1.0))
+        }
+        let need = (to * 13 % 40 + 5).to_f64() * scale
+        if scale > 0.0 { m.at_least(into, need)? } else { m.at_most(into, need)? }
+    }
+    for from in 0..12u64 { m.at_most(out[from].clone(), 190.0)? }
+    m
+}
+
 test "the GPU agrees with the processor" {
     provide { std.tasks.PoolTasks, metal.Driver } {
-        // Ship from 12 places to 80 at the lowest cost. The numbers are arbitrary.
-        let m = milp.Model.new()
-        let out: Vec<Vec<milp.Term>> = Vec.from_fn<Vec<milp.Term>>(12) { _ => [] }
-        for to in 0..80u64 {
-            let into: Vec<milp.Term> = []
-            for from in 0..12u64 {
-                let v = m.real(0.0, std.f64.INFINITY, ((from * 37 + to * 61) % 89 + 10).to_f64())?
-                into.push(v.times(1.0)); out[from].push(v.times(1.0))
-            }
-            m.at_least(into, (to * 13 % 40 + 5).to_f64())?
+        for kind in 0..3u64 {
+            let m = shipping(kind)?
+            let truth = m.solve(milp.Options {})?.objective
+            let cpu = m.relax(milp.RelaxOptions {})
+            let gpu = milp_metal.relax(m, milp.RelaxOptions {})?
+            assert cpu.solved && gpu.solved
+            for r in [cpu.objective, gpu.objective] { assert std.f64.abs(r - truth) < 0.0001 * truth }
+            // A bound proved from 32-bit prices still has to hold.
+            assert gpu.bound <= truth + 0.0001 && gpu.bound > truth * 0.999
         }
-        for from in 0..12u64 { m.at_most(out[from].clone(), 190.0)? }
-        let truth = m.solve(milp.Options {})?.objective
-        let cpu = m.relax(milp.RelaxOptions {})
-        let gpu = milp_metal.relax(m, milp.RelaxOptions {})?
-        assert cpu.solved && gpu.solved
-        for r in [cpu.objective, gpu.objective] { assert std.f64.abs(r - truth) < 0.0001 * truth }
-        // A bound proved from 32-bit prices still has to hold.
-        assert gpu.bound <= truth + 0.0001 && gpu.bound > truth * 0.999
     }
 }
 

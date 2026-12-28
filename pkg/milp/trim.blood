@@ -1,0 +1,113 @@
+/// Making a model smaller before relaxing it, and putting the answer back.
+namespace milp
+
+/// What is left of a model once everything that settles itself is out. See [[Model.trimmed]].
+pub struct Trimmed {
+    /// The smaller model, with the same best objective.
+    pub model: Model
+    /// Which of the first model's constraints and variables are left.
+    priv rows: Vec<u64>, priv cols: Vec<u64>
+    /// Every variable's value, where that is settled.
+    priv settled: Vec<f64>
+    /// Constraints that became a limit on a variable, in order: `(constraint, variable)`.
+    priv limits: Vec<(u64, u64)>
+    /// The constraint each variable's limits come from, or `OWN`.
+    priv lo_from: Vec<u64>, priv hi_from: Vec<u64>
+    priv across: Rows
+}
+
+/// Stands for the model's own limit rather than a constraint's.
+priv const OWN: u64 = 0xffff_ffff_ffff_ffff
+
+/// The model without constraints on a single variable, which are just limits, and without variables that
+/// have only one possible value. Taking some out can settle more, so this goes on until nothing changes.
+/// `None` if there is nothing to take out, nothing would be left, or the model has no solution.
+pub fn Model.trimmed(m: Model) -> Option<Trimmed> {
+    let n = m.lo.len(); let rows = m.rows.len()
+    let idle = for i in 0..rows { if m.rows.start[i + 1] - m.rows.start[i] < 2 { break false } } else { for j in 0..n { if m.lo[j] == m.hi[j] { break false } } else { true } }
+    if idle { return .None }
+    let across = m.rows.flip(n)
+    let lo = m.lo.clone(); let hi = m.hi.clone()
+    let lo_from: Vec<u64> = Vec.filled(n, OWN); let hi_from: Vec<u64> = Vec.filled(n, OWN)
+    let limits: Vec<(u64, u64)> = []
+    // How many open variables each constraint has, and what the settled ones add up to.
+    let open = Vec.from_fn<u64>(rows) { i => m.rows.start[i + 1] - m.rows.start[i] }
+    let sum: Vec<f64> = Vec.filled(rows, 0.0)
+    let gone: Vec<bool> = Vec.filled(rows, false); let done: Vec<bool> = Vec.filled(n, false)
+    let due: Vec<u64> = []; let at: u64 = 0
+    for i in 0..rows { if open[i] < 2 { due.push(i) } }
+    for j in 0..n { if lo[j] == hi[j] { settle(m, across, j, lo[j], mut done, mut open, mut sum, mut due) } }
+    while at < due.len() {
+        let i = due[at]; at += 1
+        if gone[i] { continue }
+        let low = m.row_lo[i] - sum[i]; let high = m.row_hi[i] - sum[i]
+        if open[i] == 0 {
+            let slack = 0.000000001 * (1.0 + sum[i].abs())
+            if low > slack || high < -slack { return .None }
+            gone[i] = true
+            continue
+        }
+        let k = m.rows.start[i]
+        while done[m.rows.idx[k]] { k += 1 }
+        let j = m.rows.idx[k]; let a = m.rows.val[k]
+        if a == 0.0 { continue }
+        let (least, most) = if a > 0.0 { (low / a, high / a) } else { (high / a, low / a) }
+        if least > lo[j] { lo[j] = least; lo_from[j] = i }
+        if most < hi[j] { hi[j] = most; hi_from[j] = i }
+        if lo[j] > hi[j] { return .None }
+        gone[i] = true
+        limits.push((i, j))
+        if lo[j] == hi[j] { settle(m, across, j, lo[j], mut done, mut open, mut sum, mut due) }
+    }
+
+    let left_rows: Vec<u64> = []; let left_cols: Vec<u64> = []; let place: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..rows { if !gone[i] { left_rows.push(i) } }
+    for j in 0..n { if !done[j] { place[j] = left_cols.len(); left_cols.push(j) } }
+    if left_rows.len() == 0 || left_cols.len() == 0 || (left_rows.len() == rows && left_cols.len() == n) { return .None }
+    let kept = Rows.empty()
+    for i in left_rows {
+        for k in m.rows.start[i]..m.rows.start[i + 1] {
+            let j = m.rows.idx[k]
+            if !done[j] { kept.idx.push(place[j]); kept.val.push(m.rows.val[k]) }
+        }
+        kept.start.push(kept.idx.len())
+    }
+    let offset = m.offset
+    for j in 0..n { if done[j] { offset += m.cost[j] * lo[j] } }
+    let model = Model {
+        lo: left_cols.map { j => lo[j] }, hi: left_cols.map { j => hi[j] }, cost: left_cols.map { j => m.cost[j] }, whole: left_cols.map { j => m.whole[j] }, rows: kept
+        row_lo: left_rows.map { i => m.row_lo[i] - sum[i] }, row_hi: left_rows.map { i => m.row_hi[i] - sum[i] }, offset, maximize: m.maximize
+    }
+    .Some(Trimmed { model, rows: left_rows, cols: left_cols, settled: lo, limits, lo_from, hi_from, across })
+}
+
+/// Takes variable `j` out of its constraints. Those with fewer than two variables left are due.
+priv fn settle(m: Model, across: Rows, j: u64, value: f64, mut done: Vec<bool>, mut open: Vec<u64>, mut sum: Vec<f64>, mut due: Vec<u64>) {
+    let _ = m
+    done[j] = true
+    for k in across.start[j]..across.start[j + 1] {
+        let i = across.idx[k]
+        sum[i] = sum[i] + across.val[k] * value
+        open[i] = open[i] - 1
+        if open[i] < 2 { due.push(i) }
+    }
+}
+
+/// The answer for `m`, the model this was trimmed from, given one for the smaller model.
+pub fn Trimmed.restored(t: Trimmed, m: Model, r: Relaxed) -> Relaxed {
+    let values = t.settled.clone(); let prices: Vec<f64> = Vec.filled(m.rows.len(), 0.0)
+    for q in 0..t.cols.len() { values[t.cols[q]] = r.values[q] }
+    for q in 0..t.rows.len() { prices[t.rows[q]] = r.prices[q] }
+    // A constraint that set a variable's limit takes over the reduced cost that rests on that limit. The last to
+    // go comes first: its price changes the reduced costs of variables settled before it.
+    for q in 0..t.limits.len() {
+        let (i, j) = t.limits[t.limits.len() - 1 - q]
+        let d = if m.maximize { -m.cost[j] } else { m.cost[j] }; let a = 0.0
+        for k in t.across.start[j]..t.across.start[j + 1] {
+            d -= t.across.val[k] * prices[t.across.idx[k]]
+            if t.across.idx[k] == i { a = t.across.val[k] }
+        }
+        if (d > 0.0 && t.lo_from[j] == i) || (d < 0.0 && t.hi_from[j] == i) { prices[i] = d / a }
+    }
+    Relaxed { solved: r.solved, values, prices, objective: r.objective, bound: r.bound, iterations: r.iterations, error: r.error }
+}

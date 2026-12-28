@@ -25,7 +25,7 @@ let s = m.solve_large(milp.Options { time_ms: 8_000 })
 if s.values.len() > 0 { dbg((s.objective, s.bound)) }
 ```
 
-It solves the problem without its whole-number rule, then searches around that answer. It aims for a good answer and a bound that says how good, not a proof. `Model.relax` does only the first part. [`milp-metal`](../milp-metal) and [`milp-cuda`](../milp-cuda) do it on a GPU; to add an engine of your own, see `milp.Run`.
+It solves the problem without its whole-number rule, then searches around that answer. It aims for a good answer and a bound that says how good, not a proof. `Model.relax` does only the first part. It first takes out constraints on a single variable and variables with only one possible value (`Model.trimmed`), and puts them back in the answer. [`milp-metal`](../milp-metal) and [`milp-cuda`](../milp-cuda) do it on a GPU; to add an engine of your own, see `milp.Run`.
 
 ## Reading the result
 

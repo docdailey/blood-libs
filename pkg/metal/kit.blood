@@ -36,6 +36,31 @@ kernel void axpby(device const float *x [[buffer(0)]], device float *y [[buffer(
 }
 SPMV(spmv, uint)
 SPMV(spmv16, ushort)
+// The same where every value is 1.
+#define ONES(NAME, INDEX) kernel void NAME(device const uint *from [[buffer(0)]], device const INDEX *idx [[buffer(1)]], \
+    device const float *x [[buffer(3)]], device float *y [[buffer(4)]], uint i [[thread_position_in_grid]]) { \
+    float s = 0; uint q = from[i], end = from[i + 1]; \
+    for (; q + 4 <= end; q += 4) s += (x[idx[q]] + x[idx[q + 1]]) + (x[idx[q + 2]] + x[idx[q + 3]]); \
+    for (; q < end; q++) s += x[idx[q]]; \
+    y[i] = s; \
+}
+ONES(ones, uint)
+ONES(ones16, ushort)
+// The pieces of a cut matrix. They are in order of their columns, so threads side by side read the same part of
+// `x`; `slot` says where each piece's sum belongs, and its columns count from `base`.
+#define PIECES(NAME, INDEX, V) kernel void NAME(device const uint *cut [[buffer(0)]], device const INDEX *idx [[buffer(1)]], device const float *val [[buffer(2)]], \
+    device const float *x [[buffer(3)]], device float *part [[buffer(4)]], device const uint *slot [[buffer(5)]], device const uint *base [[buffer(6)]], uint i [[thread_position_in_grid]]) { \
+    float s = 0; uint q = cut[i], end = cut[i + 1]; device const float *z = x + base[i]; \
+    for (; q + 4 <= end; q += 4) s += (V(q) z[idx[q]] + V(q + 1) z[idx[q + 1]]) + (V(q + 2) z[idx[q + 2]] + V(q + 3) z[idx[q + 3]]); \
+    for (; q < end; q++) s += V(q) z[idx[q]]; \
+    part[slot[i]] = s; \
+}
+#define TIMES(q) val[q] *
+#define PLAIN(q)
+PIECES(pieces, uint, TIMES)
+PIECES(pieces16, ushort, TIMES)
+PIECES(pieces_ones, uint, PLAIN)
+PIECES(pieces_ones16, ushort, PLAIN)
 kernel void gather(device const uint *from [[buffer(0)]], device const float *part [[buffer(1)]], device float *y [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     float s = 0; uint q = from[i], end = from[i + 1];
     for (; q + 4 <= end; q += 4) s += (part[q] + part[q + 1]) + (part[q + 2] + part[q + 3]);
@@ -75,9 +100,9 @@ kernel void random(device float *out [[buffer(0)]], constant uint *v [[buffer(29
 "#
 
 /// Ready-made kernels on one GPU.
-@derive(Copy) pub struct Kit {
+pub struct Kit {
     priv sum: Kernel, priv dot: Kernel, priv gap: Kernel, priv min: Kernel, priv max: Kernel
-    priv axpby: Kernel, priv spmv: Kernel, priv spmv16: Kernel, priv gather: Kernel, priv matmul: Kernel
+    priv axpby: Kernel, priv spmv: Kernel, priv spmv16: Kernel, priv ones: Kernel, priv ones16: Kernel, priv pieces: Kernel, priv pieces16: Kernel, priv pieces_ones: Kernel, priv pieces_ones16: Kernel, priv gather: Kernel, priv matmul: Kernel
     priv scan_up: Kernel, priv scan_down: Kernel, priv digit_count: Kernel, priv digit_move: Kernel, priv random: Kernel
 }
 
@@ -86,7 +111,7 @@ pub fn Kit.new(g: Gpu) -> Kit needs { Driver } fails { Error } {
     g.compile(SOURCE)?
     Kit {
         sum: g.kernel("fold_sum")?, dot: g.kernel("fold_dot")?, gap: g.kernel("fold_gap")?, min: g.kernel("fold_min")?, max: g.kernel("fold_max")?
-        axpby: g.kernel("axpby")?, spmv: g.kernel("spmv")?, spmv16: g.kernel("spmv16")?, gather: g.kernel("gather")?, matmul: g.kernel("matmul")?
+        axpby: g.kernel("axpby")?, spmv: g.kernel("spmv")?, spmv16: g.kernel("spmv16")?, ones: g.kernel("ones")?, ones16: g.kernel("ones16")?, pieces: g.kernel("pieces")?, pieces16: g.kernel("pieces16")?, pieces_ones: g.kernel("pieces_ones")?, pieces_ones16: g.kernel("pieces_ones16")?, gather: g.kernel("gather")?, matmul: g.kernel("matmul")?
         scan_up: g.kernel("scan_up")?, scan_down: g.kernel("scan_down")?, digit_count: g.kernel("digit_count")?, digit_move: g.kernel("digit_move")?, random: g.kernel("random")?
     }
 }
@@ -138,8 +163,9 @@ pub fn Kit.add_axpby(k: Kit, mut p: Plan, s: f32, x: Buffer, t: f32, y: Buffer, 
 /// A sparse matrix by rows: row `i` is entries `from[i]..from[i + 1]` of `idx` (columns) and `val`.
 ///
 /// One thread adds up one row, so long rows would keep all the others waiting. When there are any, rows
-/// are cut into `pieces` as well: piece `p` is entries `cut[p]..cut[p + 1]`, and row `i` is pieces
-/// `first[i]..first[i + 1]`. Otherwise `pieces` is 0.
+/// are cut into `pieces`, and `idx` and `val` are in the pieces' order, not the rows': piece `p` is entries
+/// `cut[p]..cut[p + 1]`, its columns count from `base[p]`, and its sum is number `slot[p]`. Row `i` is then the sum
+/// of `part[first[i]..first[i + 1]]`. Otherwise `pieces` is 0.
 pub struct Sparse {
     /// How many rows.
     pub rows: u64
@@ -147,19 +173,30 @@ pub struct Sparse {
     pub from: Buffer
     /// The column of each entry.
     pub idx: Buffer
-    /// The value of each entry.
+    /// The value of each entry, unless they are all 1.
     pub val: Buffer
-    /// Whether `idx` holds 16-bit numbers, as it does when all columns are below 65,536.
+    /// Whether every entry is 1. Then `val` isn't kept, and products don't read it: that saves up to two thirds of the traffic.
+    pub ones: bool
+    /// Whether `idx` holds 16-bit numbers, as it does when they are all below 65,536.
     pub short: bool
     /// How many pieces the rows are cut into, or 0.
     pub pieces: u64
     /// Where each piece starts, then where the last one ends.
     pub cut: Buffer
-    /// The first piece of each row, then how many pieces there are.
+    /// Which sum in `part` each piece is.
+    pub slot: Buffer
+    /// The column each piece's `idx` count from.
+    pub base: Buffer
+    /// Where each row starts in `part`, then where the last one ends.
     pub first: Buffer
-    /// Room for one sum per piece.
+    /// Sums of the pieces, or of runs of pieces where a row has very many.
     pub part: Buffer
+    priv sums: Buffer
+    priv rounds: Vec<Round>
 }
+
+/// One more round of adding up: number `i` of `out` is the sum of `cut[i]..cut[i + 1]` of the round before.
+@derive(Copy) priv struct Round { priv count: u64, priv cut: Buffer, priv out: Buffer }
 
 /// How long a piece is, and how long a row must be before cutting earns back the pass it costs.
 priv const PIECE: u64 = 16
@@ -176,34 +213,96 @@ pub fn Gpu.sparse(g: Gpu, from: [u32], idx: [u32], val: [f32]) -> Sparse needs {
         if from[i] > from[i + 1] || from[i + 1].to_u64() > idx.len() { fail .BadBuffer }
         longest = std.num.max(longest, (from[i + 1] - from[i]).to_u64())
     }
-    let short = for j in idx { if j > 65_535 { break false } } else { true }
+    let ones = for v in val { if v != 1.0 { break false } } else { true }
+    if longest > LONG { return g.cut_up(from, idx, val, ones)? }
     let whole = g.buffer_from_u32(from)?
-    let m = Sparse { rows, from: whole, idx: if short { g.buffer_from_u32(pack16(idx).view_of())? } else { g.buffer_from_u32(idx)? }, val: g.buffer_from(val)?, short, pieces: 0, cut: whole, first: whole, part: whole }
-    if longest <= LONG { return m }
+    let (places, short) = g.indexes(idx)?
+    Sparse { rows, from: whole, idx: places, val: if ones { whole } else { g.buffer_from(val)? }, ones, short, pieces: 0, cut: whole, slot: whole, base: whole, first: whole, part: whole, sums: whole, rounds: [] }
+}
+
+/// The numbers in 16 bits if they fit, and whether they did.
+priv fn Gpu.indexes(g: Gpu, idx: [u32]) -> (Buffer, bool) needs { Driver } fails { Error } {
+    let short = for j in idx { if j > 65_535 { break false } } else { true }
+    (if short { g.buffer_from_u32(pack16(idx).view_of())? } else { g.buffer_from_u32(idx)? }, short)
+}
+
+/// Cuts rows into runs of at most `PIECE`: where each run starts and the last one ends, and the first run of each
+/// row and how many there are.
+priv fn runs(from: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
     let cut: Vec<u32> = [0u32]; let first: Vec<u32> = [0u32]
-    for i in 0..rows {
-        let at = from[i].to_u64(); let end = from[i + 1].to_u64()
-        while at < end { at = std.num.min(at + PIECE, end); cut.push(at.to_u32()) }
+    for i in 0..from.len() - 1 {
+        let at = from[i]
+        while at < from[i + 1] { at = std.num.min(at + PIECE.to_u32(), from[i + 1]); cut.push(at) }
         first.push((cut.len() - 1).to_u32())
     }
-    m.pieces = cut.len() - 1
-    m.cut = g.buffer_from_u32(cut.view_of())?; m.first = g.buffer_from_u32(first.view_of())?; m.part = g.hidden(m.pieces)?
-    m
+    (cut, first)
+}
+
+priv fn longest_of(from: Vec<u32>) -> u64 { let top: u32 = 0; for i in 0..from.len() - 1 { top = std.num.max(top, from[i + 1] - from[i]) }; top.to_u64() }
+
+/// A matrix with its rows cut into pieces, put in order of their columns.
+priv fn Gpu.cut_up(g: Gpu, from: [u32], idx: [u32], val: [f32], ones: bool) -> Sparse needs { Driver } fails { Error } {
+    let rows = from.len() - 1
+    let (starts, first) = runs(Vec.from_fn<u32>(rows + 1) { i => from[i] })
+    let widest: u32 = 0
+    for j in idx { widest = std.num.max(widest, j) }
+    let pieces = starts.len() - 1
+    // Count the pieces that begin in each stretch of columns, then hand out places.
+    let stretch = widest / 4096 + 1
+    let next: Vec<u64> = Vec.filled(4097, 0u64)
+    for p in 0..pieces { let b = (idx[starts[p].to_u64()] / stretch).to_u64() + 1; next[b] = next[b] + 1 }
+    for b in 1..4097u64 { next[b] = next[b] + next[b - 1] }
+    let slot: Vec<u32> = Vec.filled(pieces, 0u32)
+    for p in 0..pieces { let b = (idx[starts[p].to_u64()] / stretch).to_u64(); slot[next[b]] = p.to_u32(); next[b] = next[b] + 1 }
+    let cut: Vec<u32> = [0u32]; let base: Vec<u32> = []; let places: Vec<u32> = []; let values: Vec<f32> = []
+    for p in slot {
+        let at = starts[p.to_u64()].to_u64(); let end = starts[p.to_u64() + 1].to_u64()
+        let low = idx[at]
+        for k in at..end { low = std.num.min(low, idx[k]) }
+        for k in at..end { places.push(idx[k] - low); if !ones { values.push(val[k]) } }
+        base.push(low); cut.push(places.len().to_u32())
+    }
+    // A row of many pieces would keep the others waiting as well, so add those up in rounds.
+    let part = g.hidden(pieces)?; let sums = part; let rounds: Vec<Round> = []
+    while longest_of(first) > LONG {
+        let (again, fewer) = runs(first)
+        let count = again.len() - 1
+        let out = g.hidden(count)?
+        rounds.push(Round { count, cut: g.buffer_from_u32(again.view_of())?, out })
+        sums = out; first = fewer
+    }
+    let whole = g.buffer_from_u32(from)?
+    let (small, short) = g.indexes(places.view_of())?
+    Sparse {
+        rows, from: whole, idx: small, val: if ones { whole } else { g.buffer_from(values.view_of())? }, ones, short, pieces
+        cut: g.buffer_from_u32(cut.view_of())?, slot: g.buffer_from_u32(slot.view_of())?, base: g.buffer_from_u32(base.view_of())?, first: g.buffer_from_u32(first.view_of())?, part: sums, sums: part, rounds
+    }
 }
 
 /// Gives back a sparse matrix's memory.
 pub fn Gpu.free_sparse(g: Gpu, m: Sparse) needs { Driver } {
-    g.free(m.from); g.free(m.idx); g.free(m.val)
-    if m.pieces > 0 { g.free(m.cut); g.free(m.first); g.free(m.part) }
+    g.free(m.from); g.free(m.idx)
+    if !m.ones { g.free(m.val) }
+    if m.pieces > 0 { for b in [m.cut, m.slot, m.base, m.first, m.sums] { g.free(b) }; for r in m.rounds { g.free(r.cut); g.free(r.out) } }
 }
 
-/// Adds the first half of a product with a cut matrix: the sum of each piece, left in `m.part`. A shader
-/// of your own can then add up a row's pieces. Does nothing if `m` isn't cut.
-pub fn Kit.add_pieces(k: Kit, mut p: Plan, m: Sparse, x: Buffer) { if m.pieces > 0 { p.add(if m.short { k.spmv16 } else { k.spmv }, m.pieces, [m.cut, m.idx, m.val, x, m.part]) } }
+/// Adds the first half of a product with a cut matrix: the sums of its pieces, left in `m.part`. A shader
+/// of your own can then add up each row's. Does nothing if `m` isn't cut.
+pub fn Kit.add_pieces(k: Kit, mut p: Plan, m: Sparse, x: Buffer) {
+    if m.pieces == 0 { return () }
+    let kernel = match (m.ones, m.short) { (true, true) => k.pieces_ones16, (true, false) => k.pieces_ones, (false, true) => k.pieces16, (false, false) => k.pieces }
+    p.add(kernel, m.pieces, [m.cut, m.idx, m.val, x, m.sums, m.slot, m.base])
+    let from = m.sums
+    for r in m.rounds { p.barrier(); p.add(k.gather, r.count, [r.cut, from, r.out]); from = r.out }
+}
 
 /// Adds `y = m * x`. In a `together` plan, products with the same matrix must not overlap.
 pub fn Kit.add_spmv(k: Kit, mut p: Plan, m: Sparse, x: Buffer, y: Buffer) {
-    if m.pieces == 0 { p.add(if m.short { k.spmv16 } else { k.spmv }, m.rows, [m.from, m.idx, m.val, x, y]); return () }
+    if m.pieces == 0 {
+        let kernel = match (m.ones, m.short) { (true, true) => k.ones16, (true, false) => k.ones, (false, true) => k.spmv16, (false, false) => k.spmv }
+        p.add(kernel, m.rows, [m.from, m.idx, m.val, x, y])
+        return ()
+    }
     k.add_pieces(mut p, m, x)
     p.barrier()
     p.add(k.gather, m.rows, [m.first, m.part, y])

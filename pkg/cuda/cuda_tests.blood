@@ -80,16 +80,16 @@ test "folds and sparse products match the processor" {
             }
             let r = Rng { state: 99 }
             // The second width needs indexes of more than 16 bits.
-            for width in [3000u64, 70_000] { for long in [0u64, 65, 3000] {
+            for width in [3000u64, 70_000] { for long in [0u64, 65, 3000] { for ones in [false, true] {
                 let x = numbers(width, 4)
                 let from: Vec<u64> = [0u64]; let idx: Vec<u64> = []
                 for i in 0..500u64 {
                     for _ in 0..(if i % 97 == 3 { long } else { i % 7 }) { idx.push(r.next() % width) }
                     from.push(idx.len())
                 }
-                let val = numbers(idx.len(), long + 1)
+                let val: Vec<f64> = if ones { Vec.filled(idx.len(), 1.0) } else { numbers(idx.len(), long + 1) }
                 let m = k.sparse(g, from, idx, val)?
-                assert (m.pieces > 0) == (long > 0)
+                assert (m.pieces > 0) == (long > 0) && m.ones == ones
                 let y = k.buffer(g, 500)?
                 let p = cuda.Plan.new()
                 k.add_spmv(mut p, m, k.buffer_from(g, x)?, y)
@@ -101,7 +101,7 @@ test "folds and sparse products match the processor" {
                     assert close(got[i], sum, size)
                 }
                 g.free_sparse(m)
-            } }
+            } } }
         }
     }
 }
