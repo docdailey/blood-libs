@@ -25,3 +25,7 @@ blood build milp_solve.main --release -o milp-solve
 ```
 
 These libraries are new, so expect the APIs to change.
+
+## License
+
+[MIT](LICENSE). This also covers `v0.1.0`, which was tagged before the license file was added.
