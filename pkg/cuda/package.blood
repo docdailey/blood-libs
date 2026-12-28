@@ -1,0 +1,10 @@
+/// `cuda`: runs compute kernels on NVIDIA GPUs. The driver is found while running, so this builds anywhere.
+Package {
+    name: "cuda"
+    version: "0.1.0"
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["blood_cuda_*"]
+        common: Link { c_sources: ["cuda.c"] }
+    } }
+}

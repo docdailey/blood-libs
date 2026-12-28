@@ -1,0 +1,107 @@
+/// These pass without doing anything on a machine that has no NVIDIA GPU.
+namespace cuda.tests
+
+struct Rng { state: u64 }
+
+fn Rng.next(mut r: Rng) -> u64 {
+    let s = r.state
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    r.state = s
+    s >> 32
+}
+
+fn numbers(n: u64, seed: u64) -> Vec<f64> {
+    let r = Rng { state: seed * 7919 + 88_172_645_463_325_252 }
+    // Eighths are exact in 32 bits too.
+    Vec.from_fn<f64>(n) { _ => (r.next() % 2001).to_f64() / 8.0 - 125.0 }
+}
+
+fn close(a: f64, b: f64, size: f64) -> bool { std.f64.abs(a - b) <= 0.00001 * std.f64.max(1.0, size) }
+
+fn none() -> bool needs { cuda.Driver } { try { cuda.Gpu.close(cuda.Gpu.open()?); false } catch { cuda.Error.NoGpu { why } => { assert why.len() > 0; true }, _ => false } }
+
+test "kernels, rounds, values, copies and fills" {
+    provide { cuda.Driver } {
+        if none() { return () }
+        let g = cuda.Gpu.open()?
+        defer cuda.Gpu.close(move g)
+        g.compile("extern \"C\" __global__ void add(float *a, unsigned times, unsigned plus, unsigned threads, unsigned round, unsigned rounds) { unsigned i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= threads) return; a[i] += (round + 1) * times + plus; }")?
+        let add = g.kernel("add")?
+        assert g.most_threads(add) > 0 && g.info().name.len() > 0
+        let a = g.of(Vec.from_fn<f32>(1000) { i => i.to_f32() }.view_of())?
+        let b = g.buffer(1000)?; let c = g.buffer(1000)?
+        let p = cuda.Plan.new()
+        p.add(add, 990, [a], [3, 5])
+        p.move_all(a, b)
+        p.fill(c, 0)
+        let _ = g.run(p, 4)?
+        let out = g.read(b, 0, 1000)?
+        for i in 0..1000u64 { assert out[i] == i.to_f32() + if i < 990 { 50.0f32 } else { 0.0f32 } }
+        g.free(b)
+        let gone = try { let _ = g.read(b, 0, 1)?; false } catch { cuda.Error.BadBuffer => true, _ => false }
+        assert gone
+        // The wrong number of arguments is refused, not run.
+        let q = cuda.Plan.new()
+        q.add(add, 10, [a], [3])
+        let refused = try { let _ = g.run(q, 1)?; false } catch { cuda.Error.Failed { .. } => true, _ => false }
+        assert refused
+        let why = try { g.compile("nonsense")?; "" } catch { cuda.Error.Compile { why } => why, _ => "" }
+        assert why.len() > 0
+        let missing = try { let _ = g.kernel("nope")?; false } catch { cuda.Error.NoSuchKernel { .. } => true, _ => false }
+        assert missing
+    }
+}
+
+test "folds and sparse products match the processor" {
+    provide { cuda.Driver } {
+        if none() { return () }
+        let g = cuda.Gpu.open()?
+        defer cuda.Gpu.close(move g)
+        for wide in [false, true] {
+            let k = cuda.Kit.new(g, wide)?
+            for n in [1u64, 1024, 1025, 100_003] {
+                let a = numbers(n, n); let b = numbers(n, n + 1)
+                let x = k.of(g, a)?; let y = k.of(g, b)?; let out = g.buffer_bytes(cuda.parts_of(n) * 8)?
+                for how in [cuda.Fold.Sum, .Dot, .Gap] {
+                    let truth: f64 = 0.0
+                    for i in 0..n { truth += match how { .Sum => a[i], .Dot => a[i] * b[i], .Gap => (a[i] - b[i]) * (a[i] - b[i]) } }
+                    let p = cuda.Plan.new()
+                    k.add_fold(mut p, how, x, y, n, out)
+                    let _ = g.run(p, 1)?
+                    assert g.total(out, n)? == truth
+                }
+                let p = cuda.Plan.new()
+                k.add_axpby(mut p, 2.0, x, 3.0, y, n)
+                let _ = g.run(p, 1)?
+                assert k.read(g, y, n)?[n - 1] == 2.0 * a[n - 1] + 3.0 * b[n - 1]
+                g.free(x); g.free(y); g.free(out)
+            }
+            let r = Rng { state: 99 }
+            // The second width needs indexes of more than 16 bits.
+            for width in [3000u64, 70_000] { for long in [0u64, 65, 3000] {
+                let x = numbers(width, 4)
+                let from: Vec<u64> = [0u64]; let idx: Vec<u64> = []
+                for i in 0..500u64 {
+                    for _ in 0..(if i % 97 == 3 { long } else { i % 7 }) { idx.push(r.next() % width) }
+                    from.push(idx.len())
+                }
+                let val = numbers(idx.len(), long + 1)
+                let m = k.sparse(g, from, idx, val)?
+                assert (m.pieces > 0) == (long > 0)
+                let y = k.buffer(g, 500)?
+                let p = cuda.Plan.new()
+                k.add_spmv(mut p, m, k.of(g, x)?, y)
+                let _ = g.run(p, 1)?
+                let got = k.read(g, y, 500)?
+                for i in 0..500u64 {
+                    let sum: f64 = 0.0; let size: f64 = 0.0
+                    for q in from[i]..from[i + 1] { let v = val[q] * x[idx[q]]; sum += v; size += v.abs() }
+                    assert close(got[i], sum, size)
+                }
+                g.free_sparse(m)
+            } }
+        }
+    }
+}

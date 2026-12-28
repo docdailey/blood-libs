@@ -198,12 +198,13 @@ test "sparse products with long, short and empty rows" {
         defer metal.Gpu.close(move g)
         let k = metal.Kit.new(g)?
         let r = Rng { state: 99 }
-        let x = floats(3000, 4)
-        for long in [0u64, 65, 3000] {
+        // The second width needs indexes of more than 16 bits.
+        for width in [3000u64, 70_000] { for long in [0u64, 65, 3000] {
+            let x = floats(width, 4)
             let from: Vec<u32> = [0u32]; let idx: Vec<u32> = []
             for i in 0..500u64 {
                 let len = if i % 97 == 3 { long } else { i % 7 }
-                for _ in 0..len { idx.push(r.next() % 3000) }
+                for _ in 0..len { idx.push(r.next() % width.to_u32()) }
                 from.push(idx.len().to_u32())
             }
             let val = floats(idx.len(), long + 1)
@@ -223,7 +224,7 @@ test "sparse products with long, short and empty rows" {
                 }
             }
             g.free_sparse(m)
-        }
+        } }
         let bad = try { let _ = g.sparse([0u32, 5], [0u32], [1.0f32])?; false } catch { metal.Error.BadBuffer => true, _ => false }
         assert bad
     }

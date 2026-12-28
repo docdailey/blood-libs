@@ -1,0 +1,11 @@
+/// `milp-cuda`: solves the relaxation of large models on an NVIDIA GPU, for `milp`.
+Package {
+    name: "milp-cuda"
+    version: "0.1.0"
+    caps: [.Scheduler]
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "milp", caps: [.Scheduler] }
+        Dep { name: "cuda", allow_ffi: true }
+    ]
+}

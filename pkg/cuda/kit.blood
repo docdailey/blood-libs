@@ -1,0 +1,150 @@
+/// Common operations, ready made, in 32 or 64 bits.
+namespace cuda
+
+priv const SOURCE: str = r#"
+#ifndef REAL
+#define REAL float
+#endif
+#define TAIL unsigned threads, unsigned round, unsigned rounds
+#define EACH unsigned i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= threads) return;
+extern "C" {
+// One partial sum per block of 256 threads, four numbers each; the processor adds those up.
+__global__ void fold(const REAL *a, const REAL *b, double *out, unsigned n, unsigned how, TAIL) {
+    __shared__ double part[256];
+    double s = 0;
+    for (unsigned q = 0; q < 4; q++) {
+        unsigned i = blockIdx.x * 1024 + threadIdx.x + q * 256;
+        if (i < n) { double x = a[i], y = b[i]; s += how == 0 ? x : how == 1 ? x * y : (x - y) * (x - y); }
+    }
+    part[threadIdx.x] = s;
+    for (unsigned w = 128; w; w /= 2) { __syncthreads(); if (threadIdx.x < w) part[threadIdx.x] += part[threadIdx.x + w]; }
+    __syncthreads();
+    if (!threadIdx.x) out[blockIdx.x] = part[0];
+}
+__global__ void axpby(const REAL *x, REAL *y, double s, double t, TAIL) { EACH y[i] = (REAL)s * x[i] + (REAL)t * y[i]; }
+// Fetches go out four at a time, so a thread waits for them together rather than one by one.
+#define SPMV(NAME, INDEX) __global__ void NAME(const unsigned *__restrict__ from, const INDEX *__restrict__ idx, const REAL *__restrict__ val, const REAL *__restrict__ x, REAL *__restrict__ y, TAIL) { \
+    EACH REAL s = 0; unsigned q = from[i], end = from[i + 1]; \
+    for (; q + 4 <= end; q += 4) s += (val[q] * x[idx[q]] + val[q + 1] * x[idx[q + 1]]) + (val[q + 2] * x[idx[q + 2]] + val[q + 3] * x[idx[q + 3]]); \
+    for (; q < end; q++) s += val[q] * x[idx[q]]; \
+    y[i] = s; \
+}
+SPMV(spmv, unsigned)
+SPMV(spmv16, unsigned short)
+__global__ void gather(const unsigned *__restrict__ from, const REAL *__restrict__ part, REAL *__restrict__ y, TAIL) {
+    EACH REAL s = 0; unsigned q = from[i], end = from[i + 1];
+    for (; q + 4 <= end; q += 4) s += (part[q] + part[q + 1]) + (part[q + 2] + part[q + 3]);
+    for (; q < end; q++) s += part[q];
+    y[i] = s;
+}
+}
+"#
+
+/// Ready-made kernels on one GPU.
+pub struct Kit {
+    /// Whether numbers are `f64` rather than `f32`.
+    pub wide: bool
+    priv fold: Kernel, priv axpby: Kernel, priv spmv: Kernel, priv spmv16: Kernel, priv gather: Kernel
+}
+
+/// Kernels for `f32` numbers, or for `f64` if `wide`.
+pub fn Kit.new(g: Gpu, wide: bool) -> Kit needs { Driver } fails { Error } {
+    g.compile_with(SOURCE, if wide { "-DREAL=double" } else { "-DREAL=float" })?
+    Kit { wide, fold: g.kernel("fold")?, axpby: g.kernel("axpby")?, spmv: g.kernel("spmv")?, spmv16: g.kernel("spmv16")?, gather: g.kernel("gather")? }
+}
+
+/// Room for `count` of the kit's numbers.
+pub fn Kit.buffer(k: Kit, g: Gpu, count: u64) -> Buffer needs { Driver } fails { Error } { g.buffer_bytes(count * if k.wide { 8 } else { 4 })? }
+/// Writes from the start of `b`, narrowing if the kit is 32-bit.
+pub fn Kit.write(k: Kit, g: Gpu, b: Buffer, v: Vec<f64>) needs { Driver } fails { Error } { if k.wide { g.write_f64(b, 0, v.view_of())? } else { g.write(b, 0, v.map { x => x.to_f32() }.view_of())? } }
+pub fn Kit.of(k: Kit, g: Gpu, v: Vec<f64>) -> Buffer needs { Driver } fails { Error } { let b = k.buffer(g, v.len())?; k.write(g, b, v)?; b }
+pub fn Kit.read(k: Kit, g: Gpu, b: Buffer, count: u64) -> Vec<f64> needs { Driver } fails { Error } { if k.wide { g.read_f64(b, 0, count)? } else { g.read(b, 0, count)?.map { x => x.to_f64() } } }
+
+@derive(Copy, Eq, Show) pub enum Fold {
+    Sum
+    /// The sum of `a * b`.
+    Dot
+    /// The sum of `(a - b)` squared.
+    Gap
+}
+
+/// How many partial results a fold over `n` numbers leaves, each an `f64`.
+pub fn parts_of(n: u64) -> u64 { (n + 1023) / 1024 }
+
+/// Adds a fold over the first `n` numbers. It leaves `parts_of(n)` partial results in `out`; pass them to `total`.
+/// `b` is only used by `Dot` and `Gap`; pass `a` again otherwise.
+pub fn Kit.add_fold(k: Kit, mut p: Plan, how: Fold, a: Buffer, b: Buffer, n: u64, out: Buffer) {
+    p.add_blocks(k.fold, parts_of(n) * 256, 256, [a, b, out], [n.to_u32(), match how { .Sum => 0u32, .Dot => 1, .Gap => 2 }])
+}
+
+/// Finishes a fold.
+pub fn Gpu.total(g: Gpu, out: Buffer, n: u64) -> f64 needs { Driver } fails { Error } {
+    let sum: f64 = 0.0
+    for x in g.read_f64(out, 0, parts_of(n))? { sum += x }
+    sum
+}
+
+/// Adds `y = s * x + t * y` over `n` numbers.
+pub fn Kit.add_axpby(k: Kit, mut p: Plan, s: f64, x: Buffer, t: f64, y: Buffer, n: u64) { let a = double(s); let b = double(t); p.add(k.axpby, n, [x, y], [a.0, a.1, b.0, b.1]) }
+
+/// A sparse matrix by rows: row `i` is entries `from[i]..from[i + 1]` of `idx` (columns) and `val`.
+///
+/// One thread adds up one row, so long rows would keep all the others waiting. When there are any, rows
+/// are cut into `pieces` as well: piece `p` is entries `cut[p]..cut[p + 1]`, and row `i` is pieces
+/// `first[i]..first[i + 1]`. Otherwise `pieces` is 0.
+@derive(Copy) pub struct Sparse {
+    pub rows: u64, pub from: Buffer, pub idx: Buffer, pub val: Buffer
+    /// Whether `idx` holds 16-bit numbers, as it does when all columns are below 65,536.
+    pub short: bool
+    pub pieces: u64, pub cut: Buffer, pub first: Buffer
+    /// Room for one sum per piece.
+    pub part: Buffer
+}
+
+/// How long a piece is, and how long a row must be before cutting earns back the pass it costs. The best of
+/// those tried on a GB10.
+priv const PIECE: u64 = 16
+priv const LONG: u64 = 64
+
+priv fn pack16(v: Vec<u64>) -> Vec<u32> { Vec.from_fn<u32>((v.len() + 1) / 2) { i => (v[2 * i] | (if 2 * i + 1 < v.len() { v[2 * i + 1] << 16 } else { 0 })).to_u32() } }
+
+pub fn Kit.sparse(k: Kit, g: Gpu, from: Vec<u64>, idx: Vec<u64>, val: Vec<f64>) -> Sparse needs { Driver } fails { Error } {
+    if from.len() == 0 || idx.len() != val.len() { fail .BadBuffer }
+    let rows = from.len() - 1
+    let longest: u64 = 0
+    for i in 0..rows {
+        if from[i] > from[i + 1] || from[i + 1] > idx.len() { fail .BadBuffer }
+        longest = std.num.max(longest, from[i + 1] - from[i])
+    }
+    let short = true
+    for j in idx { if j > 65_535 { short = false; break } }
+    let places = if short { pack16(idx) } else { idx.map { x => x.to_u32() } }
+    let whole = g.of_u32(from.map { x => x.to_u32() }.view_of())?
+    let m = Sparse { rows, from: whole, idx: g.of_u32(places.view_of())?, short, val: k.of(g, val)?, pieces: 0, cut: whole, first: whole, part: whole }
+    if longest <= LONG { return m }
+    let cut: Vec<u32> = [0u32]; let first: Vec<u32> = [0u32]
+    for i in 0..rows {
+        let at = from[i]
+        while at < from[i + 1] { at = std.num.min(at + PIECE, from[i + 1]); cut.push(at.to_u32()) }
+        first.push((cut.len() - 1).to_u32())
+    }
+    m.pieces = cut.len() - 1
+    m.cut = g.of_u32(cut.view_of())?; m.first = g.of_u32(first.view_of())?; m.part = k.buffer(g, m.pieces)?
+    m
+}
+
+pub fn Gpu.free_sparse(g: Gpu, m: Sparse) needs { Driver } {
+    g.free(m.from); g.free(m.idx); g.free(m.val)
+    if m.pieces > 0 { g.free(m.cut); g.free(m.first); g.free(m.part) }
+}
+
+/// Adds the first half of a product with a cut matrix: the sum of each piece, left in `m.part`. A kernel
+/// of your own can then add up a row's pieces. Does nothing if `m` isn't cut.
+pub fn Kit.add_pieces(k: Kit, mut p: Plan, m: Sparse, x: Buffer) { if m.pieces > 0 { p.add(if m.short { k.spmv16 } else { k.spmv }, m.pieces, [m.cut, m.idx, m.val, x, m.part], []) } }
+
+/// Adds `y = m * x`.
+pub fn Kit.add_spmv(k: Kit, mut p: Plan, m: Sparse, x: Buffer, y: Buffer) {
+    if m.pieces == 0 { p.add(if m.short { k.spmv16 } else { k.spmv }, m.rows, [m.from, m.idx, m.val, x, y], []); return () }
+    k.add_pieces(mut p, m, x)
+    p.add(k.gather, m.rows, [m.first, m.part, y], [])
+}

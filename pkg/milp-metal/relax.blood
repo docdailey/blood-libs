@@ -4,49 +4,54 @@ namespace milp_metal
 priv const SHADER: str = r#"
 #include <metal_stdlib>
 using namespace metal;
-// Whether long rows were cut into pieces: then `val` holds a sum for each piece.
-constant uint CUT [[function_constant(0)]];
 struct Set { float k; float tau; float sigma; };
 
-// Per variable: finish the step before by blending, then move against the reduced cost.
+// Set by the host to suit the model.
+constant uint A_CUT [[function_constant(0)]]; // long rows come cut into pieces: then `val` holds a sum for each piece
+constant uint T_CUT [[function_constant(1)]]; // the same for the matrix by columns
+constant uint A_EACH [[function_constant(2)]]; // how long every row is, if they are all alike, or 0
+constant uint T_EACH [[function_constant(3)]];
+constant uint A_SHORT [[function_constant(4)]]; // indexes are 16-bit
+constant uint T_SHORT [[function_constant(5)]];
+constant uint NO_HI [[function_constant(6)]]; // no variable has an upper limit
+
+// Fetches go out four at a time, so a thread waits for them together rather than one by one.
+static inline float along(uint cut, uint same, uint small, device const uint *from, device const uint *idx, device const float *val, device const float *x, uint i) {
+    float s = 0.0f;
+    uint q = same ? i * same : from[i], end = same ? q + same : from[i + 1];
+    device const ushort *tiny = (device const ushort *)idx;
+#define ONE(q) (cut ? val[q] : val[q] * x[small ? uint(tiny[q]) : idx[q]])
+    for (; q + 4 <= end; q += 4) s += (ONE(q) + ONE(q + 1)) + (ONE(q + 2) + ONE(q + 3));
+    for (; q < end; q++) s += ONE(q);
+    return s;
+}
+static inline float mix(float v, float next, float start, float k) { float past = 2.0f * next - v; return past + (start - past) / (k + 1.0f); }
+
+// Per variable: move against the reduced cost. Per constraint: move the price. Unless this is the last step
+// for now, each blends its result for the next one, and only the last writes `next`.
 kernel void cols(device float *x [[buffer(0)]], device float *next [[buffer(1)]], device float *bar [[buffer(2)]],
                  device const float *start [[buffer(3)]], device const float *y [[buffer(4)]],
                  device const float *cost [[buffer(5)]], device const float *lo [[buffer(6)]], device const float *hi [[buffer(7)]],
                  device const uint *from [[buffer(8)]], device const uint *idx [[buffer(9)]], device const float *val [[buffer(10)]],
                  constant Set &set [[buffer(29)]], constant uint2 &at [[buffer(30)]], uint j [[thread_position_in_grid]]) {
     float v = x[j];
-    float k = set.k + float(at.x);
-    if (k > 0.0f) {
-        float past = 2.0f * next[j] - v;
-        v = past + (start[j] - past) / (k + 1.0f);
-        x[j] = v;
-    }
-    float pull = 0.0f;
-    for (uint q = from[j]; q < from[j + 1]; q++) pull += CUT ? val[q] : val[q] * y[idx[q]];
-    float n = min(max(v - set.tau * (cost[j] - pull), lo[j]), hi[j]);
-    next[j] = n;
+    float n = max(v - set.tau * (cost[j] - along(T_CUT, T_EACH, T_SHORT, from, idx, val, y, j)), lo[j]);
+    if (!NO_HI) n = min(n, hi[j]);
     bar[j] = 2.0f * n - v;
+    if (at.x + 1 == at.y) next[j] = n; else x[j] = mix(v, n, start[j], set.k + float(at.x + 1));
 }
-
-// Per constraint: move the price.
-kernel void rows(device const float *y [[buffer(0)]], device float *next [[buffer(1)]], device const float *bar [[buffer(2)]],
+kernel void rows(device float *y [[buffer(0)]], device float *next [[buffer(1)]], device const float *bar [[buffer(2)]],
                  device const float *base [[buffer(3)]], device const float *lo [[buffer(4)]], device const float *hi [[buffer(5)]],
-                 device const uint *from [[buffer(6)]], device const uint *idx [[buffer(7)]], device const float *val [[buffer(8)]],
-                 constant Set &set [[buffer(29)]], uint i [[thread_position_in_grid]]) {
-    float ax = 0.0f;
-    for (uint q = from[i]; q < from[i + 1]; q++) ax += CUT ? val[q] : val[q] * bar[idx[q]];
-    float v = y[i];
+                 device const uint *from [[buffer(6)]], device const uint *idx [[buffer(7)]], device const float *val [[buffer(8)]], device const float *start [[buffer(9)]],
+                 constant Set &set [[buffer(29)]], constant uint2 &at [[buffer(30)]], uint i [[thread_position_in_grid]]) {
+    float v = y[i], ax = along(A_CUT, A_EACH, A_SHORT, from, idx, val, bar, i);
     float low = isinf(lo[i]) ? -INFINITY : v - set.sigma * (ax - lo[i]);
     float high = isinf(hi[i]) ? INFINITY : v - set.sigma * (ax - hi[i]);
-    next[i] = base[i] + low > 0.0f ? low : base[i] + high < 0.0f ? high : -base[i];
+    float n = base[i] + low > 0.0f ? low : base[i] + high < 0.0f ? high : -base[i];
+    if (at.x + 1 == at.y) next[i] = n; else y[i] = mix(v, n, start[i], set.k + float(at.x + 1));
 }
-
-// Prices blend just before the next step needs them.
 kernel void blend(device float *y [[buffer(0)]], device const float *next [[buffer(1)]], device const float *start [[buffer(2)]],
-                  constant Set &set [[buffer(29)]], constant uint2 &at [[buffer(30)]], uint i [[thread_position_in_grid]]) {
-    float k = set.k + float(at.x);
-    if (k > 0.0f) { float past = 2.0f * next[i] - y[i]; y[i] = past + (start[i] - past) / (k + 1.0f); }
-}
+                  constant Set &set [[buffer(29)]], uint i [[thread_position_in_grid]]) { y[i] = mix(y[i], next[i], start[i], set.k); }
 
 kernel void minus(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]], uint i [[thread_position_in_grid]]) { out[i] = a[i] - b[i]; }
 "#
@@ -70,14 +75,26 @@ priv fn small(v: Vec<u64>) -> Vec<u32> { v.map { x => x.to_u32() } }
 
 priv fn put(g: metal.Gpu, b: metal.Buffer, v: Vec<f64>) needs { metal.Driver } fails { metal.Error } { g.write(b, 0, narrow(v).view_of())? }
 
+priv fn one(yes: bool) -> u32 { if yes { 1 } else { 0 } }
+
+/// How long every row is, or 0 if they differ or are cut.
+priv fn alike(m: metal.Sparse, from: Vec<u64>) -> u32 {
+    if m.pieces > 0 || m.rows == 0 { return 0 }
+    for i in 0..m.rows { if from[i + 1] - from[i] != from[1] { return 0 } }
+    from[1].to_u32()
+}
+
 priv fn Desk.set_up(g: metal.Gpu, s: milp.Scaled) -> Desk needs { metal.Driver } fails { metal.Error } {
     let n = s.cost.len(); let m = s.base.len()
     let kit = metal.Kit.new(g)?
     g.compile(SHADER)?
     let a = g.sparse(small(s.a.start).view_of(), small(s.a.idx).view_of(), narrow(s.a.val).view_of())?
     let t = g.sparse(small(s.t.start).view_of(), small(s.t.idx).view_of(), narrow(s.t.val).view_of())?
+    let open = true
+    for v in s.hi { if v.is_finite() { open = false; break } }
+    let suit: Vec<(u32, u32)> = [(0, one(a.pieces > 0)), (1, one(t.pieces > 0)), (2, alike(a, s.a.start)), (3, alike(t, s.t.start)), (4, one(a.short)), (5, one(t.short)), (6, one(open))]
     let d = Desk {
-        n, m, kit, cols: g.kernel_with("cols", [(0, if t.pieces > 0 { 1u32 } else { 0u32 })])?, rows: g.kernel_with("rows", [(0, if a.pieces > 0 { 1u32 } else { 0u32 })])?, blend: g.kernel("blend")?, a, t
+        n, m, kit, cols: g.kernel_with("cols", suit)?, rows: g.kernel_with("rows", suit)?, blend: g.kernel("blend")?, a, t
         x: g.buffer(n)?, next_x: g.buffer(n)?, bar: g.hidden(n)?, start_x: g.buffer(n)?, cost: g.buffer(n)?, lo: g.buffer(n)?, hi: g.buffer(n)?
         y: g.buffer(m)?, next_y: g.buffer(m)?, start_y: g.buffer(m)?, base: g.buffer(m)?, row_lo: g.buffer(m)?, row_hi: g.buffer(m)?
         part_x: g.buffer(metal.parts_of(n))?, part_y: g.buffer(metal.parts_of(m))?, part_c: g.buffer(metal.parts_of(m))?
@@ -117,12 +134,17 @@ priv fn Desk.act(d: Desk, g: metal.Gpu, s: milp.Scaled, mut p: milp.Report, act:
             let set: Vec<u32> = [k.to_f64().to_f32().to_bits(), tau.to_f32().to_bits(), sigma.to_f32().to_bits()]
             let (t_from, t_val) = if d.t.pieces > 0 { (d.t.first, d.t.part) } else { (d.t.from, d.t.val) }
             let (a_from, a_val) = if d.a.pieces > 0 { (d.a.first, d.a.part) } else { (d.a.from, d.a.val) }
+            if k > 0 {
+                let first = metal.Plan.new()
+                first.add_with(d.blend, d.n, [d.x, d.next_x, d.start_x], set)
+                first.add_with(d.blend, d.m, [d.y, d.next_y, d.start_y], set)
+                let _ = g.run(first, 1)?
+            }
             let steps = metal.Plan.new()
-            steps.add_with(d.blend, d.m, [d.y, d.next_y, d.start_y], set)
             d.kit.add_pieces(mut steps, d.t, d.y)
             steps.add_with(d.cols, d.n, [d.x, d.next_x, d.bar, d.start_x, d.y, d.cost, d.lo, d.hi, t_from, d.t.idx, t_val], set)
             d.kit.add_pieces(mut steps, d.a, d.bar)
-            steps.add_with(d.rows, d.m, [d.y, d.next_y, d.bar, d.base, d.row_lo, d.row_hi, a_from, d.a.idx, a_val], set)
+            steps.add_with(d.rows, d.m, [d.y, d.next_y, d.bar, d.base, d.row_lo, d.row_hi, a_from, d.a.idx, a_val, d.start_y], set)
             let work = g.start(steps, count)?
             // Queue the measuring too, rather than wait twice.
             let measuring = try { g.start(d.measure, 1)? } catch { e => { let _ = g.wait(move work)?; fail e } }

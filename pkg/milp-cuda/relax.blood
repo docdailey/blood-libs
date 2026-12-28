@@ -1,0 +1,187 @@
+/// Relaxes `milp` models on an NVIDIA GPU.
+namespace milp_cuda
+
+priv const SOURCE: str = r#"
+#define TAIL unsigned threads, unsigned round, unsigned rounds
+#define EACH unsigned i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= threads) return;
+#define IN(T) const T *__restrict__
+#define OUT(T) T *__restrict__
+// The host puts these above, to suit the model:
+//   A_INDEX, T_INDEX  the type of the matrix's indexes, by rows (A) and by columns (T)
+//   A_CUT, T_CUT      long rows come cut into pieces: then `val` holds a sum for each piece
+//   A_EACH, T_EACH    how long every row is, if they are all alike, or 0
+//   NO_HI             no variable has an upper limit
+// Fetches go out four at a time, so a thread waits for them together rather than one by one.
+template <bool CUT, unsigned SAME, typename INDEX> __device__ __forceinline__ REAL along(IN(unsigned) from, IN(INDEX) idx, IN(REAL) val, IN(REAL) x, unsigned i) {
+    REAL s = 0;
+    unsigned q = SAME ? i * SAME : from[i], end = SAME ? q + SAME : from[i + 1];
+#define ONE(q) (CUT ? val[q] : val[q] * x[idx[q]])
+    for (; q + 4 <= end; q += 4) s += (ONE(q) + ONE(q + 1)) + (ONE(q + 2) + ONE(q + 3));
+    for (; q < end; q++) s += ONE(q);
+    return s;
+}
+__device__ __forceinline__ REAL mix(REAL v, REAL next, REAL start, REAL k) { REAL past = 2 * next - v; return past + (start - past) / (k + 1); }
+extern "C" {
+// Per variable: move against the reduced cost. Per constraint: move the price. Unless this is the last step
+// for now, each blends its result for the next one, and only the last writes `next`.
+__global__ void cols(OUT(REAL) x, OUT(REAL) next, OUT(REAL) bar, IN(REAL) start, IN(REAL) y, IN(REAL) cost, IN(REAL) lo, IN(REAL) hi,
+    IN(unsigned) from, IN(T_INDEX) idx, IN(REAL) val, double k, double tau, TAIL) {
+    EACH
+    REAL v = x[i], n = v - (REAL)tau * (cost[i] - along<T_CUT, T_EACH>(from, idx, val, y, i));
+    if (n < lo[i]) n = lo[i];
+#if !NO_HI
+    if (n > hi[i]) n = hi[i];
+#endif
+    bar[i] = 2 * n - v;
+    if (round + 1 == rounds) next[i] = n; else x[i] = mix(v, n, start[i], (REAL)(k + round + 1));
+}
+__global__ void rows(OUT(REAL) y, OUT(REAL) next, IN(REAL) bar, IN(REAL) start, IN(REAL) base, IN(REAL) lo, IN(REAL) hi,
+    IN(unsigned) from, IN(A_INDEX) idx, IN(REAL) val, double k, double sigma, TAIL) {
+    EACH
+    REAL v = y[i], ax = along<A_CUT, A_EACH>(from, idx, val, bar, i);
+    REAL low = v - (REAL)sigma * (ax - lo[i]), high = v - (REAL)sigma * (ax - hi[i]); // a missing side gives an infinity of the right sign
+    REAL n = base[i] + low > 0 ? low : base[i] + high < 0 ? high : -base[i];
+    if (round + 1 == rounds) next[i] = n; else y[i] = mix(v, n, start[i], (REAL)(k + round + 1));
+}
+__global__ void blend(OUT(REAL) y, IN(REAL) next, IN(REAL) start, double k, TAIL) { EACH y[i] = mix(y[i], next[i], start[i], (REAL)k); }
+__global__ void minus(IN(REAL) a, IN(REAL) b, OUT(REAL) out, TAIL) { EACH out[i] = a[i] - b[i]; }
+}
+"#
+
+/// One model's matrix and working space on the GPU.
+priv struct Desk {
+    priv n: u64, priv m: u64
+    priv kit: cuda.Kit
+    priv cols: cuda.Kernel, priv rows: cuda.Kernel, priv blend: cuda.Kernel
+    priv a: cuda.Sparse, priv t: cuda.Sparse
+    priv x: cuda.Buffer, priv next_x: cuda.Buffer, priv bar: cuda.Buffer, priv start_x: cuda.Buffer
+    priv cost: cuda.Buffer, priv lo: cuda.Buffer, priv hi: cuda.Buffer
+    priv y: cuda.Buffer, priv next_y: cuda.Buffer, priv start_y: cuda.Buffer, priv base: cuda.Buffer
+    priv row_lo: cuda.Buffer, priv row_hi: cuda.Buffer
+    priv part_x: cuda.Buffer, priv part_y: cuda.Buffer, priv part_c: cuda.Buffer
+    priv measure: cuda.Plan, priv restart: cuda.Plan
+}
+
+priv fn define(name: str, v: u64) -> str { "#define $name $v\n" }
+priv fn one(yes: bool) -> u64 { if yes { 1 } else { 0 } }
+priv fn index(short: bool) -> str { if short { "unsigned short" } else { "unsigned" } }
+
+/// How long every row is, or 0 if they differ or are cut.
+priv fn alike(m: cuda.Sparse, from: Vec<u64>) -> u64 {
+    if m.pieces > 0 || m.rows == 0 { return 0 }
+    for i in 0..m.rows { if from[i + 1] - from[i] != from[1] { return 0 } }
+    from[1]
+}
+
+priv fn Desk.set_up(g: cuda.Gpu, s: milp.Scaled, wide: bool) -> Desk needs { cuda.Driver } fails { cuda.Error } {
+    let n = s.cost.len(); let m = s.base.len()
+    let kit = cuda.Kit.new(g, wide)?
+    let a = kit.sparse(g, s.a.start, s.a.idx, s.a.val)?
+    let t = kit.sparse(g, s.t.start, s.t.idx, s.t.val)?
+    let open = true
+    for v in s.hi { if v.is_finite() { open = false; break } }
+    g.compile("#define REAL ${if wide { "double" } else { "float" }}\n#define A_INDEX ${index(a.short)}\n#define T_INDEX ${index(t.short)}\n${define("A_CUT", one(a.pieces > 0))}${define("T_CUT", one(t.pieces > 0))}${define("A_EACH", alike(a, s.a.start))}${define("T_EACH", alike(t, s.t.start))}${define("NO_HI", one(open))}$SOURCE")?
+    let d = Desk {
+        n, m, kit, a, t
+        cols: g.kernel("cols")?, rows: g.kernel("rows")?, blend: g.kernel("blend")?
+        x: kit.buffer(g, n)?, next_x: kit.buffer(g, n)?, bar: kit.buffer(g, n)?, start_x: kit.buffer(g, n)?, cost: kit.buffer(g, n)?, lo: kit.buffer(g, n)?, hi: kit.buffer(g, n)?
+        y: kit.buffer(g, m)?, next_y: kit.buffer(g, m)?, start_y: kit.buffer(g, m)?, base: kit.buffer(g, m)?, row_lo: kit.buffer(g, m)?, row_hi: kit.buffer(g, m)?
+        part_x: g.buffer_bytes(cuda.parts_of(n) * 8)?, part_y: g.buffer_bytes(cuda.parts_of(m) * 8)?, part_c: g.buffer_bytes(cuda.parts_of(m) * 8)?
+        measure: cuda.Plan.new(), restart: cuda.Plan.new()
+    }
+    let dx = d.kit.buffer(g, n)?; let dy = d.kit.buffer(g, m)?; let adx = d.kit.buffer(g, m)?
+    let minus = g.kernel("minus")?
+    d.measure.add(minus, n, [d.x, d.next_x, dx], [])
+    d.measure.add(minus, m, [d.y, d.next_y, dy], [])
+    d.kit.add_spmv(mut d.measure, a, dx, adx)
+    d.kit.add_fold(mut d.measure, .Dot, dx, dx, n, d.part_x)
+    d.kit.add_fold(mut d.measure, .Dot, dy, dy, m, d.part_y)
+    d.kit.add_fold(mut d.measure, .Dot, dy, adx, m, d.part_c)
+    d.kit.add_fold(mut d.restart, .Gap, d.start_x, d.next_x, n, d.part_x)
+    d.kit.add_fold(mut d.restart, .Gap, d.start_y, d.next_y, m, d.part_y)
+    for to in [d.x, d.start_x] { d.restart.move_all(d.next_x, to) }
+    for to in [d.y, d.start_y] { d.restart.move_all(d.next_y, to) }
+    d
+}
+
+priv fn wait_all(g: cuda.Gpu, move a: cuda.Job, move b: cuda.Job) needs { cuda.Driver } fails { cuda.Error } {
+    let first = try { let _ = g.wait(move a)?; Option<cuda.Error>.None } catch { e => .Some(e) }
+    let _ = g.wait(move b)?
+    if first is .Some(e) { fail e.clone() }
+}
+
+priv fn Desk.act(d: Desk, g: cuda.Gpu, s: milp.Scaled, mut p: milp.Report, act: milp.Act) needs { cuda.Driver } fails { cuda.Error } {
+    match act {
+        .Load => {
+            d.kit.write(g, d.cost, s.cost)?; d.kit.write(g, d.lo, s.lo)?; d.kit.write(g, d.hi, s.hi)?
+            d.kit.write(g, d.row_lo, s.row_lo)?; d.kit.write(g, d.row_hi, s.row_hi)?; d.kit.write(g, d.base, s.base)?
+            let clear = cuda.Plan.new()
+            for b in [d.x, d.next_x, d.start_x, d.y, d.next_y, d.start_y] { clear.fill(b, 0) }
+            let _ = g.run(clear, 1)?
+        },
+        .Advance { k, count, tau, sigma } => {
+            let at = cuda.double(k.to_f64()); let t = cuda.double(tau); let u = cuda.double(sigma)
+            if k > 0 {
+                let first = cuda.Plan.new()
+                first.add(d.blend, d.n, [d.x, d.next_x, d.start_x], [at.0, at.1])
+                first.add(d.blend, d.m, [d.y, d.next_y, d.start_y], [at.0, at.1])
+                let _ = g.run(first, 1)?
+            }
+            let (t_from, t_val) = if d.t.pieces > 0 { (d.t.first, d.t.part) } else { (d.t.from, d.t.val) }
+            let (a_from, a_val) = if d.a.pieces > 0 { (d.a.first, d.a.part) } else { (d.a.from, d.a.val) }
+            let steps = cuda.Plan.new()
+            d.kit.add_pieces(mut steps, d.t, d.y)
+            steps.add(d.cols, d.n, [d.x, d.next_x, d.bar, d.start_x, d.y, d.cost, d.lo, d.hi, t_from, d.t.idx, t_val], [at.0, at.1, t.0, t.1])
+            d.kit.add_pieces(mut steps, d.a, d.bar)
+            steps.add(d.rows, d.m, [d.y, d.next_y, d.bar, d.start_y, d.base, d.row_lo, d.row_hi, a_from, d.a.idx, a_val], [at.0, at.1, u.0, u.1])
+            let work = g.start(steps, count)?
+            // Queue the measuring too, rather than wait twice.
+            let measuring = try { g.start(d.measure, 1)? } catch { e => { let _ = g.wait(move work)?; fail e } }
+            wait_all(g, move work, move measuring)?
+            p.dx = g.total(d.part_x, d.n)?; p.dy = g.total(d.part_y, d.m)?; p.cross = g.total(d.part_c, d.m)?
+        },
+        .Restart => {
+            let _ = g.run(d.restart, 1)?
+            p.dx = g.total(d.part_x, d.n)?; p.dy = g.total(d.part_y, d.m)?
+        },
+        .Read => { p.next_x = d.kit.read(g, d.next_x, d.n)?; p.next_y = d.kit.read(g, d.next_y, d.m)? },
+    }
+}
+
+/// Like `milp.Model.relax`, on the first NVIDIA GPU, in 64 bits if `wide` and otherwise 32. Accuracy and
+/// bounds are checked in 64 bits on the processor either way.
+pub fn relax(m: milp.Model, opt: milp.RelaxOptions, wide: bool) -> milp.Relaxed needs { cuda.Driver } fails { cuda.Error } {
+    let g = cuda.Gpu.open()?
+    defer cuda.Gpu.close(move g)
+    let desk: Option<Desk> = .None
+    let broke: Option<cuda.Error> = .None
+    let r = m.relax_on(opt, true) { (s: milp.Scaled, mut p: milp.Report, act: milp.Act) -> () =>
+        if broke is .None {
+            try {
+                if desk is .None { desk = .Some(Desk.set_up(g, s, wide)?) }
+                if desk is .Some(d) { d.act(g, s, mut p, act)? }
+            } catch { e => { broke = .Some(e) } }
+        }
+    }
+    if move broke is .Some(e) { fail e }
+    r
+}
+
+/// Work per step, in coefficients plus variables plus constraints, above which the GPU is used.
+priv const WORTH_IT: u64 = 40_000
+
+/// Whether the GPU is likely to relax a model like this sooner than the processor.
+pub fn suits_gpu(p: milp.Profile) -> bool { p.entries + p.rows + p.cols >= WORTH_IT }
+
+/// Relaxes on whichever of the GPU and the processor suits the model, and on the processor if the GPU fails.
+pub fn relax_best(m: milp.Model, opt: milp.RelaxOptions) -> milp.Relaxed needs { cuda.Driver, std.tasks.Tasks } {
+    if suits_gpu(m.profile()) { try { return relax(m, opt, false)? } catch { _ => {} } }
+    m.relax(opt)
+}
+
+/// Like `milp.Model.solve_large`, with the relaxation done by `relax_best`. The search itself uses the processor.
+pub fn solve_large(m: milp.Model, opt: milp.Options) -> milp.Solution needs { cuda.Driver, std.tasks.Tasks } {
+    let from = std.perf.now_ns()
+    let relaxed = if m.tightened() is .Some(t) { relax_best(t, milp.rough_relax(t, opt)) } else { milp.nothing_relaxed() }
+    m.solve_large_from(opt.after(from), relaxed)
+}

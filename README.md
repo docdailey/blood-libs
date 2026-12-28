@@ -6,6 +6,9 @@ Libraries written in [Blood](https://blood-lang.org/), with no C dependencies.
 |---|---|
 | [`milp`](pkg/milp) | Solves linear and mixed-integer linear programs, on one thread or all cores |
 | [`routing`](pkg/routing) | Plans delivery routes for mixed fleets, with depots, time windows and capacities |
+| [`metal`](pkg/metal) | Runs compute shaders on Apple GPUs, with common operations ready made |
+| [`cuda`](pkg/cuda) | The same for NVIDIA GPUs |
+| [`milp-metal`](pkg/milp-metal), [`milp-cuda`](pkg/milp-cuda) | Run the relaxation of large `milp` models on a GPU |
 
 Programs that use them live in `apps/`. [`milp-solve`](apps/milp-solve) solves a problem in MPS format and prints one line of JSON. [`vrp-solve`](apps/vrp-solve) plans routes for a VRPLIB file and can compare strategies.
 

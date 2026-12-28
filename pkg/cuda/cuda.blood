@@ -1,0 +1,190 @@
+/// Runs compute kernels, written in CUDA C++, on an NVIDIA GPU. `cuda.Kit` has common operations ready made.
+///
+/// Needs NVIDIA's driver, and the CUDA toolkit's run-time compiler (`libnvrtc`). Without them `Gpu.open` or
+/// `Gpu.compile` fails and says why. Use a `Gpu` from one thread at a time.
+namespace cuda
+
+pub extern service Driver {
+    fn open() -> u64 = "blood_cuda_open";
+    fn open_why(mut out: [u8]) -> u64 = "blood_cuda_open_why";
+    fn close(h: u64) = "blood_cuda_close";
+    fn why(h: u64, mut out: [u8]) -> u64 = "blood_cuda_why";
+    fn info(h: u64, what: u32, mut out: [u8]) -> u64 = "blood_cuda_info";
+    fn compile(h: u64, source: [u8], define: [u8]) -> i64 = "blood_cuda_compile";
+    fn kernel(h: u64, name: [u8]) -> i64 = "blood_cuda_kernel";
+    fn most_threads(h: u64, k: u64) -> u64 = "blood_cuda_most_threads";
+    fn buffer(h: u64, bytes: u64) -> i64 = "blood_cuda_buffer";
+    fn free(h: u64, b: u64) = "blood_cuda_free";
+    fn write_f32(h: u64, b: u64, at: u64, v: [f32]) -> i64 = "blood_cuda_write_f32";
+    fn write_f64(h: u64, b: u64, at: u64, v: [f64]) -> i64 = "blood_cuda_write_f64";
+    fn write_u32(h: u64, b: u64, at: u64, v: [u32]) -> i64 = "blood_cuda_write_u32";
+    fn write_u8(h: u64, b: u64, at: u64, v: [u8]) -> i64 = "blood_cuda_write_u8";
+    fn read_f32(h: u64, b: u64, at: u64, mut v: [f32]) -> i64 = "blood_cuda_read_f32";
+    fn read_f64(h: u64, b: u64, at: u64, mut v: [f64]) -> i64 = "blood_cuda_read_f64";
+    fn read_u32(h: u64, b: u64, at: u64, mut v: [u32]) -> i64 = "blood_cuda_read_u32";
+    fn read_u8(h: u64, b: u64, at: u64, mut v: [u8]) -> i64 = "blood_cuda_read_u8";
+    fn start(h: u64, plan: [u32], rounds: u32) -> u64 = "blood_cuda_start";
+    fn wait(h: u64, job: u64) -> i64 = "blood_cuda_wait";
+    fn done(job: u64) -> u32 = "blood_cuda_done";
+}
+
+@derive(Eq, Show) pub enum Error {
+    /// This machine has no GPU that CUDA can use.
+    NoGpu { why: str }
+    /// The source didn't compile. `why` is the compiler's own message.
+    Compile { why: str }
+    NoSuchKernel { name: str }
+    /// A range outside its buffer, or a freed buffer.
+    BadBuffer
+    OutOfMemory
+    /// The plan was refused, or the GPU stopped partway through.
+    Failed { why: str }
+}
+
+pub linear struct Gpu { priv handle: u64 }
+@derive(Copy, Eq) pub struct Kernel { priv at: u32 }
+/// Memory on the GPU. Numbers in it have no type of their own: read back what you wrote.
+@derive(Copy, Eq) pub struct Buffer { priv at: u32, pub bytes: u64 }
+
+pub struct Info {
+    pub name: str
+    pub memory: u64
+    pub free: u64
+    /// Whether the GPU and the processor share one memory.
+    pub shared: bool
+    /// How many times slower 64-bit arithmetic is than 32-bit, by the driver's account.
+    pub double_cost: u64
+}
+
+priv fn text(raw: Vec<u8>, len: u64) -> str {
+    let v = raw.clone()
+    v.truncate(len)
+    v.to_str() ?? "unreadable message"
+}
+
+pub fn Gpu.open() -> Gpu needs { Driver } fails { Error } {
+    let handle = Driver.open()
+    if handle == 0 {
+        let out: Vec<u8> = Vec.filled(400, 0u8)
+        let len = Driver.open_why(mut out.slice_mut(0, 400))
+        fail .NoGpu { why: text(out, len) }
+    }
+    Gpu { handle }
+}
+
+pub fn Gpu.close(move g: Gpu) needs { Driver } {
+    let Gpu { handle } = move g
+    Driver.close(handle)
+}
+
+priv fn Gpu.why(g: Gpu) -> str needs { Driver } {
+    let out: Vec<u8> = Vec.filled(4000, 0u8)
+    let len = Driver.why(g.handle, mut out.slice_mut(0, 4000))
+    text(out, len)
+}
+
+pub fn Gpu.info(g: Gpu) -> Info needs { Driver } {
+    let out: Vec<u8> = Vec.filled(200, 0u8)
+    let len = Driver.info(g.handle, 0, mut out.slice_mut(0, 200))
+    let none: Vec<u8> = [0u8]
+    let ask = [Driver.info(g.handle, q, mut none.slice_mut(0, 1)) for q in 1u32..5]
+    Info { name: text(out, len), memory: ask[0], free: ask[1], shared: ask[2] != 0, double_cost: ask[3] }
+}
+
+/// Compiles CUDA C++ source; its kernels can then be asked for by name. Declare them `extern "C" __global__`.
+///
+/// A kernel's parameters are its buffers, then its values (4 bytes each; a `double` takes two), then always
+/// `unsigned threads, unsigned round, unsigned rounds`. Threads come in whole blocks, so begin with
+/// `unsigned i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= threads) return;`.
+pub fn Gpu.compile(g: Gpu, source: str) needs { Driver } fails { Error } { g.compile_with(source, "")? }
+
+/// Like `compile`, with one compiler option, such as `-DREAL=double`.
+pub fn Gpu.compile_with(g: Gpu, source: str, option: str) needs { Driver } fails { Error } {
+    if Driver.compile(g.handle, std.bytes.of_str(source).view_of(), std.bytes.of_str(option).view_of()) < 0 { fail .Compile { why: g.why() } }
+}
+
+/// The kernel called `name`, from the source compiled last if several have one.
+pub fn Gpu.kernel(g: Gpu, name: str) -> Kernel needs { Driver } fails { Error } {
+    let at = Driver.kernel(g.handle, std.bytes.of_str(name).view_of())
+    if at < 0 { fail .NoSuchKernel { name: name.clone() } }
+    Kernel { at: at.to_u32() }
+}
+
+/// The most threads a block of this kernel can have.
+pub fn Gpu.most_threads(g: Gpu, k: Kernel) -> u64 needs { Driver } { Driver.most_threads(g.handle, k.at.to_u64()) }
+
+/// Room for `count` 4-byte numbers. Starts as zeros.
+pub fn Gpu.buffer(g: Gpu, count: u64) -> Buffer needs { Driver } fails { Error } { g.buffer_bytes(count * 4)? }
+/// Room in bytes, for other sizes of number. Starts as zeros.
+pub fn Gpu.buffer_bytes(g: Gpu, bytes: u64) -> Buffer needs { Driver } fails { Error } {
+    let at = Driver.buffer(g.handle, bytes)
+    if at < 0 { fail .OutOfMemory }
+    Buffer { at: at.to_u32(), bytes: std.num.max(bytes, 16) }
+}
+/// Waits for the jobs under way, then gives the memory back.
+pub fn Gpu.free(g: Gpu, b: Buffer) needs { Driver } { Driver.free(g.handle, b.at.to_u64()) }
+
+/// A buffer holding a copy of `v`.
+pub fn Gpu.of(g: Gpu, v: [f32]) -> Buffer needs { Driver } fails { Error } { let b = g.buffer(v.len())?; g.write(b, 0, v)?; b }
+pub fn Gpu.of_f64(g: Gpu, v: [f64]) -> Buffer needs { Driver } fails { Error } { let b = g.buffer_bytes(v.len() * 8)?; g.write_f64(b, 0, v)?; b }
+pub fn Gpu.of_u32(g: Gpu, v: [u32]) -> Buffer needs { Driver } fails { Error } { let b = g.buffer(v.len())?; g.write_u32(b, 0, v)?; b }
+
+// Positions count numbers of the type being moved, not bytes. Wait for any job using the buffer first.
+priv fn ok(code: i64) fails { Error } { if code != 0 { fail .BadBuffer } }
+pub fn Gpu.write(g: Gpu, b: Buffer, at: u64, v: [f32]) needs { Driver } fails { Error } { ok(Driver.write_f32(g.handle, b.at.to_u64(), at, v))? }
+pub fn Gpu.write_f64(g: Gpu, b: Buffer, at: u64, v: [f64]) needs { Driver } fails { Error } { ok(Driver.write_f64(g.handle, b.at.to_u64(), at, v))? }
+pub fn Gpu.write_u32(g: Gpu, b: Buffer, at: u64, v: [u32]) needs { Driver } fails { Error } { ok(Driver.write_u32(g.handle, b.at.to_u64(), at, v))? }
+pub fn Gpu.write_u8(g: Gpu, b: Buffer, at: u64, v: [u8]) needs { Driver } fails { Error } { ok(Driver.write_u8(g.handle, b.at.to_u64(), at, v))? }
+pub fn Gpu.read(g: Gpu, b: Buffer, at: u64, count: u64) -> Vec<f32> needs { Driver } fails { Error } { let v: Vec<f32> = Vec.filled(count, 0.0); ok(Driver.read_f32(g.handle, b.at.to_u64(), at, mut v.slice_mut(0, count)))?; v }
+pub fn Gpu.read_f64(g: Gpu, b: Buffer, at: u64, count: u64) -> Vec<f64> needs { Driver } fails { Error } { let v: Vec<f64> = Vec.filled(count, 0.0); ok(Driver.read_f64(g.handle, b.at.to_u64(), at, mut v.slice_mut(0, count)))?; v }
+pub fn Gpu.read_u32(g: Gpu, b: Buffer, at: u64, count: u64) -> Vec<u32> needs { Driver } fails { Error } { let v: Vec<u32> = Vec.filled(count, 0u32); ok(Driver.read_u32(g.handle, b.at.to_u64(), at, mut v.slice_mut(0, count)))?; v }
+pub fn Gpu.read_u8(g: Gpu, b: Buffer, at: u64, count: u64) -> Vec<u8> needs { Driver } fails { Error } { let v: Vec<u8> = Vec.filled(count, 0u8); ok(Driver.read_u8(g.handle, b.at.to_u64(), at, mut v.slice_mut(0, count)))?; v }
+
+/// Passes to run in order. Each sees what earlier ones wrote.
+pub struct Plan { priv words: Vec<u32> }
+
+pub fn Plan.new() -> Plan { Plan { words: [] } }
+
+/// Adds `kernel` on `threads` threads, in blocks of 256.
+pub fn Plan.add(mut p: Plan, kernel: Kernel, threads: u64, buffers: Vec<Buffer>, values: Vec<u32>) { p.add_blocks(kernel, threads, 256, buffers, values) }
+
+/// Like `add`, with your own block size.
+pub fn Plan.add_blocks(mut p: Plan, kernel: Kernel, threads: u64, block: u64, buffers: Vec<Buffer>, values: Vec<u32>) {
+    for w in [0u32, kernel.at, threads.to_u32(), block.to_u32(), buffers.len().to_u32(), values.len().to_u32()] { p.words.push(w) }
+    for b in buffers { p.words.push(b.at) }
+    for v in values { p.words.push(v) }
+}
+
+/// Copies all of `from` to the start of `to`.
+pub fn Plan.move_all(mut p: Plan, from: Buffer, to: Buffer) { for w in [2u32, from.at, to.at, 0u32] { p.words.push(w) } }
+/// Sets every byte of a buffer to `value`.
+pub fn Plan.fill(mut p: Plan, b: Buffer, value: u8) { for w in [3u32, b.at, value.to_u32()] { p.words.push(w) } }
+
+/// Two values that a kernel takes as one `double`. Put doubles before 4-byte values.
+pub fn double(x: f64) -> (u32, u32) { let b = x.to_bits(); ((b & 0xffff_ffff).to_u32(), (b >> 32).to_u32()) }
+
+/// Work under way on the GPU. Wait for it before touching its buffers.
+pub linear struct Job { priv handle: u64 }
+
+/// Starts a plan, repeated `rounds` times, and returns once everything is queued. Jobs run in the order they start.
+pub fn Gpu.start(g: Gpu, p: Plan, rounds: u64) -> Job needs { Driver } fails { Error } {
+    let handle = Driver.start(g.handle, p.words.view_of(), rounds.to_u32())
+    if handle == 0 { fail .Failed { why: g.why() } }
+    Job { handle }
+}
+
+pub fn Job.is_done(j: Job) -> bool needs { Driver } { Driver.done(j.handle) != 0 }
+
+/// Waits for a job. Returns how long the GPU spent on it, in nanoseconds.
+pub fn Gpu.wait(g: Gpu, move j: Job) -> u64 needs { Driver } fails { Error } {
+    let Job { handle } = move j
+    let ns = Driver.wait(g.handle, handle)
+    if ns < 0 { fail .Failed { why: g.why() } }
+    ns.to_u64()
+}
+
+/// Runs a plan, repeated `rounds` times, and waits. Returns the GPU's time in nanoseconds.
+pub fn Gpu.run(g: Gpu, p: Plan, rounds: u64) -> u64 needs { Driver } fails { Error } {
+    let j = g.start(p, rounds)?
+    g.wait(move j)?
+}
