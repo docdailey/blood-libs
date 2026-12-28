@@ -1,0 +1,8 @@
+/// `routing`: plans delivery routes for a mixed fleet, using `milp` to choose among routes.
+Package {
+    name: "routing"
+    version: "0.1.0"
+    deps: [Dep { name: "milp", caps: [.Scheduler] }]
+    caps: [.Scheduler]
+    test_caps: [.Scheduler]
+}

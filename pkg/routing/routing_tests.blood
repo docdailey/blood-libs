@@ -1,0 +1,160 @@
+namespace routing.tests
+
+fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) <= 0.000001 * std.f64.max(1.0, b.abs()) }
+
+struct Rng { state: u64 }
+
+fn Rng.below(mut r: Rng, n: u64) -> u64 {
+    let s = r.state
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    r.state = s
+    (s >> 11) % n
+}
+
+fn Rng.part(mut r: Rng) -> f64 { r.below(1_000_000).to_f64() / 1000000.0 }
+
+/// A made-up problem with every feature switched on at random.
+fn random_problem(seed: u64, n: u64) -> routing.Problem {
+    let r = Rng { state: seed * 7919 + 13 }
+    for _ in 0..5u64 { let _ = r.below(9) }
+    let depots = 1 + r.below(2)
+    let points: Vec<(f64, f64)> = []
+    for _ in 0..depots + n { points.push((r.part() * 100.0, r.part() * 100.0)) }
+    let timed = r.below(2) == 0
+    let stops: Vec<routing.Stop> = []
+    for _ in 0..n {
+        let open = if timed { r.part() * 150.0 } else { 0.0 }
+        let close = if timed { open + 20.0 + r.part() * 100.0 } else { std.f64.INFINITY }
+        let skip_cost = if r.below(3) == 0 { 40.0 + r.part() * 200.0 } else { std.f64.INFINITY }
+        stops.push(routing.Stop { load: [1.0 + r.below(9).to_f64(), r.part() * 5.0], open, close, service: r.below(10).to_f64(), skip_cost })
+    }
+    let trucks: Vec<routing.Truck> = []
+    for _ in 0..1 + r.below(3) {
+        trucks.push(routing.Truck {
+            depot: r.below(depots), capacity: [10.0 + r.below(15).to_f64(), 8.0 + r.part() * 8.0], fixed_cost: r.below(60).to_f64(), cost_per_distance: 0.5 + r.part()
+            max_distance: if r.below(3) == 0 { 150.0 + r.part() * 200.0 } else { std.f64.INFINITY }, max_stops: r.below(4), end: if timed { 300.0 } else { std.f64.INFINITY }
+            returns: r.below(3) != 0, count: r.below(4)
+        })
+    }
+    let p = routing.Problem.from_points(points.view_of(), depots, 1.0, move stops, move trucks)
+    // Uneven roads: detours can be shorter, and each direction differs.
+    if r.below(2) == 0 { for i in 0..p.distance.len() { p.distance[i] = p.distance[i] * (0.5 + r.part()); p.time[i] = p.time[i] * (0.5 + r.part()) } }
+    p
+}
+
+/// The cheapest cost found by trying every order of every split, or infinity.
+struct Brute { best: f64, used: Vec<u64>, done: Vec<bool> }
+
+fn Brute.stops(mut b: Brute, p: routing.Problem, cost: f64) {
+    if cost >= b.best { return () }
+    let first = p.stops.len()
+    for s in 0..p.stops.len() { if !b.done[s] { first = s; break } }
+    if first == p.stops.len() { b.best = cost; return () }
+    if p.stops[first].skip_cost.is_finite() {
+        b.done[first] = true
+        b.stops(p, cost + p.stops[first].skip_cost)
+        b.done[first] = false
+    }
+    for t in 0..p.trucks.len() {
+        if p.trucks[t].count != 0 && b.used[t] >= p.trucks[t].count { continue }
+        b.used[t] = b.used[t] + 1
+        let path: Vec<u64> = []
+        b.route(p, t, first, mut path, cost)
+        b.used[t] = b.used[t] - 1
+    }
+}
+
+/// Extends one route in every way; a route counts once it includes `first`.
+fn Brute.route(mut b: Brute, p: routing.Problem, t: u64, first: u64, mut path: Vec<u64>, cost: f64) {
+    if b.done[first] { if p.drive(t, path.view_of()) is .Some(r) { b.stops(p, cost + r.cost) } }
+    for s in 0..p.stops.len() {
+        if b.done[s] { continue }
+        b.done[s] = true
+        path.push(s)
+        b.route(p, t, first, mut path, cost)
+        path.truncate(path.len() - 1)
+        b.done[s] = false
+    }
+}
+
+test "every strategy against trying everything" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        for k in 0..60u64 {
+            let p = random_problem(seed * 1000 + k, 1 + k % 5)
+            let b = Brute { best: std.f64.INFINITY, used: Vec.filled(p.trucks.len(), 0u64), done: Vec.filled(p.stops.len(), false) }
+            b.stops(p, 0.0)
+            let found = try { p.solve(routing.Options {})?.cost } catch { routing.Error.NoPlan { proved } => { assert proved; std.f64.INFINITY }, _ => -1.0 }
+            assert found == b.best || near(found, b.best)
+            // Searching isn't promised to find the best plan, but on ordinary maps this small it does.
+            let uneven = p.distance[1] != p.distance[p.places()]
+            for strategy in [routing.Strategy.Blend, .Search] {
+                let quick = routing.Options { strategy, rounds: 2, moves: 1500, searchers: 4 }
+                let plan = try { Option.Some(p.solve(quick)?) } catch { routing.Error.NoPlan { proved } => { assert !proved; .None }, _ => { assert false; .None } }
+                if plan is .Some(got) {
+                    assert !got.proved
+                    let .Some(cost) = p.price(got) else { assert false; return () }
+                    assert near(cost, got.cost) && (near(cost, b.best) || (uneven && cost > b.best))
+                } else { assert uneven || b.best == std.f64.INFINITY }
+            }
+        }
+    }
+}
+
+test "larger plans follow every rule and repeat exactly" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 1..5u64 {
+            let p = random_problem(seed * 31, 40)
+            for i in 0..p.stops.len() { p.stops[i].skip_cost = std.f64.min(p.stops[i].skip_cost, 500.0) }
+            let opt = routing.Options { strategy: .Blend, rounds: 2, moves: 1500, searchers: 6 }
+            let a = p.solve(opt)?
+            let b = p.solve(opt)?
+            let .Some(cost) = p.price(a) else { assert false; return () }
+            assert near(cost, a.cost)
+            assert a.cost == b.cost && a.routes.len() == b.routes.len()
+            for r in 0..a.routes.len() { assert a.routes[r].stops == b.routes[r].stops && a.routes[r].truck == b.routes[r].truck }
+        }
+    }
+}
+
+test "price refuses broken plans" {
+    let stops: Vec<routing.Stop> = [routing.Stop { load: [6.0] }, routing.Stop { load: [6.0] }]
+    let p = routing.Problem.from_points([(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)], 1, 1.0, stops, [routing.Truck { capacity: [10.0] }])
+    let one = p.drive(0, [0])
+    assert one is .Some(_)
+    assert p.drive(0, [0, 1]) is .None
+    let .Some(a) = p.drive(0, [0]) else { return () }
+    let .Some(b) = p.drive(0, [1]) else { return () }
+    assert near(a.distance, 2.0) && near(b.distance, 4.0)
+    assert p.price(routing.Plan { routes: [a.clone()], skipped: [], cost: 0.0, proved: false }) is .None
+    assert p.price(routing.Plan { routes: [a.clone(), a.clone()], skipped: [], cost: 0.0, proved: false }) is .None
+    assert p.price(routing.Plan { routes: [a.clone()], skipped: [1], cost: 0.0, proved: false }) is .None
+    assert p.price(routing.Plan { routes: [move a, move b], skipped: [], cost: 0.0, proved: false }) is .Some(_)
+}
+
+test "unreachable stops are named" {
+    let stops: Vec<routing.Stop> = [routing.Stop { load: [6.0] }, routing.Stop { load: [16.0] }, routing.Stop { load: [16.0], skip_cost: 5.0 }]
+    let p = routing.Problem.from_points([(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (3.0, 0.0)], 1, 1.0, move stops, [routing.Truck { capacity: [10.0] }])
+    assert p.unreachable() == [1u64]
+}
+
+test "bad problems are refused" {
+    provide { std.tasks.PoolTasks } {
+        let p = routing.Problem.from_points([(0.0, 0.0), (1.0, 0.0)], 1, 1.0, [routing.Stop { load: [1.0] }], [routing.Truck {}])
+        assert_error(p, .MeasureMismatch)
+        p.trucks[0].capacity = [5.0]
+        p.trucks[0].depot = 3
+        assert_error(p, .BadDepot)
+        p.trucks[0].depot = 0
+        p.distance[1] = std.f64.NAN
+        assert_error(p, .BadNumber)
+        p.distance.push(0.0)
+        assert_error(p, .BadMatrix { want: 4, got: 5 })
+    }
+}
+
+fn assert_error(p: routing.Problem, want: routing.Error) {
+    let got: Option<routing.Error> = try { p.validate()?; Option<routing.Error>.None } catch { e => .Some(e) }
+    assert got == .Some(want)
+}

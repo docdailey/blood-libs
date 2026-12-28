@@ -1,0 +1,7 @@
+/// `vrp-solve FILE.vrp [SECONDS] [STRATEGY]`: plans routes for a VRPLIB file, one JSON line per strategy.
+Package {
+    name: "vrp-solve"
+    version: "0.1.0"
+    entry: "vrp_solve.main"
+    deps: [Dep { name: "routing", caps: [.Scheduler] }]
+}

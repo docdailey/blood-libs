@@ -38,7 +38,7 @@ for s,(m,n) in enumerate([(5,30),(5,50),(10,50)]): # multi-knapsack
 for s,(m,n) in enumerate([(40,120),(80,250)]): # set cover
     A=(g.random((m,n))<.08).astype(float); A[np.arange(m),g.integers(0,n,m)]=1
     write(f'cover{s}',g.integers(1,20,n).astype(float),A,I(m,1.),I(m,inf),np.zeros(n),I(n,1.),[True]*n)
-for s,(f,k) in enumerate([(8,20),(12,30)]): # facility location (DC choice)
+for s,(f,k) in enumerate([(8,20),(12,30)]): # facility location
     n=f+f*k; P=g.random((f,2)); Q=g.random((k,2)); D=np.linalg.norm(P[:,None]-Q[None],axis=2); dem=g.integers(5,30,k)
     c=np.r_[g.integers(80,160,f),np.round(D*10*dem,2).ravel()]; rows=[];rl=[];ru=[]
     for j in range(k): r=np.zeros(n); r[[f+i*k+j for i in range(f)]]=1; rows.append(r);rl.append(1);ru.append(1)
@@ -49,8 +49,8 @@ for s,k in enumerate([10,20]): # assignment w/ capacity (GAP)
     for j in range(k): r=np.zeros(n); r[j::k]=1; rows.append(r);rl.append(1);ru.append(1)
     for i in range(a): r=np.zeros(n); r[i*k:(i+1)*k]=w[i]; rows.append(r);rl.append(-inf);ru.append(int(.8*w[i].sum()/a)+8)
     write(f'gap{s}',c.ravel(),np.array(rows),rl,ru,np.zeros(n),I(n,1.),[True]*n)
-for s,(n,h) in enumerate([(30,1),(45,2)]): # store routes, 1-3 stops
-    P=g.random((n,2))*300; v=g.integers(600,1200,n); DC=np.array([150,150]); f=np.linalg.norm(P-DC,axis=1); cols=[];cost=[]
+for s,(n,h) in enumerate([(30,1),(45,2)]): # made-up delivery routes, 1-3 stops
+    P=g.random((n,2))*300; v=g.integers(600,1200,n); O=np.array([150,150]); f=np.linalg.norm(P-O,axis=1); cols=[];cost=[]
     D=np.linalg.norm(P[:,None]-P[None],axis=2)
     for i in range(n):
         cols.append((i,));cost.append(2*f[i])

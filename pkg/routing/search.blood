@@ -1,0 +1,409 @@
+/// Finds good routes by taking a few neighbouring stops out of a plan and putting them back better
+/// (after Christiaens and Vanden Berghe's "slack induction by string removals").
+namespace routing
+
+priv const NOWHERE: u64 = 18446744073709551615
+
+/// One truck's route in a plan being changed. Empty tours cost nothing and get reused.
+pub struct Tour {
+    priv truck: u64
+    priv stops: Vec<u64>
+    priv load: Vec<f64>
+    priv distance: f64
+    /// The earliest service start at each stop, and the latest that keeps the rest on time.
+    priv early: Vec<f64>
+    priv late: Vec<f64>
+}
+
+priv struct Undo { priv at: u64, priv tour: Tour }
+
+/// The problem laid out flat for speed. Shared by all searchers.
+pub struct Net {
+    priv n: u64
+    priv k: u64
+    priv load: Vec<f64>
+    priv open: Vec<f64>
+    priv close: Vec<f64>
+    priv service: Vec<f64>
+    /// What leaving each stop out costs; for stops that must be served, more than any detour.
+    priv skip: Vec<f64>
+    /// For each stop, all stops from nearest to furthest.
+    priv near: Vec<u64>
+    priv weight: Vec<f64>
+    /// Distance from the nearest depot.
+    priv away: Vec<f64>
+}
+
+pub fn Net.build(p: Problem) -> Net {
+    let n = p.stops.len()
+    let k = p.trucks[0].capacity.len()
+    let top: f64 = 0.0
+    for d in p.distance { top = std.f64.max(top, d) }
+    let dear: f64 = 1.0
+    for t in p.trucks { dear = std.f64.max(dear, 10.0 * (t.fixed_cost + t.cost_per_distance * top * 4.0)) }
+    let size: Vec<f64> = Vec.filled(k, 0.0)
+    for t in p.trucks { for q in 0..k { if t.capacity[q].is_finite() { size[q] = std.f64.max(size[q], t.capacity[q]) } } }
+    let net = Net { n, k, load: [], open: [], close: [], service: [], skip: [], near: [], weight: [], away: [] }
+    for i in 0..n {
+        let share: f64 = 0.0
+        for q in 0..k {
+            net.load.push(p.stops[i].load[q])
+            if size[q] > 0.0 { share = std.f64.max(share, p.stops[i].load[q] / size[q]) }
+        }
+        net.weight.push(share)
+        let away = std.f64.INFINITY
+        for d in 0..p.depots { away = std.f64.min(away, p.distance[d * p.places() + p.depots + i]) }
+        net.away.push(away)
+        net.open.push(p.stops[i].open); net.close.push(slack(p.stops[i].close)); net.service.push(p.stops[i].service)
+        net.skip.push(if p.stops[i].skip_cost.is_finite() { p.stops[i].skip_cost } else { dear })
+        let order = Vec.from_fn<u64>(n) { j => j }
+        order.sort_by { (a: u64, b: u64) -> Ordering =>
+            let da = p.distance[(p.depots + i) * p.places() + p.depots + a]
+            let db = p.distance[(p.depots + i) * p.places() + p.depots + b]
+            if da < db { .Less } else if da > db { .Greater } else { a.cmp(b) }
+        }
+        net.near.append_copy(order)
+    }
+    net
+}
+
+/// The routes seen so far, one per set of stops.
+pub struct Pool {
+    priv routes: Vec<Vec<u64>>
+    priv length: Vec<f64>
+    priv known: Map<u64, u64>
+}
+
+pub struct Searcher {
+    priv seed: u64
+    priv tours: Vec<Tour>
+    /// Which tour serves each stop.
+    priv home: Vec<u64>
+    priv cost: f64
+    priv best: Vec<Tour>
+    priv best_cost: f64
+    /// Tours in use per truck kind.
+    priv used: Vec<u64>
+    priv undo: Vec<Undo>
+    priv out: Vec<u64>
+    priv pool: Pool
+    /// A random number per stop, summed to recognise a set of stops.
+    priv mark: Vec<u64>
+}
+
+priv fn Searcher.random(mut w: Searcher) -> f64 {
+    let s = w.seed
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    w.seed = s
+    (s >> 12).to_f64() / 4503599627370496.0
+}
+
+priv fn Searcher.below(mut w: Searcher, n: u64) -> u64 { std.num.min((w.random() * n.to_f64()).to_u64(), n - 1) }
+
+pub fn Searcher.new(net: Net, trucks: u64, seed: u64) -> Searcher {
+    let w = Searcher {
+        seed: (seed % 1_000_000_007) * 7_919 + 88_172_645_463_325_252, tours: [], home: Vec.filled(net.n, NOWHERE), cost: 0.0, best: [], best_cost: std.f64.INFINITY,
+        used: Vec.filled(trucks, 0u64), undo: [], out: [], pool: Pool { routes: [], length: [], known: Map.new() }, mark: []
+    }
+    // The same marks for everyone, so pools from different searchers can be merged.
+    let marks = 1_234_567_891_011u64
+    for _ in 0..net.n {
+        marks = marks ^ (marks << 13)
+        marks = marks ^ (marks >> 7)
+        marks = marks ^ (marks << 17)
+        w.mark.push(marks >> 12)
+    }
+    for i in 0..net.n { w.cost += net.skip[i] }
+    w
+}
+
+/// Recomputes everything about a tour from its truck and stop order. `false`: it breaks a rule.
+pub fn Tour.refresh(mut t: Tour, p: Problem, net: Net) -> bool {
+    let n = p.places()
+    let d0 = p.depots
+    let len = t.stops.len()
+    t.early.clear(); t.late.clear()
+    t.distance = 0.0
+    for q in 0..net.k { t.load[q] = 0.0 }
+    if len == 0 { return true }
+    let clock = p.trucks[t.truck].start
+    let home = p.trucks[t.truck].depot
+    let at = home
+    let ok = true
+    for s in t.stops {
+        for q in 0..net.k { t.load[q] = t.load[q] + net.load[s * net.k + q] }
+        t.distance += p.distance[at * n + d0 + s]
+        clock = std.f64.max(clock + p.time[at * n + d0 + s], net.open[s])
+        if clock > net.close[s] { ok = false }
+        t.early.push(clock)
+        clock += net.service[s]
+        at = d0 + s
+    }
+    let back = p.trucks[t.truck].returns
+    if back { t.distance += p.distance[at * n + home] }
+    let latest = slack(p.trucks[t.truck].end)
+    if back { latest -= p.time[at * n + home] }
+    t.late.append_copy(t.early)
+    let i = len
+    while i > 0 {
+        i -= 1
+        let s = t.stops[i]
+        t.late[i] = std.f64.min(net.close[s], latest - net.service[s])
+        if t.early[i] > t.late[i] { ok = false }
+        latest = t.late[i] - p.time[(if i == 0 { home } else { d0 + t.stops[i - 1] }) * n + d0 + s]
+    }
+    for q in 0..net.k { if t.load[q] > slack(p.trucks[t.truck].capacity[q]) { ok = false } }
+    let most = p.trucks[t.truck].max_stops
+    ok && t.distance <= slack(p.trucks[t.truck].max_distance) && (most == 0 || len <= most)
+}
+
+priv fn Tour.cost(t: Tour, p: Problem) -> f64 {
+    if t.stops.len() == 0 { 0.0 } else { p.trucks[t.truck].fixed_cost + p.trucks[t.truck].cost_per_distance * t.distance }
+}
+
+/// Remembers tour `r` as it was before this move, once.
+priv fn Searcher.keep(mut w: Searcher, r: u64) {
+    for u in w.undo { if u.at == r { return () } }
+    let tour = w.tours[r].clone()
+    w.undo.push(Undo { at: r, tour })
+}
+
+/// Takes strings of neighbouring stops out of nearby tours.
+priv fn Searcher.ruin(mut w: Searcher, p: Problem, net: Net) {
+    let served: u64 = 0; let live: u64 = 0
+    for t in w.tours { if t.stops.len() > 0 { live += 1; served += t.stops.len() } }
+    let first = w.below(net.n)
+    let average = if live == 0 { 1.0 } else { served.to_f64() / live.to_f64() }
+    let longest = std.f64.min(10.0, average)
+    let most = 40.0 / (1.0 + longest) - 1.0
+    let strings = (w.random() * most + 1.0).to_u64()
+    // Now and then clear whole tours, so that trucks can trade loads.
+    let whole = w.random() < 0.05
+    if whole { strings = 1 + w.below(3) }
+    for q in 0..net.n {
+        if w.undo.len() >= strings { break }
+        let s = net.near[first * net.n + q]
+        let r = w.home[s]
+        if r == NOWHERE { continue }
+        let touched = false
+        for u in w.undo { if u.at == r { touched = true } }
+        if touched { continue }
+        w.keep(r)
+        let size = w.tours[r].stops.len()
+        let cut = if whole { size } else { std.num.min((w.random() * std.f64.min(longest, size.to_f64()) + 1.0).to_u64(), size) }
+        let pos: u64 = 0
+        while w.tours[r].stops[pos] != s { pos += 1 }
+        let low = if pos + 1 > cut { pos + 1 - cut } else { 0 }
+        let high = std.num.min(pos, size - cut)
+        // Sometimes leave a few stops in the middle of the string where they are.
+        let hold: u64 = 0
+        let from = low + w.below(high - low + 1)
+        if cut > 1 && cut < size && w.random() < 0.5 {
+            hold = 1
+            while cut + hold < size && w.random() > 0.01 && w.random() < 0.5 { hold += 1 }
+            from = std.num.min(from, size - cut - hold)
+        }
+        let gap = if hold > 0 { from + 1 + w.below(cut - 1) } else { size }
+        let kept: Vec<u64> = []
+        for i in 0..size {
+            let stop = w.tours[r].stops[i]
+            let inside = i >= from && i < from + cut + hold && !(i >= gap && i < gap + hold)
+            if inside { w.home[stop] = NOWHERE } else { kept.push(stop) }
+        }
+        w.tours[r].stops = kept
+        w.tours[r].refresh(p, net)
+        if w.tours[r].stops.len() == 0 { w.used[w.tours[r].truck] = w.used[w.tours[r].truck] - 1 }
+    }
+}
+
+/// Puts every stop that is out back where it costs least, or leaves it out if that is cheaper.
+priv fn Searcher.recreate(mut w: Searcher, p: Problem, net: Net) {
+    w.out.clear()
+    for s in 0..net.n { if w.home[s] == NOWHERE { w.out.push(s) } }
+    let n = p.places()
+    let d0 = p.depots
+    let i = w.out.len()
+    while i > 1 { let j = w.below(i); i -= 1; w.out.swap(i, j) }
+    let how = w.below(12)
+    if how >= 4 {
+        w.out.sort_by { (a: u64, b: u64) -> Ordering =>
+            let x = if how < 7 { -net.weight[a] } else if how < 9 { -net.away[a] } else if how < 10 { net.away[a] } else if how < 11 { net.close[a] - net.open[a] } else { net.close[a] }
+            let y = if how < 7 { -net.weight[b] } else if how < 9 { -net.away[b] } else if how < 10 { net.away[b] } else if how < 11 { net.close[b] - net.open[b] } else { net.close[b] }
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+    }
+    // Now and then give the first stop a truck of its own, even if that costs more at first.
+    let opener = w.random() < 0.1
+    for q in 0..w.out.len() {
+        let s = w.out[q]
+        let least = net.skip[s]
+        let tour = NOWHERE; let spot: u64 = 0
+        for r in 0..w.tours.len() {
+            let len = w.tours[r].stops.len()
+            if len == 0 { continue }
+            let truck = w.tours[r].truck
+            let most = p.trucks[truck].max_stops
+            if most != 0 && len >= most { continue }
+            let fits = true
+            for m in 0..net.k { if w.tours[r].load[m] + net.load[s * net.k + m] > slack(p.trucks[truck].capacity[m]) { fits = false } }
+            if !fits { continue }
+            let base = p.trucks[truck].depot
+            let rate = p.trucks[truck].cost_per_distance
+            let back = p.trucks[truck].returns
+            let spare = slack(p.trucks[truck].max_distance) - w.tours[r].distance
+            for at in 0..len + 1 {
+                let a = if at == 0 { base } else { d0 + w.tours[r].stops[at - 1] }
+                let last = at == len
+                let extra = p.distance[a * n + d0 + s]
+                if !last || back {
+                    let b = if last { base } else { d0 + w.tours[r].stops[at] }
+                    extra += p.distance[(d0 + s) * n + b] - p.distance[a * n + b]
+                }
+                if extra * rate >= least || extra > spare { continue }
+                let left = if at == 0 { p.trucks[truck].start } else { w.tours[r].early[at - 1] + net.service[a - d0] }
+                let from = std.f64.max(left + p.time[a * n + d0 + s], net.open[s])
+                if from > net.close[s] { continue }
+                let done = from + net.service[s]
+                if last {
+                    if (if back { done + p.time[(d0 + s) * n + base] } else { done }) > slack(p.trucks[truck].end) { continue }
+                } else if done + p.time[(d0 + s) * n + d0 + w.tours[r].stops[at]] > w.tours[r].late[at] { continue }
+                // Now and then pass over the best spot, to try something else.
+                if w.random() < 0.01 { continue }
+                least = extra * rate; tour = r; spot = at
+            }
+        }
+        let fresh = NOWHERE
+        let odd = p.trucks.len() > 1 && w.random() < 0.1
+        if opener && q == 0 { least = std.f64.INFINITY }
+        for t in 0..p.trucks.len() {
+            if p.trucks[t].count != 0 && w.used[t] >= p.trucks[t].count { continue }
+            if odd && w.random() < 0.5 { continue }
+            if let_one(p, net, t, s) is .Some(cost) { if cost < least { least = cost; fresh = t } }
+        }
+        if fresh != NOWHERE {
+            tour = 0
+            while tour < w.tours.len() && w.tours[tour].stops.len() > 0 { tour += 1 }
+            if tour == w.tours.len() { w.tours.push(Tour { truck: fresh, stops: [], load: Vec.filled(net.k, 0.0), distance: 0.0, early: [], late: [] }) }
+            w.keep(tour)
+            w.tours[tour].truck = fresh
+            w.used[fresh] = w.used[fresh] + 1
+            spot = 0
+        }
+        if tour == NOWHERE { continue }
+        w.keep(tour)
+        try { w.tours[tour].stops.insert_copy(spot, s)? } catch { _ => return () }
+        w.tours[tour].refresh(p, net)
+        w.home[s] = tour
+    }
+    // Swap each changed tour to a cheaper truck when one can drive it.
+    if p.trucks.len() == 1 { return () }
+    for u in 0..w.undo.len() {
+        let r = w.undo[u].at
+        if w.tours[r].stops.len() == 0 { continue }
+        for t in 0..p.trucks.len() {
+            let now = w.tours[r].truck
+            if t == now || (p.trucks[t].count != 0 && w.used[t] >= p.trucks[t].count) { continue }
+            let trial = w.tours[r].clone()
+            trial.truck = t
+            if trial.refresh(p, net) && trial.cost(p) < w.tours[r].cost(p) {
+                w.tours[r] = move trial
+                w.used[now] = w.used[now] - 1
+                w.used[t] = w.used[t] + 1
+            }
+        }
+    }
+}
+
+/// What a truck of kind `t` costs for stop `s` alone, if it can do it.
+priv fn let_one(p: Problem, net: Net, t: u64, s: u64) -> Option<f64> {
+    for q in 0..net.k { if net.load[s * net.k + q] > slack(p.trucks[t].capacity[q]) { return .None } }
+    let n = p.places()
+    let out = p.trucks[t].depot * n + p.depots + s
+    let home = (p.depots + s) * n + p.trucks[t].depot
+    let from = std.f64.max(p.trucks[t].start + p.time[out], net.open[s])
+    let far = p.distance[out]
+    let done = from + net.service[s]
+    if p.trucks[t].returns { far += p.distance[home]; done += p.time[home] }
+    if from > net.close[s] || done > slack(p.trucks[t].end) || far > slack(p.trucks[t].max_distance) { return .None }
+    .Some(p.trucks[t].fixed_cost + p.trucks[t].cost_per_distance * far)
+}
+
+priv fn Searcher.total(w: Searcher, p: Problem, net: Net) -> f64 {
+    let sum: f64 = 0.0
+    for t in w.tours { sum += t.cost(p) }
+    for s in 0..net.n { if w.home[s] == NOWHERE { sum += net.skip[s] } }
+    sum
+}
+
+pub fn Pool.add(mut pool: Pool, key: u64, stops: Vec<u64>, length: f64) {
+    if pool.known.get_cloned(key) is .Some(i) {
+        if length < pool.length[i] { pool.routes[i] = stops.clone(); pool.length[i] = length }
+        return ()
+    }
+    pool.known.insert(key, pool.routes.len())
+    pool.routes.push(stops.clone())
+    pool.length.push(length)
+}
+
+/// Rebuilds the search from a list of tours.
+pub fn Searcher.start_from(mut w: Searcher, p: Problem, net: Net, tours: Vec<Tour>) {
+    w.tours = [t.clone() for t in tours if t.stops.len() > 0]
+    for i in 0..net.n { w.home[i] = NOWHERE }
+    for t in 0..w.used.len() { w.used[t] = 0 }
+    for r in 0..w.tours.len() {
+        w.used[w.tours[r].truck] = w.used[w.tours[r].truck] + 1
+        for s in w.tours[r].stops { w.home[s] = r }
+    }
+    w.cost = w.total(p, net)
+}
+
+/// Tries `moves` changes, accepting some worse plans early on and fewer as it cools.
+pub fn Searcher.explore(mut w: Searcher, p: Problem, net: Net, moves: u64, heat: f64, deadline: u64) {
+    w.undo.clear()
+    w.recreate(p, net)
+    w.cost = w.total(p, net)
+    w.undo.clear()
+    if w.cost < w.best_cost { w.best_cost = w.cost; w.best = w.tours.clone() }
+    let edge = w.best_cost / (net.n + 1).to_f64()
+    let hot = edge * heat
+    let cooling = std.f64.exp(std.f64.ln(0.01) / std.num.max(moves, 1).to_f64())
+    for turn in 0..moves {
+        if deadline != 0 && turn % 64 == 0 && std.perf.now_ns() > deadline { break }
+        w.ruin(p, net)
+        w.recreate(p, net)
+        let cost = w.total(p, net)
+        let accept = cost < w.cost - hot * std.f64.ln(std.f64.max(w.random(), 0.0000000001))
+        if accept {
+            if cost < w.cost || w.pool.routes.len() < 1000 {
+                for u in w.undo {
+                    if w.tours[u.at].stops.len() == 0 { continue }
+                    let key: u64 = 0
+                    for s in w.tours[u.at].stops { key += w.mark[s] }
+                    w.pool.add(key, w.tours[u.at].stops, w.tours[u.at].distance)
+                }
+            }
+            w.cost = cost
+            if cost < w.best_cost - 0.000000001 * std.f64.max(1.0, w.best_cost.abs()) {
+                w.best_cost = cost
+                w.best = w.tours.clone()
+            }
+        } else {
+            // Clear the new homes first: a stop may have moved between two changed tours.
+            for u in 0..w.undo.len() {
+                let r = w.undo[u].at
+                for i in 0..w.tours[r].stops.len() { w.home[w.tours[r].stops[i]] = NOWHERE }
+                if w.tours[r].stops.len() > 0 { w.used[w.tours[r].truck] = w.used[w.tours[r].truck] - 1 }
+            }
+            for u in 0..w.undo.len() {
+                let r = w.undo[u].at
+                w.tours[r] = w.undo[u].tour.clone()
+                for i in 0..w.tours[r].stops.len() { w.home[w.tours[r].stops[i]] = r }
+                if w.tours[r].stops.len() > 0 { w.used[w.tours[r].truck] = w.used[w.tours[r].truck] + 1 }
+            }
+        }
+        w.undo.clear()
+        hot = hot * cooling
+    }
+}

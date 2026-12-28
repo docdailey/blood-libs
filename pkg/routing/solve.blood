@@ -1,0 +1,146 @@
+/// Puts it together: list everything when that is possible, otherwise search and recombine.
+namespace routing
+
+/// Most routes offered to the solver when recombining, and the most table cells they may fill.
+priv const MOST_POOLED: u64 = 4_000
+priv const MOST_CELLS: u64 = 3_000_000
+
+priv struct Picked { priv chosen: Vec<u64>, priv status: milp.Status }
+
+/// Chooses the cheapest set of routes that serves each stop once.
+priv fn Problem.pick(p: Problem, choices: Vec<Choice>, opt: milp.Options) -> Picked needs { std.tasks.Tasks } fails { milp.Error } {
+    let m = milp.Model.new()
+    let serve: Vec<Vec<milp.Term>> = Vec.from_fn<Vec<milp.Term>>(p.stops.len()) { _ => [] }
+    let fleet: Vec<Vec<milp.Term>> = Vec.from_fn<Vec<milp.Term>>(p.trucks.len()) { _ => [] }
+    for c in choices {
+        let v = m.bin(c.cost)?
+        for s in c.stops { serve[s].push(v.times(1.0)) }
+        fleet[c.truck].push(v.times(1.0))
+    }
+    for s in 0..p.stops.len() {
+        if p.stops[s].skip_cost.is_finite() { let v = m.bin(p.stops[s].skip_cost)?; serve[s].push(v.times(1.0)) }
+        m.exactly(serve[s].clone(), 1.0)?
+    }
+    for t in 0..p.trucks.len() { if p.trucks[t].count != 0 && fleet[t].len() > 0 { m.at_most(fleet[t].clone(), p.trucks[t].count.to_f64())? } }
+    let s = m.solve_parallel(opt)?
+    let chosen: Vec<u64> = []
+    if s.values.len() > 0 { for i in 0..choices.len() { if s.values[i] > 0.5 { chosen.push(i) } } }
+    Picked { chosen, status: s.status }
+}
+
+/// Builds a plan from truck and stop orders and prices it from the problem's own numbers.
+priv fn Problem.plan(p: Problem, routes: Vec<(u64, Vec<u64>)>, proved: bool) -> Option<Plan> {
+    let plan = Plan { routes: [], skipped: [], cost: 0.0, proved }
+    let seen: Vec<bool> = Vec.filled(p.stops.len(), false)
+    for r in routes {
+        let .Some(route) = p.drive(r.0, r.1.view_of()) else { return .None }
+        for s in r.1 { seen[s] = true }
+        plan.routes.push(move route)
+    }
+    for s in 0..seen.len() { if !seen[s] { plan.skipped.push(s) } }
+    let .Some(cost) = p.price(plan) else { return .None }
+    plan.cost = cost
+    .Some(plan)
+}
+
+/// Finds a cheap plan. When every route can be listed, the plan is proved best.
+///
+/// Without a time limit, the same problem and options give the same plan on any machine.
+pub fn Problem.solve(p: Problem, opt: Options) -> Plan needs { std.tasks.Tasks } fails { Error } {
+    p.validate()?
+    if p.stops.len() == 0 { return Plan { routes: [], skipped: [], cost: 0.0, proved: true } }
+    let deadline = if opt.time_ms == 0 { 0u64 } else { std.perf.now_ns() + opt.time_ms * 1_000_000 }
+    let best: Option<Plan> = .None
+
+    if opt.strategy is .Auto | .Exact {
+        if list_routes(p, opt.max_routes) is .Some(all) {
+            let share = if opt.strategy == .Exact { 1u64 } else { 2u64 }
+            let exact = milp.Options { time_ms: opt.time_ms / share, nodes: if opt.time_ms == 0 { 200_000 } else { 0 }, threads: opt.searchers }
+            let got = try { p.pick(all, exact)? } catch { cause => fail .Solver { cause } }
+            if got.status == .Infeasible { fail .NoPlan { proved: true } }
+            if got.chosen.len() > 0 || got.status == .Optimal {
+                best = p.plan([(all[i].truck, all[i].stops.clone()) for i in got.chosen], got.status == .Optimal)
+                if best is .Some(b) { if b.proved || opt.strategy == .Exact { return b.clone() } }
+            }
+            if opt.strategy == .Exact { fail .NoPlan { proved: false } }
+        } else if opt.strategy == .Exact { fail .TooBig }
+    }
+
+    let net = Net.build(p)
+    let team = Vec.from_fn<Searcher>(std.num.max(opt.searchers, 1)) { i => Searcher.new(net, p.trucks.len(), opt.seed * 1000 + i) }
+    let pool = Pool { routes: [], length: [], known: Map.new() }
+    let rounds = std.num.max(opt.rounds, 1)
+    for round in 0..rounds {
+        let now = std.perf.now_ns()
+        if round > 0 && deadline != 0 && now >= deadline { break }
+        // Leave a fifth of each round's time for recombining.
+        let stop = if deadline == 0 { 0u64 } else { now + (std.num.max(deadline, now) - now) / (rounds - round) * 4 / 5 }
+        let heat = 1.0 / (1u64 << std.num.min(round, 10)).to_f64()
+        std.tasks.par_for_chunks_mut(mut team.slice_mut(0, team.len()), 1) { _, mut one => one[0].explore(p, net, opt.moves, heat, stop) }
+
+        // Recombine the routes everyone found, those from good plans first.
+        let order = Vec.from_fn<u64>(team.len()) { i => i }
+        order.sort_by { (a: u64, b: u64) -> Ordering => if team[a].best_cost < team[b].best_cost { .Less } else if team[a].best_cost > team[b].best_cost { .Greater } else { a.cmp(b) } }
+        for i in order {
+            for t in team[i].best {
+                if t.stops.len() == 0 { continue }
+                let key: u64 = 0
+                for s in t.stops { key += team[i].mark[s] }
+                pool.add(key, t.stops, t.distance)
+            }
+        }
+        for i in order {
+            let size = team[i].pool.routes.len()
+            let share = MOST_POOLED / team.len()
+            for r in (if size > share { size - share } else { 0 })..size {
+                let key: u64 = 0
+                for s in team[i].pool.routes[r] { key += team[i].mark[s] }
+                pool.add(key, team[i].pool.routes[r], team[i].pool.length[r])
+            }
+        }
+        let leader = order[0]
+        let lead = p.plan([(t.truck, t.stops.clone()) for t in team[leader].best if t.stops.len() > 0], false)
+        if lead is .Some(b) { if beats(b, best) { best = .Some(b.clone()) } }
+
+        let most = std.num.min(MOST_POOLED * 2, MOST_CELLS / (p.stops.len() + p.trucks.len()))
+        let choices: Vec<Choice> = []
+        for r in 0..pool.routes.len() {
+            for t in 0..p.trucks.len() {
+                if choices.len() >= most { break }
+                if p.drive(t, pool.routes[r].view_of()) is .Some(way) { choices.push(Choice { truck: t, stops: pool.routes[r].clone(), cost: way.cost }) }
+            }
+        }
+        let after = std.perf.now_ns()
+        if opt.strategy != .Search && (deadline == 0 || after < deadline) {
+            let left = if deadline == 0 { 0u64 } else { std.num.max((deadline - after) / 1_000_000 / (rounds - round), 1) }
+            let got = try { p.pick(choices, milp.Options { time_ms: left, nodes: 3000, cut_rounds: 2, threads: std.num.max(opt.searchers, 1) })? } catch { cause => fail .Solver { cause } }
+            let mixed = p.plan([(choices[i].truck, choices[i].stops.clone()) for i in got.chosen], false)
+            if mixed is .Some(b) { if beats(b, best) { best = .Some(b.clone()) } }
+        }
+
+        // Everyone goes on from the best plan or their own, half and half.
+        pool = Pool { routes: [], length: [], known: Map.new() }
+        if best is .Some(b) {
+            let tours: Vec<Tour> = []
+            for r in b.routes {
+                let t = Tour { truck: r.truck, stops: r.stops.clone(), load: Vec.filled(net.k, 0.0), distance: 0.0, early: [], late: [] }
+                t.refresh(p, net)
+                pool.add(key_of(team[0].mark, r.stops), r.stops, t.distance)
+                tours.push(move t)
+            }
+            for i in 0..team.len() { if i % 2 == 0 { team[i].start_from(p, net, tours) } }
+        }
+    }
+    let .Some(answer) = move best else { fail .NoPlan { proved: false } }
+    answer
+}
+
+priv fn key_of(mark: Vec<u64>, stops: Vec<u64>) -> u64 {
+    let key: u64 = 0
+    for s in stops { key += mark[s] }
+    key
+}
+
+priv fn beats(a: Plan, best: Option<Plan>) -> bool {
+    match best { .Some(b) => a.cost < b.cost, .None => true }
+}

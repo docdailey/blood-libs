@@ -5,13 +5,28 @@ Libraries written in [Blood](https://blood-lang.org/), with no C dependencies.
 | Library | What it does |
 |---|---|
 | [`milp`](pkg/milp) | Solves linear and mixed-integer linear programs, on one thread or all cores |
+| [`routing`](pkg/routing) | Plans delivery routes for mixed fleets, with depots, time windows and capacities |
 
-Programs that use them live in `apps/`. [`milp-solve`](apps/milp-solve) solves a problem in MPS format and prints one line of JSON.
+Programs that use them live in `apps/`. [`milp-solve`](apps/milp-solve) solves a problem in MPS format and prints one line of JSON. [`vrp-solve`](apps/vrp-solve) plans routes for a VRPLIB file and can compare strategies.
 
 ## Use a library
 
+For `milp`:
+
 ```sh
-blood pkg add github:docdailey/blood-libs@v0.1.0 --path pkg/milp --name milp --caps Scheduler
+blood pkg add github:docdailey/blood-libs@v0.2.0 --path pkg/milp --name milp --caps Scheduler
+```
+
+`routing` uses `milp`, so first let `milp` use threads. Add this line to your `package.blood`:
+
+```blood
+grants: [Grant { via: ["routing", "milp"], caps: [.Scheduler] }]
+```
+
+Then:
+
+```sh
+blood pkg add github:docdailey/blood-libs@v0.2.0 --path pkg/routing --name routing --caps Scheduler
 ```
 
 ## Work on this repository

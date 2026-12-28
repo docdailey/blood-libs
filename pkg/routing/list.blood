@@ -1,0 +1,108 @@
+/// Lists every route worth considering, for problems small enough to solve to proof.
+namespace routing
+
+/// A route some truck can drive, with its cheapest order.
+priv struct Choice { priv truck: u64, priv stops: Vec<u64>, priv cost: f64 }
+
+/// Stops per route beyond which trying every order takes too long.
+priv const MOST_STOPS: u64 = 9
+/// Steps spent on finding orders before giving up on listing everything.
+priv const MOST_STEPS: u64 = 40_000_000
+
+priv struct Lister {
+    priv choices: Vec<Choice>
+    priv limit: u64
+    priv steps: u64
+    priv full: bool
+    /// Detours never save distance or time, so adding a stop to a hopeless set can't help.
+    priv direct: bool
+    /// The best order found so far for the set in hand.
+    priv best: f64
+    priv order: Vec<u64>
+}
+
+priv fn is_direct(n: u64, m: [f64]) -> bool {
+    for a in 0..n { for b in 0..n { for c in 0..n {
+        if m[a * n + c] > m[a * n + b] + m[b * n + c] { return false }
+    } } }
+    true
+}
+
+/// Every route for every truck, or `.None` if there are more than `limit` or they take too long to find.
+fn list_routes(p: Problem, limit: u64) -> Option<Vec<Choice>> {
+    let n = p.places()
+    let l = Lister {
+        choices: [], limit, steps: 0, full: false, direct: n <= 200 && is_direct(n, p.distance.view_of()) && is_direct(n, p.time.view_of()),
+        best: std.f64.INFINITY, order: []
+    }
+    let set: Vec<u64> = []
+    l.grow(p, mut set, 0)
+    if l.full { .None } else { .Some(std.mem.take(mut l.choices)) }
+}
+
+/// Tries every set that extends `set` with stops from `from` on.
+priv fn Lister.grow(mut l: Lister, p: Problem, mut set: Vec<u64>, from: u64) {
+    for s in from..p.stops.len() {
+        if l.full { return () }
+        set.push(s)
+        let fits = false
+        let reachable = false
+        for t in 0..p.trucks.len() {
+            if !holds(p, t, set.view_of()) { continue }
+            fits = true
+            if set.len() > MOST_STOPS { l.full = true; break }
+            l.best = std.f64.INFINITY
+            let path: Vec<u64> = []
+            let used: Vec<bool> = Vec.filled(set.len(), false)
+            l.arrange(p, t, set.view_of(), mut path, mut used, p.trucks[t].depot, p.trucks[t].start, 0.0)
+            if l.best == std.f64.INFINITY { continue }
+            reachable = true
+            l.choices.push(Choice { truck: t, stops: l.order.clone(), cost: p.trucks[t].fixed_cost + p.trucks[t].cost_per_distance * l.best })
+            if l.choices.len() > l.limit { l.full = true }
+        }
+        if fits && (reachable || !l.direct) { l.grow(p, mut set, s + 1) }
+        set.truncate(set.len() - 1)
+    }
+}
+
+/// Whether the set respects the truck's capacity and stop count.
+priv fn holds(p: Problem, truck: u64, set: [u64]) -> bool {
+    let most = p.trucks[truck].max_stops
+    if most != 0 && set.len() > most { return false }
+    for k in 0..p.trucks[truck].capacity.len() {
+        let sum: f64 = 0.0
+        for s in set { sum += p.stops[s].load[k] }
+        if sum > slack(p.trucks[truck].capacity[k]) { return false }
+    }
+    true
+}
+
+/// Finds the shortest order of `set` by trying them all, dropping any that is already too long or late.
+priv fn Lister.arrange(mut l: Lister, p: Problem, truck: u64, set: [u64], mut path: Vec<u64>, mut used: Vec<bool>, at: u64, clock: f64, distance: f64) {
+    l.steps += 1
+    if l.steps > MOST_STEPS { l.full = true; return () }
+    let n = p.places()
+    if path.len() == set.len() {
+        let back = p.trucks[truck].returns
+        let far = if back { distance + p.distance[at * n + p.trucks[truck].depot] } else { distance }
+        let done = if back { clock + p.time[at * n + p.trucks[truck].depot] } else { clock }
+        if far < l.best && far <= slack(p.trucks[truck].max_distance) && done <= slack(p.trucks[truck].end) {
+            l.best = far
+            l.order = path.clone()
+        }
+        return ()
+    }
+    for i in 0..set.len() {
+        if used[i] { continue }
+        let s = set[i]
+        let far = distance + p.distance[at * n + p.depots + s]
+        if far >= l.best || far > slack(p.trucks[truck].max_distance) { continue }
+        let from = std.f64.max(clock + p.time[at * n + p.depots + s], p.stops[s].open)
+        if from > slack(p.stops[s].close) { continue }
+        used[i] = true
+        path.push(s)
+        l.arrange(p, truck, set, mut path, mut used, p.depots + s, from + p.stops[s].service, far)
+        path.truncate(path.len() - 1)
+        used[i] = false
+    }
+}
