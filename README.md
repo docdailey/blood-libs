@@ -10,6 +10,8 @@ Libraries written in [Blood](https://blood-lang.org/). `milp` and `routing` are 
 | [`cuda`](pkg/cuda) | The same for NVIDIA GPUs |
 | [`milp-metal`](pkg/milp-metal), [`milp-cuda`](pkg/milp-cuda) | Run the relaxation of large `milp` models on a GPU |
 
+[Benchmarks](BENCHMARKS.md) compare four GPUs, cuOpt and HiGHS.
+
 Programs that use them live in `apps/`. [`milp-solve`](apps/milp-solve) solves a problem in MPS format and prints one line of JSON. [`vrp-solve`](apps/vrp-solve) plans routes for a VRPLIB file and can compare strategies.
 
 ## Use a library

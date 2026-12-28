@@ -9,7 +9,7 @@ struct Report { strategy: str, cost: f64, routes: u64, proved: bool, ms: f64, st
 fn read(text: str) -> routing.Problem fails { std.Malformed } {
     let points: Vec<(f64, f64)> = []
     let stops: Vec<routing.Stop> = []
-    let capacity: f64 = 0.0
+    let capacity = 0.0
     let part: u64 = 0
     for line in text.split("\n") {
         let words: Vec<str> = [w.clone() for w in line.replace(":", " ").replace("\t", " ").replace("\r", " ").split(" ") if w.len() > 0]

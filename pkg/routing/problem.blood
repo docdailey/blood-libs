@@ -7,6 +7,7 @@ pub struct Stop {
     pub load: Vec<f64> = []
     /// Service must start within `open..=close`. A truck that is early waits.
     pub open: f64 = 0.0
+    /// Latest time service can start.
     pub close: f64 = std.f64.INFINITY
     /// Time spent at the stop.
     pub service: f64 = 0.0
@@ -18,14 +19,19 @@ pub struct Stop {
 pub struct Truck {
     /// Which depot it starts from.
     pub depot: u64 = 0
+    /// Most it can carry, one amount per measure in [[Stop]]'s `load`.
     pub capacity: Vec<f64> = []
+    /// Cost of using it at all.
     pub fixed_cost: f64 = 0.0
+    /// Cost of each unit of distance.
     pub cost_per_distance: f64 = 1.0
+    /// Longest route it can drive.
     pub max_distance: f64 = std.f64.INFINITY
     /// Most stops on one route (`0`: no limit).
     pub max_stops: u64 = 0
     /// The truck leaves its depot no earlier than `start` and finishes by `end`.
     pub start: f64 = 0.0
+    /// When it must be finished.
     pub end: f64 = std.f64.INFINITY
     /// Whether the route ends back at its depot, or at its last stop.
     pub returns: bool = true
@@ -35,14 +41,19 @@ pub struct Truck {
 
 /// Depots, stops and trucks. Places are numbered depots first: stop `i` is place `depots + i`.
 pub struct Problem {
+    /// How many of the places are depots.
     pub depots: u64
+    /// The places to visit.
     pub stops: Vec<Stop>
+    /// The kinds of truck there are.
     pub trucks: Vec<Truck>
     /// From place `a` to place `b`: entry `a * places + b`. The two directions may differ.
     pub distance: Vec<f64>
+    /// Driving time, laid out like `distance`.
     pub time: Vec<f64>
 }
 
+/// Why there is no plan.
 @derive(Copy, Eq, Show) pub enum Error {
     /// `distance` or `time` doesn't have one entry per pair of places.
     BadMatrix { want: u64, got: u64 }
@@ -50,10 +61,11 @@ pub struct Problem {
     BadNumber
     /// A stop or truck lists a different number of measures from the first truck.
     MeasureMismatch
+    /// `trucks` is empty.
     NoTrucks
     /// No depots, or a truck at one that doesn't exist.
     BadDepot
-    /// No valid plan was found. `proved`: there is none. `Problem.unreachable` often says why.
+    /// No valid plan was found. `proved`: there is none. [[Problem.unreachable]] often says why.
     NoPlan { proved: bool }
     /// `.Exact` was asked for, but there are too many routes to list.
     TooBig
@@ -73,7 +85,9 @@ pub struct Problem {
     Search
 }
 
-pub struct Options {
+/// How hard to look. The same options and problem give the same plan, unless `time_ms` is set.
+@derive(Copy) pub struct Options {
+    /// How to look.
     pub strategy: Strategy = .Auto
     /// Stops after about this many milliseconds (`0`: no limit). With a limit, results can vary between runs.
     pub time_ms: u64 = 0
@@ -83,11 +97,13 @@ pub struct Options {
     pub moves: u64 = 50_000
     /// Independent searchers. The result depends on this, not on how many cores there are.
     pub searchers: u64 = 16
+    /// Starts the random choices. Try others for other plans.
     pub seed: u64 = 1
     /// List every route and prove the answer when there are at most this many.
     pub max_routes: u64 = 20_000
 }
 
+/// One truck's trip.
 pub struct Route {
     /// Which entry of `Problem.trucks`.
     pub truck: u64
@@ -97,14 +113,19 @@ pub struct Route {
     pub starts: Vec<f64>
     /// When the truck is done.
     pub finish: f64
+    /// How far it drives.
     pub distance: f64
+    /// Its fixed cost and distance cost.
     pub cost: f64
 }
 
+/// Routes that together serve every stop, or skip it for its `skip_cost`.
 pub struct Plan {
+    /// One route per truck used.
     pub routes: Vec<Route>
     /// Stops left out, at their `skip_cost`.
     pub skipped: Vec<u64>
+    /// All routes, and all skipped stops.
     pub cost: f64
     /// Whether no cheaper plan exists.
     pub proved: bool
@@ -156,13 +177,13 @@ pub fn Problem.drive(p: Problem, truck: u64, stops: [u64]) -> Option<Route> {
     let t = p.trucks[truck]
     if t.max_stops != 0 && stops.len() > t.max_stops { return .None }
     for k in 0..t.capacity.len() {
-        let sum: f64 = 0.0
+        let sum = 0.0
         for s in stops { sum += p.stops[s].load[k] }
         if sum > slack(t.capacity[k]) { return .None }
     }
     let n = p.places()
     let clock = t.start
-    let distance: f64 = 0.0
+    let distance = 0.0
     let at = t.depot
     let starts: Vec<f64> = []
     for s in stops {
@@ -186,8 +207,7 @@ pub fn Problem.unreachable(p: Problem) -> Vec<u64> {
     let found: Vec<u64> = []
     for s in 0..p.stops.len() {
         if p.stops[s].skip_cost.is_finite() { continue }
-        let served = false
-        for t in 0..p.trucks.len() { if p.drive(t, [s]) is .Some(_) { served = true; break } }
+        let served = for t in 0..p.trucks.len() { if p.drive(t, [s]) is .Some(_) { break true } } else { false }
         if !served { found.push(s) }
     }
     found
@@ -197,7 +217,7 @@ pub fn Problem.unreachable(p: Problem) -> Vec<u64> {
 pub fn Problem.price(p: Problem, plan: Plan) -> Option<f64> {
     let seen: Vec<bool> = Vec.filled(p.stops.len(), false)
     let used: Vec<u64> = Vec.filled(p.trucks.len(), 0u64)
-    let cost: f64 = 0.0
+    let cost = 0.0
     for r in plan.routes {
         if r.truck >= p.trucks.len() || r.stops.len() == 0 { return .None }
         for s in r.stops {

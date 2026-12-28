@@ -7,8 +7,10 @@ namespace milp
 /// One `coef * var` in a constraint.
 @derive(Copy) pub struct Term { pub at: Var, pub coef: f64 }
 
+/// `coef` of this variable, for a constraint.
 pub fn Var.times(v: Var, coef: f64) -> Term { Term { at: v, coef } }
 
+/// Why a model was refused.
 @derive(Copy, Eq, Show) pub enum Error {
     /// A variable from another model, or past the end of this one.
     UnknownVar { index: u64 }
@@ -20,6 +22,7 @@ pub fn Var.times(v: Var, coef: f64) -> Term { Term { at: v, coef } }
     TooLarge { cells: u64 }
 }
 
+/// How a solve ended.
 @derive(Copy, Eq, Show) pub enum Status {
     /// Proved best, within `Options.gap`.
     Optimal
@@ -33,7 +36,8 @@ pub fn Var.times(v: Var, coef: f64) -> Term { Term { at: v, coef } }
     Unknown
 }
 
-pub struct Options {
+/// Limits for a solve. The defaults suit small models.
+@derive(Copy) pub struct Options {
     /// Stops after this many milliseconds (`0`: no limit).
     pub time_ms: u64 = 0
     /// Stops after this many branch-and-bound nodes (`0`: no limit).
@@ -48,7 +52,9 @@ pub struct Options {
     pub max_cells: u64 = 134_217_728
 }
 
+/// An answer, and what was proved about it.
 pub struct Solution {
+    /// How the solve ended.
     pub status: Status
     /// The objective at `values`, in the model's own sense.
     pub objective: f64
@@ -56,32 +62,52 @@ pub struct Solution {
     pub bound: f64
     /// One value per variable; empty unless `status` is `.Optimal` or `.Feasible`.
     pub values: Vec<f64>
+    /// Branch-and-bound nodes searched.
     pub nodes: u64
+    /// Simplex pivots made.
     pub pivots: u64
+    /// Gomory cuts added.
     pub cuts: u64
 }
 
+/// The value of one variable. Traps if there is no answer, so check `status` first.
 pub fn Solution.value(s: Solution, v: Var) -> f64 { s.values[v.index] }
 
 /// Rows stored one after another: row `i` is `start[i]..start[i + 1]` of `idx`/`val`.
 pub struct Rows {
+    /// Where each row starts, then where the last one ends.
     pub start: Vec<u64>
+    /// The column of each entry.
     pub idx: Vec<u64>
+    /// The value of each entry.
     pub val: Vec<f64>
 }
 
+/// No rows.
 pub fn Rows.empty() -> Rows { Rows { start: [0u64], idx: [], val: [] } }
+/// How many rows.
 pub fn Rows.len(r: Rows) -> u64 { r.start.len() - 1 }
 
+/// A linear problem: `cost*x + offset` is best where `lo <= x <= hi` and `row_lo <= rows*x <= row_hi`.
+/// Build one with [[Model.new]], [[Model.real]], [[Model.int]] and [[Model.at_most]], rather than by hand.
 pub struct Model {
+    /// Lowest value of each variable.
     pub lo: Vec<f64>
+    /// Highest value of each variable.
     pub hi: Vec<f64>
+    /// What one unit of each variable adds to the objective.
     pub cost: Vec<f64>
+    /// Which variables must be whole numbers.
     pub whole: Vec<bool>
+    /// The constraints' coefficients.
     pub rows: Rows
+    /// Lowest total of each constraint; may be minus infinity.
     pub row_lo: Vec<f64>
+    /// Highest total of each constraint; may be infinity.
     pub row_hi: Vec<f64>
+    /// Added to every objective.
     pub offset: f64
+    /// Whether bigger is better.
     pub maximize: bool
 }
 
@@ -130,7 +156,7 @@ pub fn Model.range(mut m: Model, lo: f64, terms: Vec<Term>, hi: f64) fails { Err
     let i: u64 = 0
     while i < sorted.len() {
         let k = sorted[i].at.index
-        let sum: f64 = 0.0
+        let sum = 0.0
         while i < sorted.len() && sorted[i].at.index == k {
             sum += sorted[i].coef
             i += 1
@@ -168,8 +194,8 @@ pub fn Model.accepts(m: Model, x: [f64], tol: f64) -> bool {
         if m.whole[j] && std.f64.abs(v - v.round()) > tol { return false }
     }
     for i in 0..m.rows.len() {
-        let sum: f64 = 0.0
-        let size: f64 = 0.0
+        let sum = 0.0
+        let size = 0.0
         for k in m.rows.start[i]..m.rows.start[i + 1] {
             let v = m.rows.val[k] * x[m.rows.idx[k]]
             sum += v

@@ -16,6 +16,17 @@ if s.status == .Optimal { dbg(s.value(trucks)) }
 Also `at_least`, `exactly`, `range`, and `Model.from_mps(text)` for MPS files.
 Try a file with `blood run milp_solve.main -- FILE.mps 10`.
 
+## Large problems
+
+`solve` keeps a dense tableau, so it suits up to a few thousand variables. For more, use `solve_large`. It needs `std.tasks.Tasks`, and its memory grows with the nonzeros:
+
+```blood
+let s = m.solve_large(milp.Options { time_ms: 8_000 })
+if s.values.len() > 0 { dbg((s.objective, s.bound)) }
+```
+
+It solves the problem without its whole-number rule, then searches around that answer. It aims for a good answer and a bound that says how good, not a proof. `Model.relax` does only the first part. [`milp-metal`](../milp-metal) and [`milp-cuda`](../milp-cuda) do it on a GPU; to add an engine of your own, see `milp.Run`.
+
 ## Reading the result
 
 - `.Optimal`: proved best, within `gap`. `.Feasible`: valid, but a limit stopped the proof; `bound` says how much better an answer could be. `.Unknown`: a limit came before any answer.
@@ -33,8 +44,12 @@ Try a file with `blood run milp_solve.main -- FILE.mps 10`.
 
 ## Limits
 
-- Dense: memory is rows x variables x 8 bytes per thread. Best up to a few hundred rows and a few thousand variables. Large pure linear problems are faster in a sparse solver such as HiGHS.
+- Dense: memory is rows x variables x 8 bytes per thread. Best up to a few hundred rows and a few thousand variables. That is for `solve`; `solve_large` is sparse.
 - No quadratic terms, no warm start from your own answer, little presolve.
+
+## Speed
+
+[BENCHMARKS.md](../../BENCHMARKS.md) compares four GPUs, cuOpt and HiGHS. `blood bench pkg/milp/milp_bench.blood` times two small problems on your machine; add `--compare REF` to see what a change did.
 
 ## Checking against HiGHS
 

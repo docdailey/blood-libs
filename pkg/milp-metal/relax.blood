@@ -84,14 +84,13 @@ priv fn alike(m: metal.Sparse, from: Vec<u64>) -> u32 {
     from[1].to_u32()
 }
 
-priv fn Desk.set_up(g: metal.Gpu, s: milp.Scaled) -> Desk needs { metal.Driver } fails { metal.Error } {
-    let n = s.cost.len(); let m = s.base.len()
+priv fn Desk.set_up(g: metal.Gpu, model: milp.Model, s: milp.Scaled) -> Desk needs { metal.Driver } fails { metal.Error } {
+    let n = s.t.len(); let m = s.a.len()
     let kit = metal.Kit.new(g)?
     g.compile(SHADER)?
     let a = g.sparse(small(s.a.start).view_of(), small(s.a.idx).view_of(), narrow(s.a.val).view_of())?
     let t = g.sparse(small(s.t.start).view_of(), small(s.t.idx).view_of(), narrow(s.t.val).view_of())?
-    let open = true
-    for v in s.hi { if v.is_finite() { open = false; break } }
+    let open = for v in model.hi { if v.is_finite() { break false } } else { true }
     let suit: Vec<(u32, u32)> = [(0, one(a.pieces > 0)), (1, one(t.pieces > 0)), (2, alike(a, s.a.start)), (3, alike(t, s.t.start)), (4, one(a.short)), (5, one(t.short)), (6, one(open))]
     let d = Desk {
         n, m, kit, cols: g.kernel_with("cols", suit)?, rows: g.kernel_with("rows", suit)?, blend: g.kernel("blend")?, a, t
@@ -104,7 +103,7 @@ priv fn Desk.set_up(g: metal.Gpu, s: milp.Scaled) -> Desk needs { metal.Driver }
     let minus = g.kernel("minus")?
     d.measure.add(minus, n, [d.x, d.next_x, dx])
     d.measure.add(minus, m, [d.y, d.next_y, dy])
-    d.kit.add_spmv(mut d.measure, a, dx, adx)
+    d.kit.add_spmv(mut d.measure, d.a, dx, adx)
     d.kit.add_fold(mut d.measure, .Gap, d.x, d.next_x, n, d.part_x)
     d.kit.add_fold(mut d.measure, .Gap, d.y, d.next_y, m, d.part_y)
     d.kit.add_fold(mut d.measure, .Dot, dy, adx, m, d.part_c)
@@ -168,21 +167,13 @@ priv fn Desk.act(d: Desk, g: metal.Gpu, s: milp.Scaled, mut p: milp.Report, act:
 
 /// Like `milp.Model.relax`, on the default GPU. Accuracy and bounds are checked in 64 bits on the
 /// processor, so a GPU's rounding can slow the solve down but never make a bound wrong.
-pub fn relax(m: milp.Model, opt: milp.RelaxOptions) -> milp.Relaxed needs { metal.Driver } fails { metal.Error } {
+pub fn relax(m: milp.Model, opt: milp.RelaxOptions) -> milp.Relaxed needs { metal.Driver, std.tasks.Tasks } fails { metal.Error } {
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
-    let desk: Option<Desk> = .None
-    let broke: Option<metal.Error> = .None
-    let r = m.relax_on(opt, true) { (s: milp.Scaled, mut p: milp.Report, act: milp.Act) -> () =>
-        if broke is .None {
-            try {
-                if desk is .None { desk = .Some(Desk.set_up(g, s)?) }
-                if desk is .Some(d) { d.act(g, s, mut p, act)? }
-            } catch { e => { broke = .Some(e) } }
-        }
-    }
-    if move broke is .Some(e) { fail e }
-    r
+    let run = m.begin_relax(opt, true)
+    let d = Desk.set_up(g, m, run.scaled)?
+    while run.next(m) is .Some(act) { d.act(g, run.scaled, mut run.report, act)? }
+    run.result.clone()
 }
 
 /// Work per step, in coefficients plus variables plus constraints, above which the GPU is used.
@@ -193,8 +184,10 @@ pub fn suits_gpu(p: milp.Profile) -> bool { p.entries + p.rows + p.cols >= WORTH
 
 /// Relaxes on whichever of the GPU and the processor suits the model, and on the processor if the GPU fails.
 pub fn relax_best(m: milp.Model, opt: milp.RelaxOptions) -> milp.Relaxed needs { metal.Driver, std.tasks.Tasks } {
-    if suits_gpu(m.profile()) { try { return relax(m, opt)? } catch { _ => {} } }
-    m.relax(opt)
+    if !suits_gpu(m.profile()) { return m.relax(opt) }
+    try { relax(m, opt)? } catch {
+        metal.Error.NoGpu | metal.Error.Compile { .. } | metal.Error.NoSuchKernel { .. } | metal.Error.BadBuffer | metal.Error.OutOfMemory | metal.Error.Failed { .. } => m.relax(opt)
+    }
 }
 
 /// Like `milp.Model.solve_large`, with the relaxation done by `relax_best`. The search itself uses the processor.

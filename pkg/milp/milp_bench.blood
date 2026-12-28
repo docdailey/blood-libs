@@ -1,0 +1,41 @@
+/// Small, repeatable timings for `blood bench`. `BENCHMARKS.md` has the large problems.
+namespace milp.bench
+
+/// Choosing the cheapest sets that cover every row. The numbers are arbitrary but always the same.
+fn cover(rows: u64, cols: u64) -> milp.Model {
+    let m = milp.Model.new()
+    let state: u64 = 88_172_645_463_325_252
+    for j in 0..cols { m.lo.push(0.0); m.hi.push(1.0); m.whole.push(true); m.cost.push((j * 7919 % 29 + 1).to_f64()) }
+    for _ in 0..rows {
+        // Moving on by at least one keeps a row's columns different.
+        let j = state % 7
+        while j < cols {
+            m.rows.idx.push(j); m.rows.val.push(1.0)
+            state = state ^ (state << 13); state = state ^ (state >> 7); state = state ^ (state << 17)
+            j += 1 + state % (cols / 8)
+        }
+        m.rows.start.push(m.rows.idx.len()); m.row_lo.push(1.0); m.row_hi.push(std.f64.INFINITY)
+    }
+    m
+}
+
+fn pivots(m: milp.Model) -> u64 {
+    try { m.solve(milp.Options {})?.pivots } catch { milp.Error.UnknownVar { .. } | milp.Error.BadNumber | milp.Error.EmptyRange | milp.Error.TooLarge { .. } => 0 }
+}
+
+/// Proving the best whole-number answer, on one thread.
+pub fn bench_solve(mut b: std.perf.Bencher) -> u64 {
+    let m = cover(30, 60)
+    let work: u64 = 0
+    while b.step() { work = work.wrapping_add(pivots(m)) }
+    work
+}
+
+/// The same kind of problem without the whole-number rule, so simplex alone.
+pub fn bench_linear(mut b: std.perf.Bencher) -> u64 {
+    let m = cover(60, 400)
+    m.whole = Vec.filled(400, false)
+    let work: u64 = 0
+    while b.step() { work = work.wrapping_add(pivots(m)) }
+    work
+}

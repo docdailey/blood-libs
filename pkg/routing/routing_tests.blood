@@ -85,7 +85,7 @@ test "every strategy against trying everything" (seed: u64) {
             let p = random_problem(seed * 1000 + k, 1 + k % 5)
             let b = Brute { best: std.f64.INFINITY, used: Vec.filled(p.trucks.len(), 0u64), done: Vec.filled(p.stops.len(), false) }
             b.stops(p, 0.0)
-            let found = try { p.solve(routing.Options {})?.cost } catch { routing.Error.NoPlan { proved } => { assert proved; std.f64.INFINITY }, _ => -1.0 }
+            let found = try { p.solve(routing.Options {})?.cost } catch { routing.Error.NoPlan { proved } => { assert proved; std.f64.INFINITY }, _ => ? }
             assert found == b.best || near(found, b.best)
             // Searching isn't promised to find the best plan, but on ordinary maps this small it does.
             let uneven = p.distance[1] != p.distance[p.places()]

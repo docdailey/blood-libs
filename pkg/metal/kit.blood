@@ -75,12 +75,13 @@ kernel void random(device float *out [[buffer(0)]], constant uint *v [[buffer(29
 "#
 
 /// Ready-made kernels on one GPU.
-pub struct Kit {
+@derive(Copy) pub struct Kit {
     priv sum: Kernel, priv dot: Kernel, priv gap: Kernel, priv min: Kernel, priv max: Kernel
     priv axpby: Kernel, priv spmv: Kernel, priv spmv16: Kernel, priv gather: Kernel, priv matmul: Kernel
     priv scan_up: Kernel, priv scan_down: Kernel, priv digit_count: Kernel, priv digit_move: Kernel, priv random: Kernel
 }
 
+/// Compiles the kit's kernels.
 pub fn Kit.new(g: Gpu) -> Kit needs { Driver } fails { Error } {
     g.compile(SOURCE)?
     Kit {
@@ -139,11 +140,23 @@ pub fn Kit.add_axpby(k: Kit, mut p: Plan, s: f32, x: Buffer, t: f32, y: Buffer, 
 /// One thread adds up one row, so long rows would keep all the others waiting. When there are any, rows
 /// are cut into `pieces` as well: piece `p` is entries `cut[p]..cut[p + 1]`, and row `i` is pieces
 /// `first[i]..first[i + 1]`. Otherwise `pieces` is 0.
-@derive(Copy) pub struct Sparse {
-    pub rows: u64, pub from: Buffer, pub idx: Buffer, pub val: Buffer
+pub struct Sparse {
+    /// How many rows.
+    pub rows: u64
+    /// Where each row starts, then where the last one ends.
+    pub from: Buffer
+    /// The column of each entry.
+    pub idx: Buffer
+    /// The value of each entry.
+    pub val: Buffer
     /// Whether `idx` holds 16-bit numbers, as it does when all columns are below 65,536.
     pub short: bool
-    pub pieces: u64, pub cut: Buffer, pub first: Buffer
+    /// How many pieces the rows are cut into, or 0.
+    pub pieces: u64
+    /// Where each piece starts, then where the last one ends.
+    pub cut: Buffer
+    /// The first piece of each row, then how many pieces there are.
+    pub first: Buffer
     /// Room for one sum per piece.
     pub part: Buffer
 }
@@ -154,6 +167,7 @@ priv const LONG: u64 = 64
 
 priv fn pack16(v: [u32]) -> Vec<u32> { Vec.from_fn<u32>((v.len() + 1) / 2) { i => v[2 * i] | (if 2 * i + 1 < v.len() { v[2 * i + 1] << 16 } else { 0u32 }) } }
 
+/// Puts a sparse matrix on the GPU: row `i` is entries `from[i]..from[i + 1]` of `idx` (columns) and `val`.
 pub fn Gpu.sparse(g: Gpu, from: [u32], idx: [u32], val: [f32]) -> Sparse needs { Driver } fails { Error } {
     if from.len() == 0 || idx.len() != val.len() { fail .BadBuffer }
     let rows = from.len() - 1
@@ -162,10 +176,9 @@ pub fn Gpu.sparse(g: Gpu, from: [u32], idx: [u32], val: [f32]) -> Sparse needs {
         if from[i] > from[i + 1] || from[i + 1].to_u64() > idx.len() { fail .BadBuffer }
         longest = std.num.max(longest, (from[i + 1] - from[i]).to_u64())
     }
-    let short = true
-    for j in idx { if j > 65_535 { short = false; break } }
-    let whole = g.of_u32(from)?
-    let m = Sparse { rows, from: whole, idx: if short { g.of_u32(pack16(idx).view_of())? } else { g.of_u32(idx)? }, val: g.of(val)?, short, pieces: 0, cut: whole, first: whole, part: whole }
+    let short = for j in idx { if j > 65_535 { break false } } else { true }
+    let whole = g.buffer_from_u32(from)?
+    let m = Sparse { rows, from: whole, idx: if short { g.buffer_from_u32(pack16(idx).view_of())? } else { g.buffer_from_u32(idx)? }, val: g.buffer_from(val)?, short, pieces: 0, cut: whole, first: whole, part: whole }
     if longest <= LONG { return m }
     let cut: Vec<u32> = [0u32]; let first: Vec<u32> = [0u32]
     for i in 0..rows {
@@ -174,10 +187,11 @@ pub fn Gpu.sparse(g: Gpu, from: [u32], idx: [u32], val: [f32]) -> Sparse needs {
         first.push((cut.len() - 1).to_u32())
     }
     m.pieces = cut.len() - 1
-    m.cut = g.of_u32(cut.view_of())?; m.first = g.of_u32(first.view_of())?; m.part = g.hidden(m.pieces)?
+    m.cut = g.buffer_from_u32(cut.view_of())?; m.first = g.buffer_from_u32(first.view_of())?; m.part = g.hidden(m.pieces)?
     m
 }
 
+/// Gives back a sparse matrix's memory.
 pub fn Gpu.free_sparse(g: Gpu, m: Sparse) needs { Driver } {
     g.free(m.from); g.free(m.idx); g.free(m.val)
     if m.pieces > 0 { g.free(m.cut); g.free(m.first); g.free(m.part) }
@@ -206,6 +220,7 @@ pub fn Kit.add_random(k: Kit, mut p: Plan, out: Buffer, n: u64, seed: u32) { p.a
 /// Room that scans and sorts of up to `n` numbers need while they run.
 pub struct Scratch { priv n: u64, priv levels: Vec<Buffer>, priv counts: Buffer, priv key: Buffer, priv item: Buffer }
 
+/// Makes room for scans and sorts of up to `n` numbers. Give it back with [[Gpu.free_scratch]].
 pub fn Kit.scratch(k: Kit, g: Gpu, n: u64) -> Scratch needs { Driver } fails { Error } {
     let _ = k
     let blocks = (n + 255) / 256
@@ -216,6 +231,7 @@ pub fn Kit.scratch(k: Kit, g: Gpu, n: u64) -> Scratch needs { Driver } fails { E
     Scratch { n, levels, counts: g.hidden(blocks * 16)?, key: g.hidden(n)?, item: g.hidden(n)? }
 }
 
+/// Gives scratch room back.
 pub fn Gpu.free_scratch(g: Gpu, s: Scratch) needs { Driver } { for b in s.levels { g.free(b) }; g.free(s.counts); g.free(s.key); g.free(s.item) }
 
 /// Adds running totals: each `u32` becomes the sum of those before it. `n` is at most what `s` was made for.

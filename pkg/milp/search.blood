@@ -59,7 +59,7 @@ priv fn Lp.tighten(mut lp: Lp, whole: Vec<bool>, passes: u64) -> bool {
         let changed = false
         for i in 0..lp.m {
             let rlo = lp.lo[n + i]; let rhi = lp.hi[n + i]
-            let least: f64 = 0.0; let most: f64 = 0.0
+            let least = 0.0; let most = 0.0
             let least_inf: u64 = 0; let most_inf: u64 = 0
             for k in lp.rows.start[i]..lp.rows.start[i + 1] {
                 let a = lp.rows.val[k]; let j = lp.rows.idx[k]
@@ -119,13 +119,12 @@ priv fn gcd(a: u64, b: u64) -> u64 {
 priv fn objective_step(cost: Vec<f64>, whole: Vec<bool>) -> f64 {
     for scale in [1.0f64, 10.0, 100.0, 1000.0] {
         let g: u64 = 0
-        let fits = true
-        for j in 0..cost.len() {
+        let fits = for j in 0..cost.len() {
             if cost[j] == 0.0 { continue }
             let c = cost[j].abs() * scale
-            if !whole[j] || c > 1000000000000.0 || std.f64.abs(c - c.round()) > 0.000000001 * std.f64.max(1.0, c) { fits = false; break }
+            if !whole[j] || c > 1000000000000.0 || std.f64.abs(c - c.round()) > 0.000000001 * std.f64.max(1.0, c) { break false }
             g = gcd(g, c.round().to_u64())
-        }
+        } else { true }
         if fits && g > 0 { return g.to_f64() / scale }
     }
     0.0
@@ -150,7 +149,7 @@ priv fn Best.cutoff(b: Best) -> f64 {
 /// Takes `x` if it passes the original constraints and beats the best so far.
 priv fn Best.offer(mut b: Best, m: Model, cost: Vec<f64>, x: Vec<f64>) -> bool {
     let clean: Vec<f64> = x.clone()
-    let value: f64 = 0.0
+    let value = 0.0
     for j in 0..clean.len() {
         if m.whole[j] { clean[j] = clean[j].round() }
         clean[j] = std.f64.min(std.f64.max(clean[j], m.lo[j]), m.hi[j])
@@ -313,8 +312,8 @@ priv fn Worker.visit(mut w: Worker, m: Model, root: Root, move job: Job) -> Opti
 
     // Pick the fractional variable whose two branches raise the bound most.
     let pick = w.lp.m
-    let pick_score: f64 = -1.0
-    let pick_down: f64 = 0.0; let pick_up: f64 = 0.0
+    let pick_score = -1.0
+    let pick_down = 0.0; let pick_up = 0.0
     let fractional = false
     for r in 0..w.lp.m {
         let v = w.lp.basis[r]
@@ -335,7 +334,7 @@ priv fn Worker.visit(mut w: Worker, m: Model, root: Root, move job: Job) -> Opti
         if w.best.offer(m, root.cost, point) { return .None }
         // Rounding broke a constraint, as when a tiny fraction multiplies a big number. Branch on
         // the variable furthest from whole; the two sides settle it exactly.
-        let widest: f64 = 0.000000000001
+        let widest = 0.000000000001
         for r in 0..w.lp.m {
             let v = w.lp.basis[r]
             if v >= n || !m.whole[v] || w.lp.lo[v] == w.lp.hi[v] { continue }
@@ -428,7 +427,7 @@ priv fn Model.begin(m: Model, opt: Options, width: u64, ceiling: f64, helper: bo
     let reach: Vec<f64> = Vec.filled(n, 1.0); let row_tol: Vec<f64> = []
     let up_locks: Vec<u64> = Vec.filled(n, 0u64); let down_locks: Vec<u64> = Vec.filled(n, 0u64)
     for i in 0..base {
-        let top: f64 = 0.0
+        let top = 0.0
         let steps = true
         for k in rows.start[i]..rows.start[i + 1] {
             let a = rows.val[k]; let j = rows.idx[k]
@@ -505,7 +504,7 @@ priv fn Search.try_small(mut s: Search, m: Model, opt: Options, lo: Vec<f64>, hi
     if deadline != 0 && now >= deadline { return () }
     let left = if deadline == 0 { 0u64 } else { (deadline - now) / 1_000_000 + 1 }
     let part = Options { time_ms: left, nodes: HELPER_NODES, gap: opt.gap, cut_rounds: 0, max_cells: opt.max_cells }
-    let begun = try { small.begin(part, 1, s.best.cutoff(), true)? } catch { _ => return () }
+    let begun = try { small.begin(part, 1, s.best.cutoff(), true)? } catch { Error.UnknownVar { .. } | Error.BadNumber | Error.EmptyRange | Error.TooLarge { .. } => return () }
     let found = match move begun {
         .Done(done) => done,
         .Going(inner) => {

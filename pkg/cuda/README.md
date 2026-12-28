@@ -7,7 +7,7 @@ provide { cuda.Driver } {
     let g = cuda.Gpu.open()?
     defer cuda.Gpu.close(move g)
     let kit = cuda.Kit.new(g, false)?
-    let a = kit.of(g, [3.0, 4.0])?
+    let a = kit.buffer_from(g, [3.0, 4.0])?
     let out = g.buffer_bytes(8)?
     let p = cuda.Plan.new()
     kit.add_fold(mut p, .Dot, a, a, 2, out)

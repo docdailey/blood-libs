@@ -34,18 +34,19 @@ pub struct Net {
     priv away: Vec<f64>
 }
 
+/// Lays out a problem that has passed [[Problem.validate]].
 pub fn Net.build(p: Problem) -> Net {
     let n = p.stops.len()
     let k = p.trucks[0].capacity.len()
-    let top: f64 = 0.0
+    let top = 0.0
     for d in p.distance { top = std.f64.max(top, d) }
-    let dear: f64 = 1.0
+    let dear = 1.0
     for t in p.trucks { dear = std.f64.max(dear, 10.0 * (t.fixed_cost + t.cost_per_distance * top * 4.0)) }
     let size: Vec<f64> = Vec.filled(k, 0.0)
     for t in p.trucks { for q in 0..k { if t.capacity[q].is_finite() { size[q] = std.f64.max(size[q], t.capacity[q]) } } }
     let net = Net { n, k, load: [], open: [], close: [], service: [], skip: [], near: [], weight: [], away: [] }
     for i in 0..n {
-        let share: f64 = 0.0
+        let share = 0.0
         for q in 0..k {
             net.load.push(p.stops[i].load[q])
             if size[q] > 0.0 { share = std.f64.max(share, p.stops[i].load[q] / size[q]) }
@@ -74,6 +75,7 @@ pub struct Pool {
     priv known: Map<u64, u64>
 }
 
+/// One independent search, with its own random numbers.
 pub struct Searcher {
     priv seed: u64
     priv tours: Vec<Tour>
@@ -102,6 +104,7 @@ priv fn Searcher.random(mut w: Searcher) -> f64 {
 
 priv fn Searcher.below(mut w: Searcher, n: u64) -> u64 { std.num.min((w.random() * n.to_f64()).to_u64(), n - 1) }
 
+/// A searcher with every stop still unserved.
 pub fn Searcher.new(net: Net, trucks: u64, seed: u64) -> Searcher {
     let w = Searcher {
         seed: (seed % 1_000_000_007) * 7_919 + 88_172_645_463_325_252, tours: [], home: Vec.filled(net.n, NOWHERE), cost: 0.0, best: [], best_cost: std.f64.INFINITY,
@@ -293,7 +296,7 @@ priv fn Searcher.recreate(mut w: Searcher, p: Problem, net: Net) {
         }
         if tour == NOWHERE { continue }
         w.keep(tour)
-        try { w.tours[tour].stops.insert_copy(spot, s)? } catch { _ => return () }
+        try { w.tours[tour].stops.insert_copy(spot, s)? } catch { std.NotFound { .. } => return () }
         w.tours[tour].refresh(p, net)
         w.home[s] = tour
     }
@@ -331,12 +334,13 @@ priv fn let_one(p: Problem, net: Net, t: u64, s: u64) -> Option<f64> {
 }
 
 priv fn Searcher.total(w: Searcher, p: Problem, net: Net) -> f64 {
-    let sum: f64 = 0.0
+    let sum = 0.0
     for t in w.tours { sum += t.cost(p) }
     for s in 0..net.n { if w.home[s] == NOWHERE { sum += net.skip[s] } }
     sum
 }
 
+/// Keeps a route, unless a shorter one with the same stops is known.
 pub fn Pool.add(mut pool: Pool, key: u64, stops: Vec<u64>, length: f64) {
     if pool.known.get_cloned(key) is .Some(i) {
         if length < pool.length[i] { pool.routes[i] = stops.clone(); pool.length[i] = length }

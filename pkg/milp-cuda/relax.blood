@@ -73,13 +73,12 @@ priv fn alike(m: cuda.Sparse, from: Vec<u64>) -> u64 {
     from[1]
 }
 
-priv fn Desk.set_up(g: cuda.Gpu, s: milp.Scaled, wide: bool) -> Desk needs { cuda.Driver } fails { cuda.Error } {
-    let n = s.cost.len(); let m = s.base.len()
+priv fn Desk.set_up(g: cuda.Gpu, model: milp.Model, s: milp.Scaled, wide: bool) -> Desk needs { cuda.Driver } fails { cuda.Error } {
+    let n = s.t.len(); let m = s.a.len()
     let kit = cuda.Kit.new(g, wide)?
     let a = kit.sparse(g, s.a.start, s.a.idx, s.a.val)?
     let t = kit.sparse(g, s.t.start, s.t.idx, s.t.val)?
-    let open = true
-    for v in s.hi { if v.is_finite() { open = false; break } }
+    let open = for v in model.hi { if v.is_finite() { break false } } else { true }
     g.compile("#define REAL ${if wide { "double" } else { "float" }}\n#define A_INDEX ${index(a.short)}\n#define T_INDEX ${index(t.short)}\n${define("A_CUT", one(a.pieces > 0))}${define("T_CUT", one(t.pieces > 0))}${define("A_EACH", alike(a, s.a.start))}${define("T_EACH", alike(t, s.t.start))}${define("NO_HI", one(open))}$SOURCE")?
     let d = Desk {
         n, m, kit, a, t
@@ -93,7 +92,7 @@ priv fn Desk.set_up(g: cuda.Gpu, s: milp.Scaled, wide: bool) -> Desk needs { cud
     let minus = g.kernel("minus")?
     d.measure.add(minus, n, [d.x, d.next_x, dx], [])
     d.measure.add(minus, m, [d.y, d.next_y, dy], [])
-    d.kit.add_spmv(mut d.measure, a, dx, adx)
+    d.kit.add_spmv(mut d.measure, d.a, dx, adx)
     d.kit.add_fold(mut d.measure, .Dot, dx, dx, n, d.part_x)
     d.kit.add_fold(mut d.measure, .Dot, dy, dy, m, d.part_y)
     d.kit.add_fold(mut d.measure, .Dot, dy, adx, m, d.part_c)
@@ -150,21 +149,13 @@ priv fn Desk.act(d: Desk, g: cuda.Gpu, s: milp.Scaled, mut p: milp.Report, act: 
 
 /// Like `milp.Model.relax`, on the first NVIDIA GPU, in 64 bits if `wide` and otherwise 32. Accuracy and
 /// bounds are checked in 64 bits on the processor either way.
-pub fn relax(m: milp.Model, opt: milp.RelaxOptions, wide: bool) -> milp.Relaxed needs { cuda.Driver } fails { cuda.Error } {
+pub fn relax(m: milp.Model, opt: milp.RelaxOptions, wide: bool) -> milp.Relaxed needs { cuda.Driver, std.tasks.Tasks } fails { cuda.Error } {
     let g = cuda.Gpu.open()?
     defer cuda.Gpu.close(move g)
-    let desk: Option<Desk> = .None
-    let broke: Option<cuda.Error> = .None
-    let r = m.relax_on(opt, true) { (s: milp.Scaled, mut p: milp.Report, act: milp.Act) -> () =>
-        if broke is .None {
-            try {
-                if desk is .None { desk = .Some(Desk.set_up(g, s, wide)?) }
-                if desk is .Some(d) { d.act(g, s, mut p, act)? }
-            } catch { e => { broke = .Some(e) } }
-        }
-    }
-    if move broke is .Some(e) { fail e }
-    r
+    let run = m.begin_relax(opt, true)
+    let d = Desk.set_up(g, m, run.scaled, wide)?
+    while run.next(m) is .Some(act) { d.act(g, run.scaled, mut run.report, act)? }
+    run.result.clone()
 }
 
 /// Work per step, in coefficients plus variables plus constraints, above which the GPU is used.
@@ -175,8 +166,10 @@ pub fn suits_gpu(p: milp.Profile) -> bool { p.entries + p.rows + p.cols >= WORTH
 
 /// Relaxes on whichever of the GPU and the processor suits the model, and on the processor if the GPU fails.
 pub fn relax_best(m: milp.Model, opt: milp.RelaxOptions) -> milp.Relaxed needs { cuda.Driver, std.tasks.Tasks } {
-    if suits_gpu(m.profile()) { try { return relax(m, opt, false)? } catch { _ => {} } }
-    m.relax(opt)
+    if !suits_gpu(m.profile()) { return m.relax(opt) }
+    try { relax(m, opt, false)? } catch {
+        cuda.Error.NoGpu { .. } | cuda.Error.Compile { .. } | cuda.Error.NoSuchKernel { .. } | cuda.Error.BadBuffer | cuda.Error.OutOfMemory | cuda.Error.Failed { .. } => m.relax(opt)
+    }
 }
 
 /// Like `milp.Model.solve_large`, with the relaxation done by `relax_best`. The search itself uses the processor.

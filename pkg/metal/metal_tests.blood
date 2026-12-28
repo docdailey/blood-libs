@@ -37,7 +37,7 @@ test "kernels, rounds, values, offsets and constants" {
             let out = g.read(b, 0, 1000)?
             for i in 0..1000u64 { assert out[i] == i.to_f32() + if i < 10 { 0.0f32 } else { 50.0f32 } }
             g.free(b)
-            let gone = try { let _ = g.read(b, 0, 1)?; false } catch { metal.Error.BadBuffer => true, _ => false }
+            let gone = try { let _ = g.read(b, 0, 1)?; false } catch { metal.Error.BadBuffer => true, _ => ? }
             assert gone
         }
     }
@@ -79,7 +79,7 @@ test "other number types" {
         assert g.read_u64(b, 2, 1)? == [18_000_000_000_000_000_000u64]
         g.write_u8(b, 63, [9u8])?
         assert g.read_u8(b, 62, 2)? == [0u8, 9u8]
-        let past = try { g.write_u8(b, 63, [1u8, 2u8])?; false } catch { metal.Error.BadBuffer => true, _ => false }
+        let past = try { g.write_u8(b, 63, [1u8, 2u8])?; false } catch { metal.Error.BadBuffer => true, _ => ? }
         assert past
     }
 }
@@ -88,15 +88,15 @@ test "mistakes are explained, not run" {
     provide { metal.Driver } {
         let g = metal.Gpu.open()?
         defer metal.Gpu.close(move g)
-        let why = try { g.compile("kernel nonsense")?; "" } catch { metal.Error.Compile { why } => why, _ => "" }
+        let why = try { g.compile("kernel nonsense")?; "" } catch { metal.Error.Compile { why } => why, _ => ? }
         assert why.len() > 0
-        let missing = try { let _ = g.kernel("nope")?; false } catch { metal.Error.NoSuchKernel { .. } => true, _ => false }
+        let missing = try { let _ = g.kernel("nope")?; false } catch { metal.Error.NoSuchKernel { .. } => true, _ => ? }
         assert missing
         g.compile("${HEAD}kernel void one(device float *a [[buffer(0)]]) { a[0] = 1; }")?
         let b = g.buffer(4)?
         let p = metal.Plan.new()
         p.pass(metal.Pass { kernel: g.kernel("one")?, threads: metal.Grid { x: 1, y: 1, z: 1 }, buffers: [b], offsets: [4096] })
-        let refused = try { let _ = g.run(p, 1)?; false } catch { metal.Error.Failed { .. } => true, _ => false }
+        let refused = try { let _ = g.run(p, 1)?; false } catch { metal.Error.Failed { .. } => true, _ => ? }
         assert refused
     }
 }
@@ -108,8 +108,8 @@ test "folds match the processor" {
         let k = metal.Kit.new(g)?
         for n in [1u64, 255, 1024, 1025, 100_003] {
             let a = floats(n, n); let b = floats(n, n + 1)
-            let x = g.of(a.view_of())?; let y = g.of(b.view_of())?
-            let sum: f64 = 0.0; let dot: f64 = 0.0; let gap: f64 = 0.0; let size: f64 = 0.0
+            let x = g.buffer_from(a.view_of())?; let y = g.buffer_from(b.view_of())?
+            let sum = 0.0; let dot = 0.0; let gap = 0.0; let size = 0.0
             let low: f64 = std.f64.INFINITY; let high: f64 = std.f64.NEG_INFINITY
             for i in 0..n {
                 let u = a[i].to_f64(); let v = b[i].to_f64()
@@ -132,7 +132,7 @@ test "running totals and sorting match the processor" {
             let r = Rng { state: n * 31 + 7 }
             let s = k.scratch(g, n)?
             let small = Vec.from_fn<u32>(n) { _ => r.next() % 9 }
-            let a = g.of_u32(small.view_of())?
+            let a = g.buffer_from_u32(small.view_of())?
             let p = metal.Plan.new()
             k.add_scan(mut p, a, n, s)
             let _ = g.run(p, 1)?
@@ -143,7 +143,7 @@ test "running totals and sorting match the processor" {
             // Few distinct keys in one run, any keys in the other; ties must keep their order.
             for wide in [false, true] {
                 let keys = Vec.from_fn<u32>(n) { _ => if wide { r.next() } else { r.next() % 50 } }
-                let key = g.of_u32(keys.view_of())?; let item = g.of_u32(Vec.from_fn<u32>(n) { i => i.to_u32() }.view_of())?
+                let key = g.buffer_from_u32(keys.view_of())?; let item = g.buffer_from_u32(Vec.from_fn<u32>(n) { i => i.to_u32() }.view_of())?
                 let q = metal.Plan.new()
                 k.add_sort(mut q, key, item, n, s)
                 let _ = g.run(q, 1)?
@@ -167,11 +167,11 @@ test "matrix products and random numbers" {
         let a = floats(7 * 5, 1); let b = floats(5 * 9, 2)
         let c = g.buffer(63)?
         let p = metal.Plan.new()
-        k.add_matmul(mut p, g.of(a.view_of())?, g.of(b.view_of())?, c, 7, 5, 9)
+        k.add_matmul(mut p, g.buffer_from(a.view_of())?, g.buffer_from(b.view_of())?, c, 7, 5, 9)
         // [[1, 0, 2], [0, 0, 0], [0, 3, 0]] times (1, 10, 100), then y = 2 * that + 3 * y.
         let m = g.sparse([0u32, 2, 2, 3], [0u32, 2, 1], [1.0f32, 2.0, 3.0])?
-        let y = g.buffer(3)?; let z = g.of([1.0f32, 1.0, 1.0])?
-        k.add_spmv(mut p, m, g.of([1.0f32, 10.0, 100.0])?, y)
+        let y = g.buffer(3)?; let z = g.buffer_from([1.0f32, 1.0, 1.0])?
+        k.add_spmv(mut p, m, g.buffer_from([1.0f32, 10.0, 100.0])?, y)
         k.add_axpby(mut p, 2.0, y, 3.0, z, 3)
         let u = g.buffer(100_000)?; let v = g.buffer(100_000)?
         k.add_random(mut p, u, 100_000, 5)
@@ -179,7 +179,7 @@ test "matrix products and random numbers" {
         let _ = g.run(p, 1)?
         let got = g.read(c, 0, 63)?
         for i in 0..7u64 { for j in 0..9u64 {
-            let sum: f64 = 0.0
+            let sum = 0.0
             for q in 0..5u64 { sum += a[i * 5 + q].to_f64() * b[q * 9 + j].to_f64() }
             assert close(got[i * 9 + j].to_f64(), sum, 500.0)
         } }
@@ -214,18 +214,18 @@ test "sparse products with long, short and empty rows" {
                 let y = g.buffer(500)?
                 let p = metal.Plan.new()
                 p.together = together
-                k.add_spmv(mut p, m, g.of(x.view_of())?, y)
+                k.add_spmv(mut p, m, g.buffer_from(x.view_of())?, y)
                 let _ = g.run(p, 1)?
                 let got = g.read(y, 0, 500)?
                 for i in 0..500u64 {
-                    let sum: f64 = 0.0; let size: f64 = 0.0
+                    let sum = 0.0; let size = 0.0
                     for q in from[i].to_u64()..from[i + 1].to_u64() { let v = val[q].to_f64() * x[idx[q].to_u64()].to_f64(); sum += v; size += v.abs() }
                     assert close(got[i].to_f64(), sum, size)
                 }
             }
             g.free_sparse(m)
         } }
-        let bad = try { let _ = g.sparse([0u32, 5], [0u32], [1.0f32])?; false } catch { metal.Error.BadBuffer => true, _ => false }
+        let bad = try { let _ = g.sparse([0u32, 5], [0u32], [1.0f32])?; false } catch { metal.Error.BadBuffer => true, _ => ? }
         assert bad
     }
 }

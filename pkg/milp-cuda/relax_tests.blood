@@ -3,7 +3,7 @@ namespace milp_cuda.tests
 
 test "the GPU agrees with the exact solver" {
     provide { std.tasks.PoolTasks, cuda.Driver } {
-        let here = try { cuda.Gpu.close(cuda.Gpu.open()?); true } catch { cuda.Error.NoGpu { .. } => false, _ => true }
+        let here = try { cuda.Gpu.close(cuda.Gpu.open()?); true } catch { cuda.Error.NoGpu { .. } => false, _ => ? }
         if !here { return () }
         // Ship from 12 places to 80 at the lowest cost. The numbers are arbitrary.
         let m = milp.Model.new()

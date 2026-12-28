@@ -1,6 +1,7 @@
 /// Reads free-format MPS, the file format most solvers share. Names can't contain spaces.
 namespace milp
 
+/// Why a file couldn't be read.
 @derive(Copy, Eq, Show) pub enum MpsError {
     /// Line `line` (from 1) couldn't be understood.
     BadLine { line: u64 }
@@ -45,8 +46,7 @@ pub fn Model.from_mps(text: str) -> Model fails { MpsError } {
     let objective: Option<u64> = .None
     let whole = false
     let line_no: u64 = 0
-    let ended = false
-    for line in text.split("\n") {
+    let ended = for line in text.split("\n") {
         line_no += 1
         if line.starts_with("*") { continue }
         let w = words(line)
@@ -55,7 +55,7 @@ pub fn Model.from_mps(text: str) -> Model fails { MpsError } {
         let lost: MpsError = .UnknownName { line: line_no }
         if !line.starts_with(" ") && !line.starts_with("\t") {
             let head = w[0]
-            if head == "ENDATA" { ended = true; break }
+            if head == "ENDATA" { break true }
             if head == "NAME" { continue }
             if head == "OBJSENSE" {
                 section = .Sense
@@ -132,7 +132,7 @@ pub fn Model.from_mps(text: str) -> Model fails { MpsError } {
                 if kind == "LI" || kind == "UI" { m.whole[j] = true }
             },
         }
-    }
+    } else { false }
     if !ended { fail .Unfinished }
     for j in 0..m.lo.len() {
         if m.whole[j] && !bounded[j] { m.hi[j] = 1.0 }

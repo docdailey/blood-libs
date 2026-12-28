@@ -6,7 +6,7 @@ namespace milp
 /// Tightens variable bounds using constraint `i`. `false`: it can't be satisfied. With `whole` false for
 /// a variable, its new bounds are left slightly loose, so rounding never cuts off a valid point.
 fn tighten_row(m: Model, i: u64, whole: Vec<bool>, mut lo: Vec<f64>, mut hi: Vec<f64>) -> bool {
-    let least: f64 = 0.0; let most: f64 = 0.0; let size: f64 = 1.0
+    let least = 0.0; let most = 0.0; let size = 1.0
     let open_least: u64 = 0; let open_most: u64 = 0
     let from = m.rows.start[i]; let to = m.rows.start[i + 1]
     for k in from..to {
@@ -101,7 +101,7 @@ priv fn cut_out(m: Model, cost: Vec<f64>, lo: Vec<f64>, hi: Vec<f64>) -> Option<
         p.model.lo.push(lo[j]); p.model.hi.push(hi[j]); p.model.cost.push(cost[j]); p.model.whole.push(m.whole[j])
     }
     for i in 0..m.rows.len() {
-        let done: f64 = 0.0; let least: f64 = 0.0; let most: f64 = 0.0; let size: f64 = 0.0
+        let done = 0.0; let least = 0.0; let most = 0.0; let size = 0.0
         let mark = p.model.rows.idx.len()
         for k in m.rows.start[i]..m.rows.start[i + 1] {
             let j = m.rows.idx[k]; let a = m.rows.val[k]
@@ -163,7 +163,7 @@ priv fn finish_piece(m: Model, f: Field, lo: Vec<f64>, hi: Vec<f64>, ceiling: f6
     let now = std.perf.now_ns()
     if f.deadline != 0 && now >= f.deadline { return (.None, false) }
     let ms = if f.deadline == 0 { 0u64 } else { std.num.min((f.deadline - now) / 1_000_000 + 1, share_ms) }
-    let got = try { solve_below(p.model, Options { time_ms: ms, nodes, cut_rounds: 3 }, ceiling - p.paid)? } catch { _ => return (.None, false) }
+    let got = try { solve_below(p.model, Options { time_ms: ms, nodes, cut_rounds: 3 }, ceiling - p.paid)? } catch { Error.UnknownVar { .. } | Error.BadNumber | Error.EmptyRange | Error.TooLarge { .. } => return (.None, false) }
     let over = got.status is .Optimal | .Infeasible
     if got.values.len() == 0 { return (.None, over) }
     for q in 0..p.vars.len() { x[p.vars[q]] = got.values[q] }
@@ -188,18 +188,17 @@ priv fn Try.round(mut t: Try, m: Model, f: Field) {
         let part = f.x[j] - f.x[j].floor()
         let first = if next_random(mut t.seed) < (part - 0.5) * 1.5 + 0.5 { f.x[j].ceil() } else { f.x[j].floor() }
         first = std.f64.min(std.f64.max(first, lo[j]), hi[j])
-        let good = false
-        for go in 0..2u64 {
+        let good = for go in 0..2u64 {
             let v = if go == 0 { first } else if first < hi[j] { first + 1.0 } else { first - 1.0 }
             if v < lo[j] || v > hi[j] { continue }
             trail.clear()
             trail.push((j, lo[j], hi[j]))
             lo[j] = v; hi[j] = v
             for k in f.across.start[j]..f.across.start[j + 1] { let i = f.across.idx[k]; waiting[i] = true; queue.push(i) }
-            if follow(m, f.across, mut queue, mut waiting, mut lo, mut hi, mut trail) { good = true; break }
+            if follow(m, f.across, mut queue, mut waiting, mut lo, mut hi, mut trail) { break true }
             let back = trail.len()
             while back > 0 { back -= 1; let old = trail[back]; lo[old.0] = old.1; hi[old.0] = old.2 }
-        }
+        } else { false }
         if !good { return () }
     }
     let got = finish_piece(m, f, lo, hi, std.f64.INFINITY, 0, 5000)
@@ -207,7 +206,7 @@ priv fn Try.round(mut t: Try, m: Model, f: Field) {
 }
 
 priv fn total(cost: Vec<f64>, x: Vec<f64>) -> f64 {
-    let sum: f64 = 0.0
+    let sum = 0.0
     for j in 0..cost.len() { sum += cost[j] * x[j] }
     sum
 }
@@ -262,8 +261,10 @@ priv fn Try.improve(mut t: Try, m: Model, f: Field, best: Vec<f64>, ceiling: f64
 priv fn settled(m: Model, x: Vec<f64>) -> Vec<f64> { Vec.from_fn<f64>(x.len()) { j => if m.whole[j] { x[j].round() } else { x[j] } } }
 
 /// What a model looks like, for choosing how to solve it.
-@derive(Eq, Show) pub struct Profile {
+@derive(Copy, Eq, Show) pub struct Profile {
+    /// How many constraints.
     pub rows: u64
+    /// How many variables.
     pub cols: u64
     /// How many variables must be whole.
     pub whole: u64
@@ -275,6 +276,7 @@ priv fn settled(m: Model, x: Vec<f64>) -> Vec<f64> { Vec.from_fn<f64>(x.len()) {
     pub longest_col: u64
 }
 
+/// Counts what matters for choosing a method.
 pub fn Model.profile(m: Model) -> Profile {
     let cols = m.lo.len(); let rows = m.rows.len()
     let uses: Vec<u64> = Vec.filled(cols, 0u64)
@@ -314,13 +316,13 @@ pub fn rough_relax(m: Model, opt: Options) -> RelaxOptions {
 
 /// Moves a nearly right `x` onto the constraints it just misses, changing it as little as possible and
 /// keeping it within `lo..=hi`. `false`: some constraint still doesn't hold.
-priv fn mend(m: Model, across: Rows, lo: Vec<f64>, hi: Vec<f64>, mut x: Vec<f64>, deadline: u64) -> bool {
+priv fn mend(m: Model, across: Rows, lo: Vec<f64>, hi: Vec<f64>, mut x: Vec<f64>, deadline: u64) -> bool needs { std.tasks.Tasks } {
     let n = x.len(); let rows = m.rows.len()
     for pass in 0..40u64 {
         let ax = times(m.rows, x)
         // What each constraint that matters should change by. One that is just met should stay put.
         let miss: Vec<f64> = Vec.filled(rows, 0.0); let on: Vec<bool> = Vec.filled(rows, false)
-        let worst: f64 = 0.0
+        let worst = 0.0
         for i in 0..rows {
             let under = m.row_lo[i] - ax[i]; let over = ax[i] - m.row_hi[i]
             worst = std.f64.max(worst, std.f64.max(under, over))
@@ -334,25 +336,25 @@ priv fn mend(m: Model, across: Rows, lo: Vec<f64>, hi: Vec<f64>, mut x: Vec<f64>
         let give = Vec.from_fn<f64>(n) { j => if lo[j] == hi[j] { 0.0 } else { std.num.clamp(std.f64.min(x[j] - lo[j], hi[j] - x[j]), least, 10.0) } }
         // Least squares by conjugate gradients, each constraint scaled by how easily it moves.
         let ease = Vec.from_fn<f64>(rows) { i =>
-            let sum: f64 = 0.0
+            let sum = 0.0
             if on[i] { for k in m.rows.start[i]..m.rows.start[i + 1] { sum += m.rows.val[k] * m.rows.val[k] * give[m.rows.idx[k]] } }
             if sum > 0.0 { 1.0 / sum } else { 0.0 }
         }
         let left = miss
         let u: Vec<f64> = Vec.filled(rows, 0.0)
         let way = Vec.from_fn<f64>(rows) { i => left[i] * ease[i] }
-        let size: f64 = 0.0
+        let size = 0.0
         for i in 0..rows { size += left[i] * way[i] }
         let goal = size * 0.000001
         for _ in 0..100u64 {
             if size <= goal { break }
             let pull = Vec.from_fn<f64>(n) { j => sparse_dot(across, j, way) * give[j] }
             let push = Vec.from_fn<f64>(rows) { i => if ease[i] > 0.0 { sparse_dot(m.rows, i, pull) } else { 0.0 } }
-            let bend: f64 = 0.0
+            let bend = 0.0
             for i in 0..rows { bend += way[i] * push[i] }
             if !(bend > 0.0) { break }
             let step = size / bend
-            let next: f64 = 0.0
+            let next = 0.0
             for i in 0..rows { u[i] = u[i] + step * way[i]; left[i] = left[i] - step * push[i]; next += left[i] * left[i] * ease[i] }
             for i in 0..rows { way[i] = left[i] * ease[i] + next / size * way[i] }
             size = next
@@ -375,14 +377,15 @@ pub fn nothing_relaxed() -> Relaxed { Relaxed { solved: false, values: [], price
 
 /// The same options, less the time used since `from`, a reading of `std.perf.now_ns`.
 pub fn Options.after(opt: Options, from: u64) -> Options {
-    let left = opt.clone()
-    if opt.time_ms != 0 { left.time_ms = std.num.max(opt.time_ms, (std.perf.now_ns() - from) / 1_000_000 + 1) - (std.perf.now_ns() - from) / 1_000_000 }
-    left
+    if opt.time_ms == 0 { return opt }
+    let used = (std.perf.now_ns() - from) / 1_000_000
+    // Always leave a little: 0 would mean no limit.
+    Options { time_ms: std.num.max(opt.time_ms, used + 1) - used, ..opt }
 }
 
 /// Like `solve_large`, from a relaxation made elsewhere, such as on a GPU: best of `m.tightened()`. A poor
 /// relaxation makes the search slower and the bound weaker, but never wrong.
-pub fn Model.solve_large_from(m: Model, opt: Options, relaxed: Relaxed) -> Solution needs { std.tasks.Tasks } {
+pub fn Model.solve_large_from(m: Model, opt: Options, from: Relaxed) -> Solution needs { std.tasks.Tasks } {
     let n = m.lo.len()
     let sign = if m.maximize { -1.0 } else { 1.0 }
     let deadline = if opt.time_ms == 0 { 0u64 } else { std.perf.now_ns() + opt.time_ms * 1_000_000 }
@@ -395,7 +398,7 @@ pub fn Model.solve_large_from(m: Model, opt: Options, relaxed: Relaxed) -> Solut
     let f = Field { across, cost, lo: known_lo.clone(), hi: known_hi.clone(), x: [], loose: [], deadline }
     let trail: Vec<(u64, f64, f64)> = []
     for j in 0..n { if !m.whole[j] { f.lo[j] = m.lo[j]; f.hi[j] = m.hi[j] } }
-    let relaxed = if relaxed.values.len() == n && relaxed.prices.len() == m.rows.len() { relaxed.clone() } else {
+    let relaxed = if from.values.len() == n && from.prices.len() == m.rows.len() { from.clone() } else {
         let blank = nothing_relaxed()
         blank.values = Vec.filled(n, 0.0); blank.prices = Vec.filled(m.rows.len(), 0.0)
         blank
@@ -404,7 +407,7 @@ pub fn Model.solve_large_from(m: Model, opt: Options, relaxed: Relaxed) -> Solut
     let floor = dual_bound(m.rows, f.across, f.cost, known_lo, known_hi, m.row_lo, m.row_hi, relaxed.prices)
     // Room for rounding in that sum.
     floor -= 0.0000000001 * std.f64.max(1.0, floor.abs())
-    let price: Vec<f64> = Vec.from_fn<f64>(n) { j => f.cost[j] - sparse_dot(f.across, j, relaxed.prices) }
+    let price = Vec.from_fn<f64>(n) { j => f.cost[j] - sparse_dot(f.across, j, relaxed.prices) }
     let start_lo = f.lo.clone(); let start_hi = f.hi.clone()
 
     let best: Vec<f64> = []
@@ -473,7 +476,7 @@ pub fn Model.solve_large_from(m: Model, opt: Options, relaxed: Relaxed) -> Solut
                     tried = left
                     let now = std.perf.now_ns()
                     let ms = if deadline == 0 { 20_000u64 } else { (std.num.max(deadline, now) - now) / 2_000_000 + 1 }
-                    let got = try { Option.Some(solve_parallel_below(p.model, Options { time_ms: ms, threads: width, gap: opt.gap }, target - p.paid)?) } catch { _ => .None }
+                    let got = try { Option.Some(solve_parallel_below(p.model, Options { time_ms: ms, threads: width, gap: opt.gap }, target - p.paid)?) } catch { Error.UnknownVar { .. } | Error.BadNumber | Error.EmptyRange | Error.TooLarge { .. } => .None }
                     if got is .Some(g) {
                         answer.nodes += g.nodes; answer.pivots += g.pivots
                         if g.values.len() > 0 {

@@ -41,7 +41,7 @@ __global__ void gather(const unsigned *__restrict__ from, const REAL *__restrict
 "#
 
 /// Ready-made kernels on one GPU.
-pub struct Kit {
+@derive(Copy) pub struct Kit {
     /// Whether numbers are `f64` rather than `f32`.
     pub wide: bool
     priv fold: Kernel, priv axpby: Kernel, priv spmv: Kernel, priv spmv16: Kernel, priv gather: Kernel
@@ -57,9 +57,12 @@ pub fn Kit.new(g: Gpu, wide: bool) -> Kit needs { Driver } fails { Error } {
 pub fn Kit.buffer(k: Kit, g: Gpu, count: u64) -> Buffer needs { Driver } fails { Error } { g.buffer_bytes(count * if k.wide { 8 } else { 4 })? }
 /// Writes from the start of `b`, narrowing if the kit is 32-bit.
 pub fn Kit.write(k: Kit, g: Gpu, b: Buffer, v: Vec<f64>) needs { Driver } fails { Error } { if k.wide { g.write_f64(b, 0, v.view_of())? } else { g.write(b, 0, v.map { x => x.to_f32() }.view_of())? } }
-pub fn Kit.of(k: Kit, g: Gpu, v: Vec<f64>) -> Buffer needs { Driver } fails { Error } { let b = k.buffer(g, v.len())?; k.write(g, b, v)?; b }
+/// A buffer holding a copy of `v`, narrowed if the kit is 32-bit.
+pub fn Kit.buffer_from(k: Kit, g: Gpu, v: Vec<f64>) -> Buffer needs { Driver } fails { Error } { let b = k.buffer(g, v.len())?; k.write(g, b, v)?; b }
+/// Reads the first `count` numbers, widening if the kit is 32-bit.
 pub fn Kit.read(k: Kit, g: Gpu, b: Buffer, count: u64) -> Vec<f64> needs { Driver } fails { Error } { if k.wide { g.read_f64(b, 0, count)? } else { g.read(b, 0, count)?.map { x => x.to_f64() } } }
 
+/// A way to boil many numbers down to one.
 @derive(Copy, Eq, Show) pub enum Fold {
     Sum
     /// The sum of `a * b`.
@@ -79,7 +82,7 @@ pub fn Kit.add_fold(k: Kit, mut p: Plan, how: Fold, a: Buffer, b: Buffer, n: u64
 
 /// Finishes a fold.
 pub fn Gpu.total(g: Gpu, out: Buffer, n: u64) -> f64 needs { Driver } fails { Error } {
-    let sum: f64 = 0.0
+    let sum = 0.0
     for x in g.read_f64(out, 0, parts_of(n))? { sum += x }
     sum
 }
@@ -92,11 +95,23 @@ pub fn Kit.add_axpby(k: Kit, mut p: Plan, s: f64, x: Buffer, t: f64, y: Buffer, 
 /// One thread adds up one row, so long rows would keep all the others waiting. When there are any, rows
 /// are cut into `pieces` as well: piece `p` is entries `cut[p]..cut[p + 1]`, and row `i` is pieces
 /// `first[i]..first[i + 1]`. Otherwise `pieces` is 0.
-@derive(Copy) pub struct Sparse {
-    pub rows: u64, pub from: Buffer, pub idx: Buffer, pub val: Buffer
+pub struct Sparse {
+    /// How many rows.
+    pub rows: u64
+    /// Where each row starts, then where the last one ends.
+    pub from: Buffer
+    /// The column of each entry.
+    pub idx: Buffer
+    /// The value of each entry.
+    pub val: Buffer
     /// Whether `idx` holds 16-bit numbers, as it does when all columns are below 65,536.
     pub short: bool
-    pub pieces: u64, pub cut: Buffer, pub first: Buffer
+    /// How many pieces the rows are cut into, or 0.
+    pub pieces: u64
+    /// Where each piece starts, then where the last one ends.
+    pub cut: Buffer
+    /// The first piece of each row, then how many pieces there are.
+    pub first: Buffer
     /// Room for one sum per piece.
     pub part: Buffer
 }
@@ -108,6 +123,7 @@ priv const LONG: u64 = 64
 
 priv fn pack16(v: Vec<u64>) -> Vec<u32> { Vec.from_fn<u32>((v.len() + 1) / 2) { i => (v[2 * i] | (if 2 * i + 1 < v.len() { v[2 * i + 1] << 16 } else { 0 })).to_u32() } }
 
+/// Puts a sparse matrix on the GPU: row `i` is entries `from[i]..from[i + 1]` of `idx` (columns) and `val`.
 pub fn Kit.sparse(k: Kit, g: Gpu, from: Vec<u64>, idx: Vec<u64>, val: Vec<f64>) -> Sparse needs { Driver } fails { Error } {
     if from.len() == 0 || idx.len() != val.len() { fail .BadBuffer }
     let rows = from.len() - 1
@@ -116,11 +132,10 @@ pub fn Kit.sparse(k: Kit, g: Gpu, from: Vec<u64>, idx: Vec<u64>, val: Vec<f64>) 
         if from[i] > from[i + 1] || from[i + 1] > idx.len() { fail .BadBuffer }
         longest = std.num.max(longest, from[i + 1] - from[i])
     }
-    let short = true
-    for j in idx { if j > 65_535 { short = false; break } }
+    let short = for j in idx { if j > 65_535 { break false } } else { true }
     let places = if short { pack16(idx) } else { idx.map { x => x.to_u32() } }
-    let whole = g.of_u32(from.map { x => x.to_u32() }.view_of())?
-    let m = Sparse { rows, from: whole, idx: g.of_u32(places.view_of())?, short, val: k.of(g, val)?, pieces: 0, cut: whole, first: whole, part: whole }
+    let whole = g.buffer_from_u32(from.map { x => x.to_u32() }.view_of())?
+    let m = Sparse { rows, from: whole, idx: g.buffer_from_u32(places.view_of())?, short, val: k.buffer_from(g, val)?, pieces: 0, cut: whole, first: whole, part: whole }
     if longest <= LONG { return m }
     let cut: Vec<u32> = [0u32]; let first: Vec<u32> = [0u32]
     for i in 0..rows {
@@ -129,10 +144,11 @@ pub fn Kit.sparse(k: Kit, g: Gpu, from: Vec<u64>, idx: Vec<u64>, val: Vec<f64>) 
         first.push((cut.len() - 1).to_u32())
     }
     m.pieces = cut.len() - 1
-    m.cut = g.of_u32(cut.view_of())?; m.first = g.of_u32(first.view_of())?; m.part = k.buffer(g, m.pieces)?
+    m.cut = g.buffer_from_u32(cut.view_of())?; m.first = g.buffer_from_u32(first.view_of())?; m.part = k.buffer(g, m.pieces)?
     m
 }
 
+/// Gives back a sparse matrix's memory.
 pub fn Gpu.free_sparse(g: Gpu, m: Sparse) needs { Driver } {
     g.free(m.from); g.free(m.idx); g.free(m.val)
     if m.pieces > 0 { g.free(m.cut); g.free(m.first); g.free(m.part) }

@@ -190,7 +190,7 @@ test "big capacities behind yes/no choices" (seed: u64) {
 
 fn depots(fixed: Vec<f64>, ship: Vec<f64>, need: Vec<f64>, open: Option<u64>) -> milp.Model fails { milp.Error } {
     let m = milp.Model.new()
-    let cap: f64 = 5000.0
+    let cap = 5000.0
     for i in 0..fixed.len() {
         if open is .Some(mask) {
             let on = ((mask >> i) & 1).to_f64()
@@ -259,7 +259,7 @@ test "large-model methods agree with the exact solver" (seed: u64) {
             let rough = m.relax(milp.RelaxOptions {})
             assert rough.solved
             // Answers may break a constraint by a millionth, which can move a cost by a few times that.
-            let room: f64 = 0.0001
+            let room = 0.0001
             assert rough.bound <= exact.objective + room && rough.objective <= exact.objective + 0.001
             let big = m.solve_large(milp.Options { time_ms: 1000, threads: 4 })
             assert big.status is .Optimal | .Feasible

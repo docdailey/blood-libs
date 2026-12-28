@@ -22,53 +22,74 @@ priv const DRIFT_TOL: f64 = 0.000000001
 /// The smallest entry worth pivoting on.
 priv const PIVOT_TOL: f64 = 0.0000001
 
+/// How a simplex run ended. `Cutoff`: worse than the best answer known. `Stalled`: a limit, or rounding that kept coming back, stopped it.
 @derive(Copy, Eq, Show) pub enum LpEnd { Optimal, Infeasible, Unbounded, Cutoff, Stalled }
 
 /// A column that could repair a row: its entry there and how soon its reduced cost runs out.
 @derive(Copy) pub struct Reach { pub j: u64, pub a: f64, pub ratio: f64 }
 
+/// One linear problem in a dense tableau, kept between solves so each starts from the last. For [[Model.solve]]'s use.
 pub struct Lp {
+    /// How many variables, counting the constant column.
     pub n: u64
+    /// How many rows.
     pub m: u64
     /// Columns left in the tableau.
     pub w: u64
+    /// The original constraints.
     pub rows: Rows
+    /// The original costs.
     pub cost: Vec<f64>
-    /// Bounds and values: variables first, then one slack per row.
+    /// Lower bounds: variables first, then one slack per row.
     pub lo: Vec<f64>
+    /// Upper bounds, in the same order.
     pub hi: Vec<f64>
+    /// Current values, in the same order.
     pub x: Vec<f64>
     /// How far each may sit outside its bounds: tighter for rows that were scaled down and for
     /// variables with large coefficients, so the original rows stay within tolerance too.
     pub tol: Vec<f64>
+    /// The tableau, row after row: `m` rows of `w` numbers.
     pub t: Vec<f64>
     /// Reduced costs, by column.
     pub d: Vec<f64>
     /// Stand-in reduced costs that are always dual feasible, for finding a first valid point.
     pub e: Vec<f64>
+    /// Which variable each tableau row gives the value of.
     pub basis: Vec<u64>
+    /// Which variable each tableau column belongs to.
     pub nonbasic: Vec<u64>
+    /// How long each row's step is, for choosing the row that gains most.
     pub weight: Vec<f64>
+    /// Pivots made so far.
     pub pivots: u64
+    /// When to stop, by `std.perf.now_ns` (`0`: never).
     pub deadline: u64
     /// Set right after a rebuild, when rounding is small enough to judge rows by their own `tol`.
     pub strict: bool
+    /// State of the random numbers.
     pub seed: u64
+    /// Working room, one number per column.
     pub scratch: Vec<f64>
+    /// Columns where the pivot row isn't zero.
     pub hits: Vec<u64>
-    /// Variables that can never change again, and those already folded away.
+    /// Variables that can never change again.
     pub fixed: Vec<bool>
+    /// Those of them already folded away.
     pub gone: Vec<bool>
     /// Pivots since basic values were last recomputed in full.
     pub stale: u64
     /// Pivots since the tableau was last rebuilt from the original rows.
     pub age: u64
+    /// Columns that could repair the current row.
     pub moves: Vec<Reach>
+    /// Columns that just jumped to their other bound, and how far.
     pub flips: Vec<Reach>
     /// A random point that meets every row, to test the tableau against (empty: draw a new one).
     pub probe: Vec<f64>
 }
 
+/// Sets up the problem, ready to solve. Adds one column, always 1, that carries the constants.
 pub fn Lp.new(rows: Rows, cost: Vec<f64>, lo: Vec<f64>, hi: Vec<f64>, row_lo: Vec<f64>, row_hi: Vec<f64>, tol: Vec<f64>, deadline: u64) -> Lp {
     let n = cost.len() + 1
     let m = rows.len()
@@ -276,7 +297,7 @@ pub fn Lp.place(mut lp: Lp, real: bool) -> bool {
 priv fn Lp.spread(mut lp: Lp) {
     if lp.flips.len() == 0 { return () }
     for i in 0..lp.m {
-        let sum: f64 = 0.0
+        let sum = 0.0
         for f in lp.flips { sum += lp.t[i * lp.w + f.j] * f.a }
         if sum != 0.0 { lp.x[lp.basis[i]] = lp.x[lp.basis[i]] + sum }
     }
@@ -285,10 +306,10 @@ priv fn Lp.spread(mut lp: Lp) {
 /// The largest gap between a slack and the row it stands for, or between the objective and what the
 /// reduced costs say it is: how far rounding has drifted.
 pub fn Lp.drift(lp: Lp) -> f64 {
-    let worst: f64 = 0.0
+    let worst = 0.0
     for i in 0..lp.m {
-        let sum: f64 = 0.0
-        let size: f64 = 1.0
+        let sum = 0.0
+        let size = 1.0
         for k in lp.rows.start[i]..lp.rows.start[i + 1] {
             let v = lp.rows.val[k] * lp.x[lp.rows.idx[k]]
             sum += v
@@ -296,8 +317,8 @@ pub fn Lp.drift(lp: Lp) -> f64 {
         }
         worst = std.f64.max(worst, (sum - lp.x[lp.n + i]).abs() / size)
     }
-    let sum: f64 = 0.0
-    let size: f64 = 1.0
+    let sum = 0.0
+    let size = 1.0
     for j in 0..lp.n {
         let v = lp.cost[j] * lp.x[j]
         sum += v
@@ -330,7 +351,7 @@ pub fn Lp.rebuild(mut lp: Lp) {
 }
 
 priv fn Lp.objective(lp: Lp) -> f64 {
-    let sum: f64 = 0.0
+    let sum = 0.0
     for j in 0..lp.n { sum += lp.cost[j] * lp.x[j] }
     sum
 }
@@ -338,7 +359,7 @@ priv fn Lp.objective(lp: Lp) -> f64 {
 /// A bound no valid point can beat, from every reduced cost at its least favourable end. Unlike
 /// the objective, it holds even when some reduced costs have the wrong sign.
 pub fn Lp.proved(lp: Lp) -> f64 {
-    let sum: f64 = 0.0
+    let sum = 0.0
     for j in 0..lp.w {
         let d = lp.d[j]
         if d == 0.0 { continue }
@@ -364,7 +385,7 @@ priv fn Lp.sound(mut lp: Lp) -> bool {
             lp.probe.push(z)
         }
         for i in 0..lp.m {
-            let sum: f64 = 0.0
+            let sum = 0.0
             for k in lp.rows.start[i]..lp.rows.start[i + 1] { sum += lp.rows.val[k] * lp.probe[lp.rows.idx[k]] }
             lp.probe.push(sum)
         }
@@ -375,11 +396,12 @@ priv fn Lp.sound(mut lp: Lp) -> bool {
         let want = lp.probe[lp.basis[i]]
         if !((dot(lp.t.view_of()[i * w..i * w + w], lp.scratch.view_of()[0..w]) - want).abs() < 0.000001) { return false }
     }
-    let cost: f64 = 0.0
+    let cost = 0.0
     for j in 0..n { cost += lp.cost[j] * lp.probe[j] }
     (dot(lp.d.view_of()[0..w], lp.scratch.view_of()[0..w]) - cost).abs() < 0.0000001 * std.f64.max(1.0, cost.abs())
 }
 
+/// The objective at the current point.
 pub fn Lp.value(lp: Lp) -> f64 { lp.objective() }
 
 priv fn Lp.late(lp: Lp) -> bool { lp.deadline != 0 && lp.pivots % 16 == 0 && std.perf.now_ns() > lp.deadline }
@@ -402,7 +424,7 @@ priv fn Lp.dual(mut lp: Lp, real: bool, cutoff: f64) -> LpEnd {
             if repairs > 20 || !lp.place(true) { return .Stalled }
         }
         let r = lp.m
-        let best: f64 = 0.0
+        let best = 0.0
         for i in 0..lp.m {
             let v = lp.basis[i]
             let x = lp.x[v]
@@ -451,8 +473,8 @@ priv fn Lp.long_step(mut lp: Lp, miss: f64) -> u64 {
         let reach: f64 = std.f64.INFINITY
         for c in lp.moves { reach = std.f64.min(reach, c.ratio + COST_TOL / c.a.abs()) }
         let q = lp.w
-        let big: f64 = 0.0
-        let range: f64 = 0.0
+        let big = 0.0
+        let range = 0.0
         for c in lp.moves {
             if c.ratio > reach { continue }
             let v = lp.nonbasic[c.j]
@@ -476,7 +498,7 @@ priv fn Lp.long_step(mut lp: Lp, miss: f64) -> u64 {
 /// Proves that row `r` can't get to `target`, counting every entry, even those too small to pivot
 /// on: ignoring them would discard valid answers when values are large.
 priv fn Lp.out_of_reach(lp: Lp, r: u64, up: bool, target: f64) -> bool {
-    let far: f64 = 0.0
+    let far = 0.0
     let size: f64 = target.abs()
     for j in 0..lp.w {
         let a = lp.t[r * lp.w + j]
@@ -567,7 +589,7 @@ priv fn Lp.primal(mut lp: Lp) -> LpEnd {
             continue
         }
         let r = lp.m
-        let big: f64 = 0.0
+        let big = 0.0
         for i in 0..lp.m {
             let a = lp.t[i * n + q] * sign
             if a.abs() < PIVOT_TOL { continue }

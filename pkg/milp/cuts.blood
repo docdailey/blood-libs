@@ -14,7 +14,7 @@ priv fn cut_from(lp: Lp, r: u64, whole: Vec<bool>, unit: Vec<f64>) -> Option<Cut
     let f0 = part(lp.x[lp.basis[r]])
     if f0 < 0.01 || f0 > 0.99 { return .None }
     let pi: Vec<f64> = Vec.filled(n, 0.0)
-    let rhs: f64 = 1.0
+    let rhs = 1.0
     for j in 0..lp.w {
         let g = lp.t[r * lp.w + j]
         let v = lp.nonbasic[j]
@@ -28,7 +28,7 @@ priv fn cut_from(lp: Lp, r: u64, whole: Vec<bool>, unit: Vec<f64>) -> Option<Cut
         let a = if at_lo { -g } else { g }
         let u = if v < n { if whole[v] { 1.0 } else { 0.0 } } else { unit[v - n] }
         let steps = u > 0.0 && std.f64.abs(bound / u - (bound / u).round()) < 0.000000001
-        let c: f64 = 0.0
+        let c = 0.0
         if steps {
             let f = part(a * u)
             // A hair away from whole is rounding noise; the weaker reading keeps the cut valid.
@@ -46,12 +46,12 @@ priv fn cut_from(lp: Lp, r: u64, whole: Vec<bool>, unit: Vec<f64>) -> Option<Cut
             }
         }
     }
-    let top: f64 = 0.0
+    let top = 0.0
     for p in pi { top = std.f64.max(top, p.abs()) }
     if !(top > 0.0000001) || !top.is_finite() { return .None }
     let idx: Vec<u64> = []; let val: Vec<f64> = []
-    let activity: f64 = 0.0
-    let norm: f64 = 0.0
+    let activity = 0.0
+    let norm = 0.0
     for j in 0..n {
         let p = pi[j] / top
         if p == 0.0 { continue }
@@ -88,17 +88,16 @@ pub fn Lp.add_cuts(mut lp: Lp, whole: Vec<bool>, mut unit: Vec<f64>, limit: u64)
     let count: u64 = 0
     for cut in found {
         if count == limit { break }
-        let size: f64 = 0.0
+        let size = 0.0
         for v in cut.val { size += v * v }
         size = size.sqrt()
         let dense: Vec<f64> = Vec.filled(lp.n, 0.0)
         for k in 0..cut.idx.len() { dense[cut.idx[k]] = cut.val[k] / size }
-        let alike = false
-        for other in kept {
-            let dot: f64 = 0.0
+        let alike = for other in kept {
+            let dot = 0.0
             for k in 0..cut.idx.len() { dot += other[cut.idx[k]] * cut.val[k] / size }
-            if dot > 0.95 { alike = true; break }
-        }
+            if dot > 0.95 { break true }
+        } else { false }
         if alike { continue }
         lp.add_row(cut.idx, cut.val, cut.rhs)
         unit.push(0.0)
