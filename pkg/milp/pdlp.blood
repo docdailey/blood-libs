@@ -26,10 +26,39 @@ pub struct Relaxed {
     pub error: f64
 }
 
-/// One variable, scaled. `bar` is the point the rows look at.
-@derive(Copy) priv struct Col { priv bar: f64, priv x: f64, priv next: f64, priv start: f64, priv lo: f64, priv hi: f64, priv cost: f64 }
-/// One constraint, scaled.
-@derive(Copy) priv struct Row { priv y: f64, priv next: f64, priv start: f64, priv lo: f64, priv hi: f64 }
+/// The scaled problem an engine works on: `min cost*x` with `row_lo <= a*x <= row_hi`, `lo <= x <= hi`.
+pub struct Scaled {
+    pub a: Rows
+    /// `a` by columns.
+    pub t: Rows
+    pub cost: Vec<f64>
+    pub lo: Vec<f64>
+    pub hi: Vec<f64>
+    pub row_lo: Vec<f64>
+    pub row_hi: Vec<f64>
+    /// Prices already counted in `cost`. A row's sign rule applies to its price plus this.
+    pub base: Vec<f64>
+}
+
+/// Where the method stands: current point, where this stretch started, and one plain step on.
+pub struct Progress {
+    pub x: Vec<f64>
+    pub y: Vec<f64>
+    pub start_x: Vec<f64>
+    pub start_y: Vec<f64>
+    pub next_x: Vec<f64>
+    pub next_y: Vec<f64>
+}
+
+/// Steps to make: `count` of them, numbered from `k`, ending with `next` one plain step beyond `x`.
+@derive(Copy) pub struct Stretch {
+    /// The problem changed since the last call. The matrix never does.
+    pub fresh: bool
+    pub k: u64
+    pub count: u64
+    pub tau: f64
+    pub sigma: f64
+}
 
 /// Least work worth handing to another thread, in nonzeros.
 priv const CHUNK_WORK: u64 = 20_000
@@ -77,6 +106,13 @@ fn dual_bound(rows: Rows, across: Rows, cost: Vec<f64>, lo: Vec<f64>, hi: Vec<f6
 
 /// Solves the model without its whole-number rules. Meant for models too large for `solve`.
 pub fn Model.relax(m: Model, opt: RelaxOptions) -> Relaxed needs { std.tasks.Tasks } {
+    let cores = Cores.new()
+    m.relax_on(opt, false) { (s: Scaled, mut p: Progress, go: Stretch) -> () => cores.advance(s, mut p, go) }
+}
+
+/// Like `relax`, with the inner loop run by `engine`, such as one on a GPU. `rough`: it calculates in
+/// 32 bits, so accuracy is built up in rounds.
+pub fn Model.relax_on(m: Model, opt: RelaxOptions, rough: bool, engine: |Scaled, mut Progress, Stretch| -> () from { engine }) -> Relaxed {
     let n = m.lo.len(); let rows = m.rows.len()
     let deadline = if opt.time_ms == 0 { 0u64 } else { std.perf.now_ns() + opt.time_ms * 1_000_000 }
     let cost = m.cost.map { c => if m.maximize { -c } else { c } }
@@ -96,30 +132,14 @@ pub fn Model.relax(m: Model, opt: RelaxOptions) -> Relaxed needs { std.tasks.Tas
         for j in 0..n { side[j] = if side[j] > 0.0 { 1.0 / side[j].sqrt() } else { 1.0 }; right[j] = right[j] * side[j] }
         for i in 0..rows { for k in a.start[i]..a.start[i + 1] { a.val[k] = a.val[k] * top[i] * side[a.idx[k]] } }
     }
-    let cost_size: f64 = 0.0; let rhs_size: f64 = 0.0; let true_cost: f64 = 0.0; let true_rhs: f64 = 0.0
-    for j in 0..n { cost_size += (cost[j] * right[j]) * (cost[j] * right[j]); true_cost += cost[j] * cost[j] }
-    for i in 0..rows {
-        let b = widest(m.row_lo[i], m.row_hi[i])
-        rhs_size += (b * left[i]) * (b * left[i]); true_rhs += b * b
-    }
-    let shrink_cost = 1.0 / (cost_size.sqrt() + 1.0); let shrink_rhs = 1.0 / (rhs_size.sqrt() + 1.0)
-    true_cost = true_cost.sqrt(); true_rhs = true_rhs.sqrt()
-
-    let cols: Vec<Col> = Vec.from_fn<Col>(n) { j =>
-        let lo = m.lo[j] / right[j] * shrink_rhs; let hi = m.hi[j] / right[j] * shrink_rhs
-        let x = std.f64.min(std.f64.max(0.0, lo), hi)
-        Col { bar: x, x, next: x, start: x, lo, hi, cost: cost[j] * right[j] * shrink_cost }
-    }
-    let lines: Vec<Row> = Vec.from_fn<Row>(rows) { i => Row { y: 0.0, next: 0.0, start: 0.0, lo: m.row_lo[i] * left[i] * shrink_rhs, hi: m.row_hi[i] * left[i] * shrink_rhs } }
+    let true_cost = length(cost)
+    let true_rhs = length(Vec.from_fn<f64>(rows) { i => widest(m.row_lo[i], m.row_hi[i]) })
     let t = a.flip(n)
     let across = m.rows.flip(n)
     // Limits the constraints imply let a bound be proved even where the model gives none.
     let lo_known = m.lo.clone(); let hi_known = m.hi.clone()
     let none: Vec<bool> = Vec.filled(n, false)
     for _ in 0..3u64 { for i in 0..rows { let _ = tighten_row(m, i, none, mut lo_known, mut hi_known) } }
-    let threads = std.tasks.Tasks.width()
-    let parts = std.num.clamp(a.idx.len() / CHUNK_WORK, 1, threads * 2)
-    let col_chunk = n / parts + 1; let row_chunk = rows / parts + 1
 
     // The matrix's largest singular value, by power iteration.
     let v: Vec<f64> = Vec.from_fn<f64>(n) { j => 1.0 + (j * 7919 % 1000).to_f64() / 1000.0 }
@@ -135,52 +155,77 @@ pub fn Model.relax(m: Model, opt: RelaxOptions) -> Relaxed needs { std.tasks.Tas
     // Power iteration comes from below, so leave some room.
     let step = 0.99 / (norm * 1.01)
     let weight: f64 = 1.0
-    let drift: f64 = 0.0; let last_e: f64 = 0.0
 
-    let best_bound: f64 = std.f64.NEG_INFINITY
-    let result = Relaxed { solved: false, values: [], prices: [], objective: std.f64.INFINITY, bound: best_bound, iterations: 0, error: std.f64.INFINITY }
-    let k: u64 = 0
-    let first: f64 = std.f64.INFINITY; let previous: f64 = std.f64.INFINITY
+    let result = Relaxed { solved: false, values: [], prices: [], objective: std.f64.INFINITY, bound: std.f64.NEG_INFINITY, iterations: 0, error: std.f64.INFINITY }
+    // The point reached in earlier rounds. Each round solves for what is still missing, magnified.
+    let done_x: Vec<f64> = Vec.from_fn<f64>(n) { j => std.f64.min(std.f64.max(0.0, m.lo[j]), m.hi[j]) }
+    let done_y: Vec<f64> = Vec.filled(rows, 0.0)
+    let zoom_x: f64 = 1.0; let zoom_y: f64 = 1.0
+    let s = Scaled { a, t, cost: [], lo: [], hi: [], row_lo: [], row_hi: [], base: [] }
     let total: u64 = 0
-    while total < opt.iterations {
-        total += 1
-        let tau = step / weight; let sigma = step * weight
-        let keep = (k + 1).to_f64() / (k + 2).to_f64()
-        let look = total % CHECK_EVERY == 0 || total == opt.iterations || k == 0
-        if parts == 1 { col_pass(mut cols.slice_mut(0, n), 0, t, lines, tau) } else {
-            std.tasks.par_for_chunks_mut(mut cols.slice_mut(0, n), col_chunk) { c, mut some => col_pass(mut some, c * col_chunk, t, lines, tau) }
-        }
-        if parts == 1 { row_pass(mut lines.slice_mut(0, rows), 0, a, cols, sigma) } else {
-            std.tasks.par_for_chunks_mut(mut lines.slice_mut(0, rows), row_chunk) { c, mut some => row_pass(mut some, c * row_chunk, a, cols, sigma) }
-        }
-        let restart = false
-        if look {
+    let over = false
+    for round in 0..40u64 {
+        if over || total >= opt.iterations { break }
+        let ax = Vec.from_fn<f64>(rows) { i => sparse_dot(m.rows, i, done_x) }
+        let left_cost = Vec.from_fn<f64>(n) { j => (cost[j] - sparse_dot(across, j, done_y)) * right[j] }
+        let size_rhs: f64 = 0.0
+        for i in 0..rows { let b = widest(m.row_lo[i] - ax[i], m.row_hi[i] - ax[i]) * left[i]; size_rhs += b * b }
+        let up_x = if round == 0 { 1.0 / (size_rhs.sqrt() + 1.0) } else { zoom_x }
+        let up_y = if round == 0 { 1.0 / (length(left_cost) + 1.0) } else { zoom_y }
+        s.cost = left_cost.map { c => c * up_y }
+        s.lo = Vec.from_fn<f64>(n) { j => (m.lo[j] - done_x[j]) / right[j] * up_x }
+        s.hi = Vec.from_fn<f64>(n) { j => (m.hi[j] - done_x[j]) / right[j] * up_x }
+        s.row_lo = Vec.from_fn<f64>(rows) { i => (m.row_lo[i] - ax[i]) * left[i] * up_x }
+        s.row_hi = Vec.from_fn<f64>(rows) { i => (m.row_hi[i] - ax[i]) * left[i] * up_x }
+        s.base = Vec.from_fn<f64>(rows) { i => done_y[i] / left[i] * up_y }
+        let fresh = true
+
+        let zero_x: Vec<f64> = Vec.filled(n, 0.0); let zero_y: Vec<f64> = Vec.filled(rows, 0.0)
+        let p = Progress { x: zero_x.clone(), y: zero_y.clone(), start_x: zero_x.clone(), start_y: zero_y.clone(), next_x: zero_x, next_y: zero_y }
+        let drift: f64 = 0.0
+        let k: u64 = 0
+        let first: f64 = std.f64.INFINITY; let previous: f64 = std.f64.INFINITY
+        let entry: f64 = std.f64.INFINITY; let lowest: f64 = std.f64.INFINITY
+        let stuck: u64 = 0
+        let round_x = done_x.clone(); let round_y = done_y.clone()
+        while total < opt.iterations {
+            let tau = step / weight; let sigma = step * weight
+            // The first step of a stretch is measured on its own, to judge later progress by.
+            let count = if k == 0 { 1u64 } else { std.num.min(CHECK_EVERY, opt.iterations - total) }
+            engine(s, mut p, Stretch { fresh, k, count, tau, sigma })
+            fresh = false
+            total += count
+            k += count - 1
+
             // How far one step still moves the point, in the method's own norm.
             let dx: f64 = 0.0; let dy: f64 = 0.0; let cross: f64 = 0.0
-            for j in 0..n { let d = cols[j].x - cols[j].next; dx += d * d }
+            for j in 0..n { let d = p.x[j] - p.next_x[j]; dx += d * d }
             for i in 0..rows {
-                let d = lines[i].y - lines[i].next
+                let d = p.y[i] - p.next_y[i]
                 dy += d * d
                 let ad: f64 = 0.0
-                for q in a.start[i]..a.start[i + 1] { let c = cols[a.idx[q]]; ad += a.val[q] * (c.x - c.next) }
+                for q in s.a.start[i]..s.a.start[i + 1] { let j = s.a.idx[q]; ad += s.a.val[q] * (p.x[j] - p.next_x[j]) }
                 cross += d * ad
             }
             let moved = std.f64.max(dx / tau + 2.0 * cross + dy / sigma, 0.0).sqrt()
-            if k == 0 { first = moved; previous = moved } else {
-                restart = moved <= 0.2 * first || (moved <= 0.5 * first && moved > previous) || k.to_f64() >= 0.36 * total.to_f64()
-                previous = moved
-            }
-            if total % CHECK_EVERY == 0 || total == opt.iterations {
-                let x = Vec.from_fn<f64>(n) { j => cols[j].next * right[j] / shrink_rhs }
-                let y = Vec.from_fn<f64>(rows) { i => lines[i].next * left[i] / shrink_cost }
-                let off: f64 = 0.0
+            let restart = false
+            if k == 0 { first = moved } else { restart = moved <= 0.2 * first || (moved <= 0.5 * first && moved > previous) || k.to_f64() >= 0.36 * total.to_f64() }
+            previous = moved
+
+            if count > 1 || total >= opt.iterations {
+                let x = Vec.from_fn<f64>(n) { j => std.f64.min(std.f64.max(done_x[j] + p.next_x[j] * right[j] / up_x, m.lo[j]), m.hi[j]) }
+                let y = Vec.from_fn<f64>(rows) { i =>
+                    let sum = done_y[i] + p.next_y[i] * left[i] / up_y
+                    // Rounding may leave a trace of a price that points at a missing side.
+                    if (sum > 0.0 && !m.row_lo[i].is_finite()) || (sum < 0.0 && !m.row_hi[i].is_finite()) { 0.0 } else { sum }
+                }
+                let off: f64 = 0.0; let dual: f64 = 0.0; let primal: f64 = 0.0; let wrong: f64 = 0.0
                 for i in 0..rows {
                     let ax = sparse_dot(m.rows, i, x)
                     let miss = std.f64.max(std.f64.max(m.row_lo[i] - ax, ax - m.row_hi[i]), 0.0)
                     off += miss * miss
+                    dual += if y[i] > 0.0 { y[i] * m.row_lo[i] } else if y[i] < 0.0 { y[i] * m.row_hi[i] } else { 0.0 }
                 }
-                let primal: f64 = 0.0; let dual: f64 = 0.0; let wrong: f64 = 0.0
-                for i in 0..rows { dual += if y[i] > 0.0 { y[i] * m.row_lo[i] } else if y[i] < 0.0 { y[i] * m.row_hi[i] } else { 0.0 } }
                 for j in 0..n {
                     primal += cost[j] * x[j]
                     let d = cost[j] - sparse_dot(across, j, y)
@@ -188,44 +233,57 @@ pub fn Model.relax(m: Model, opt: RelaxOptions) -> Relaxed needs { std.tasks.Tas
                     if end.is_finite() { dual += d * end } else { wrong += d * d }
                 }
                 let gap = (primal - dual).abs() / (1.0 + primal.abs() + dual.abs())
-                let error = std.f64.max(gap, std.f64.max(off.sqrt() / (1.0 + true_rhs), wrong.sqrt() / (1.0 + true_cost)))
+                let off_x = off.sqrt() / (1.0 + true_rhs); let off_y = wrong.sqrt() / (1.0 + true_cost)
+                let error = std.f64.max(gap, std.f64.max(off_x, off_y))
                 let late = deadline != 0 && std.perf.now_ns() > deadline
-                if error <= result.error || total == opt.iterations || late {
-                    best_bound = std.f64.max(best_bound, dual_bound(m.rows, across, cost, lo_known, hi_known, m.row_lo, m.row_hi, y))
-                    if error <= result.error { result.values = x; result.prices = y; result.objective = primal; result.error = error }
+                if entry == std.f64.INFINITY { entry = error }
+                stuck = if error < 0.9 * lowest { 0 } else { stuck + 1 }
+                lowest = std.f64.min(lowest, error)
+                if error <= result.error || total >= opt.iterations || late {
+                    result.bound = std.f64.max(result.bound, dual_bound(m.rows, across, cost, lo_known, hi_known, m.row_lo, m.row_hi, y))
+                    if error <= result.error { result.values = x.clone(); result.prices = y.clone(); result.objective = primal; result.error = error; round_x = x; round_y = y }
                 }
                 result.iterations = total
-                if error <= opt.tolerance { result.solved = true; break }
-                if late { break }
+                if error <= opt.tolerance { result.solved = true; over = true; break }
+                if late { over = true; break }
+                // In 32 bits a round can only gain a few digits: then magnify what is left.
+                if rough && result.error < 0.01 && ((lowest < 0.02 * entry && lowest < 0.0001) || stuck > 40) {
+                    zoom_x = std.f64.min(zoom_x_for(up_x, off_x, gap), up_x * 10000.0)
+                    zoom_y = std.f64.min(zoom_x_for(up_y, off_y, gap), up_y * 10000.0)
+                    break
+                }
             }
-        }
-        if restart {
-            let dx: f64 = 0.0; let dy: f64 = 0.0
-            for j in 0..n { let c = cols[j]; let d = c.next - c.start; dx += d * d; c.x = c.next; c.start = c.next; cols[j] = c }
-            for i in 0..rows { let r = lines[i]; let d = r.next - r.start; dy += d * d; r.y = r.next; r.start = r.next; lines[i] = r }
-            dx = dx.sqrt(); dy = dy.sqrt()
-            if dx > 0.0000000001 && dy > 0.0000000001 {
-                let e = std.f64.ln(weight * dx / dy)
-                drift += e
-                weight = std.f64.exp(std.f64.ln(weight) - (0.99 * e + 0.01 * drift + 0.0 * (e - last_e)))
-                weight = std.num.clamp(weight, 0.00001, 100000.0)
-                last_e = e
+            if restart {
+                let dx: f64 = 0.0; let dy: f64 = 0.0
+                for j in 0..n { let d = p.next_x[j] - p.start_x[j]; dx += d * d }
+                for i in 0..rows { let d = p.next_y[i] - p.start_y[i]; dy += d * d }
+                dx = dx.sqrt(); dy = dy.sqrt()
+                p.x = p.next_x.clone(); p.start_x = p.next_x.clone()
+                p.y = p.next_y.clone(); p.start_y = p.next_y.clone()
+                if dx > 0.0000000001 && dy > 0.0000000001 {
+                    let e = std.f64.ln(weight * dx / dy)
+                    drift += e
+                    weight = std.num.clamp(std.f64.exp(std.f64.ln(weight) - (0.99 * e + 0.01 * drift)), 0.00001, 100000.0)
+                }
+                k = 0
+                continue
             }
-            k = 0
-            continue
+            let keep = (k + 1).to_f64() / (k + 2).to_f64()
+            for j in 0..n { p.x[j] = keep * (2.0 * p.next_x[j] - p.x[j]) + (1.0 - keep) * p.start_x[j] }
+            for i in 0..rows { p.y[i] = keep * (2.0 * p.next_y[i] - p.y[i]) + (1.0 - keep) * p.start_y[i] }
+            k += 1
         }
-        // Step past the new point, then pull back towards where this stretch started.
-        if parts == 1 { col_blend(mut cols.slice_mut(0, n), keep); row_blend(mut lines.slice_mut(0, rows), keep) } else {
-            std.tasks.par_for_chunks_mut(mut cols.slice_mut(0, n), col_chunk) { _, mut some => col_blend(mut some, keep) }
-            std.tasks.par_for_chunks_mut(mut lines.slice_mut(0, rows), row_chunk) { _, mut some => row_blend(mut some, keep) }
-        }
-        k += 1
+        done_x = round_x; done_y = round_y
     }
     let sign = if m.maximize { -1.0 } else { 1.0 }
     result.objective = sign * result.objective + m.offset
-    result.bound = sign * best_bound + m.offset
+    result.bound = sign * result.bound + m.offset
     result
 }
+
+/// How much to magnify next, given the errors left.
+priv fn zoom_x_for(now: f64, error: f64, gap: f64) -> f64 { now * std.num.clamp(0.1 / std.f64.max(std.f64.max(error, gap), 0.000000000001), 1.0, 10000.0) }
+
 
 priv fn widest(lo: f64, hi: f64) -> f64 { std.f64.max(if lo.is_finite() { lo.abs() } else { 0.0 }, if hi.is_finite() { hi.abs() } else { 0.0 }) }
 
@@ -241,9 +299,49 @@ priv fn length(v: Vec<f64>) -> f64 {
     sum.sqrt()
 }
 
-priv fn col_pass(mut some: [Col], from: u64, t: Rows, lines: Vec<Row>, tau: f64) {
+/// One variable. `bar` is the point the rows look at.
+@derive(Copy) priv struct Col { priv bar: f64, priv x: f64, priv next: f64, priv start: f64, priv lo: f64, priv hi: f64, priv cost: f64 }
+@derive(Copy) priv struct Line { priv y: f64, priv next: f64, priv start: f64, priv lo: f64, priv hi: f64, priv base: f64 }
+
+/// Runs the inner loop on the processor's cores, in 64 bits.
+pub struct Cores { priv cols: Vec<Col>, priv lines: Vec<Line> }
+
+pub fn Cores.new() -> Cores { Cores { cols: [], lines: [] } }
+
+pub fn Cores.advance(mut e: Cores, s: Scaled, mut p: Progress, go: Stretch) needs { std.tasks.Tasks } {
+    let k = go.k; let count = go.count; let tau = go.tau; let sigma = go.sigma
+    if go.fresh {
+        e.cols = Vec.from_fn<Col>(s.cost.len()) { j => Col { bar: 0.0, x: 0.0, next: 0.0, start: 0.0, lo: s.lo[j], hi: s.hi[j], cost: s.cost[j] } }
+        e.lines = Vec.from_fn<Line>(s.base.len()) { i => Line { y: 0.0, next: 0.0, start: 0.0, lo: s.row_lo[i], hi: s.row_hi[i], base: s.base[i] } }
+    }
+    let n = e.cols.len(); let rows = e.lines.len()
+    for j in 0..n { let c = e.cols[j]; c.x = p.x[j]; c.start = p.start_x[j]; e.cols[j] = c }
+    for i in 0..rows { let r = e.lines[i]; r.y = p.y[i]; r.start = p.start_y[i]; e.lines[i] = r }
+    let parts = std.num.clamp(s.a.idx.len() / CHUNK_WORK, 1, std.tasks.Tasks.width() * 2)
+    let wide = n / parts + 1; let tall = rows / parts + 1
+    let cols = std.mem.take(mut e.cols); let lines = std.mem.take(mut e.lines)
+    for q in 0..count {
+        let keep = (k + q + 1).to_f64() / (k + q + 2).to_f64()
+        let last = q + 1 == count
+        // Blending happens on the way into the next step, so each step is two passes.
+        let old = if q == 0 { 1.0 } else { (k + q).to_f64() / (k + q + 1).to_f64() }
+        if parts == 1 {
+            col_pass(mut cols.slice_mut(0, n), 0, s.t, lines, tau, old, q > 0)
+            row_pass(mut lines.slice_mut(0, rows), 0, s.a, cols, sigma, keep, !last)
+        } else {
+            std.tasks.par_for_chunks_mut(mut cols.slice_mut(0, n), wide) { c, mut some => col_pass(mut some, c * wide, s.t, lines, tau, old, q > 0) }
+            std.tasks.par_for_chunks_mut(mut lines.slice_mut(0, rows), tall) { c, mut some => row_pass(mut some, c * tall, s.a, cols, sigma, keep, !last) }
+        }
+    }
+    for j in 0..n { p.x[j] = cols[j].x; p.next_x[j] = cols[j].next }
+    for i in 0..rows { p.y[i] = lines[i].y; p.next_y[i] = lines[i].next }
+    e.cols = move cols; e.lines = move lines
+}
+
+priv fn col_pass(mut some: [Col], from: u64, t: Rows, lines: Vec<Line>, tau: f64, keep: f64, blend: bool) {
     for q in 0..some.len() {
         let c = some[q]
+        if blend { c.x = keep * (2.0 * c.next - c.x) + (1.0 - keep) * c.start }
         let pull: f64 = 0.0
         for k in t.start[from + q]..t.start[from + q + 1] { pull += t.val[k] * lines[t.idx[k]].y }
         c.next = std.f64.min(std.f64.max(c.x - tau * (c.cost - pull), c.lo), c.hi)
@@ -252,21 +350,15 @@ priv fn col_pass(mut some: [Col], from: u64, t: Rows, lines: Vec<Row>, tau: f64)
     }
 }
 
-priv fn row_pass(mut some: [Row], from: u64, a: Rows, cols: Vec<Col>, sigma: f64) {
+priv fn row_pass(mut some: [Line], from: u64, a: Rows, cols: Vec<Col>, sigma: f64, keep: f64, blend: bool) {
     for q in 0..some.len() {
         let r = some[q]
         let ax: f64 = 0.0
         for k in a.start[from + q]..a.start[from + q + 1] { ax += a.val[k] * cols[a.idx[k]].bar }
-        let v = r.y / sigma - ax
-        r.next = sigma * (v - std.f64.min(std.f64.max(v, -r.hi), -r.lo))
+        // Written so that a large `base` never has to cancel out.
+        let at_lo = r.y - sigma * (ax - r.lo); let at_hi = r.y - sigma * (ax - r.hi)
+        r.next = if r.base + at_lo > 0.0 { at_lo } else if r.base + at_hi < 0.0 { at_hi } else { -r.base }
+        if blend { r.y = keep * (2.0 * r.next - r.y) + (1.0 - keep) * r.start }
         some[q] = r
     }
-}
-
-priv fn col_blend(mut some: [Col], keep: f64) {
-    for q in 0..some.len() { let c = some[q]; c.x = keep * (2.0 * c.next - c.x) + (1.0 - keep) * c.start; some[q] = c }
-}
-
-priv fn row_blend(mut some: [Row], keep: f64) {
-    for q in 0..some.len() { let r = some[q]; r.y = keep * (2.0 * r.next - r.y) + (1.0 - keep) * r.start; some[q] = r }
 }
