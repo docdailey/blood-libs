@@ -1,6 +1,6 @@
 # blood-libs
 
-Libraries written in [Blood](https://blood-lang.org/), with no C dependencies.
+Libraries written in [Blood](https://blood-lang.org/). `milp` and `routing` are pure Blood; the GPU libraries include a little C to reach the system's GPU driver.
 
 | Library | What it does |
 |---|---|
