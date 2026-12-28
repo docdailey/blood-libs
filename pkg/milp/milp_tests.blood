@@ -283,3 +283,27 @@ test "a rough bound holds for maximizing and unlimited variables" {
         assert r.bound >= 36.0 - 0.000001 && r.bound < 36.01
     }
 }
+
+test "the large solver answers big models with no whole variables" {
+    provide { std.tasks.PoolTasks } {
+        // Ship from 100 places to 400. The numbers are arbitrary. With `exact`, every place must send all
+        // it has, so there is no slack anywhere.
+        for exact in [false, true] {
+            let m = milp.Model.new()
+            let out: Vec<Vec<milp.Term>> = Vec.from_fn<Vec<milp.Term>>(100) { _ => [] }
+            for to in 0..400u64 {
+                let into: Vec<milp.Term> = []
+                for from in 0..100u64 {
+                    let v = m.real(0.0, std.f64.INFINITY, ((from * 37 + to * 61 + from * to % 17) % 89 + 10).to_f64())?
+                    into.push(v.times(1.0)); out[from].push(v.times(1.0))
+                }
+                m.exactly(into, 10.0)?
+            }
+            for from in 0..100u64 { if exact { m.exactly(out[from].clone(), 40.0)? } else { m.at_most(out[from].clone(), 55.0)? } }
+            let s = m.solve_large(milp.Options { time_ms: 20_000 })
+            assert s.status is .Optimal | .Feasible
+            assert m.accepts(s.values.view_of(), 0.000001)
+            assert std.f64.abs(s.objective - s.bound) < 0.00001 * s.objective
+        }
+    }
+}

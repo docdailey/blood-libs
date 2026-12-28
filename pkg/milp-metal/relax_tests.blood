@@ -51,7 +51,7 @@ test "the large solver is right with either engine" {
         let opt = milp.Options { time_ms: 2000 }
         let tight = m.tightened() ?? m.clone()
         // One through the chooser, one made to use the GPU, and one with no relaxation to go on.
-        for s in [milp_metal.solve_large(m, opt), m.solve_large_from(opt, milp_metal.relax(tight, milp.rough_relax(opt))?), m.solve_large_from(opt, milp.nothing_relaxed())] {
+        for s in [milp_metal.solve_large(m, opt), m.solve_large_from(opt, milp_metal.relax(tight, milp.rough_relax(tight, opt))?), m.solve_large_from(opt, milp.nothing_relaxed())] {
             assert std.f64.abs(s.objective - truth) < 0.0001
             assert s.bound <= truth + 0.0001 && m.accepts(s.values.view_of(), 0.000001)
         }

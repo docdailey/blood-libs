@@ -305,14 +305,68 @@ pub fn Model.tightened(m: Model) -> Option<Model> {
     .Some(tight)
 }
 
-/// How `solve_large` relaxes a model: a third of the time, and only as closely as the search needs.
-pub fn rough_relax(opt: Options) -> RelaxOptions { RelaxOptions { time_ms: if opt.time_ms == 0 { 0 } else { opt.time_ms / 3 + 1 }, tolerance: 0.00001 } }
+/// How `solve_large` relaxes a model: a third of the time, and only as closely as the search needs. With
+/// no whole variables there is no search, so the relaxation gets the time and has to be the answer.
+pub fn rough_relax(m: Model, opt: Options) -> RelaxOptions {
+    for w in m.whole { if w { return RelaxOptions { time_ms: if opt.time_ms == 0 { 0 } else { opt.time_ms / 3 + 1 }, tolerance: 0.00001 } } }
+    RelaxOptions { time_ms: if opt.time_ms == 0 { 0 } else { opt.time_ms * 4 / 5 + 1 }, tolerance: std.num.clamp(opt.gap / 4.0, 0.0000001, 0.000001) }
+}
+
+/// Moves a nearly right `x` onto the constraints it just misses, changing it as little as possible and
+/// keeping it within `lo..=hi`. `false`: some constraint still doesn't hold.
+priv fn mend(m: Model, across: Rows, lo: Vec<f64>, hi: Vec<f64>, mut x: Vec<f64>, deadline: u64) -> bool {
+    let n = x.len(); let rows = m.rows.len()
+    for pass in 0..40u64 {
+        let ax = times(m.rows, x)
+        // What each constraint that matters should change by. One that is just met should stay put.
+        let miss: Vec<f64> = Vec.filled(rows, 0.0); let on: Vec<bool> = Vec.filled(rows, false)
+        let worst: f64 = 0.0
+        for i in 0..rows {
+            let under = m.row_lo[i] - ax[i]; let over = ax[i] - m.row_hi[i]
+            worst = std.f64.max(worst, std.f64.max(under, over))
+            on[i] = under > -0.00001 || over > -0.00001
+            if under > 0.0 { miss[i] = under } else if over > 0.0 { miss[i] = -over }
+        }
+        if worst <= 0.0000002 { return true }
+        if deadline != 0 && std.perf.now_ns() > deadline { return false }
+        // Variables near a limit move less. Later passes loosen that, in case only those can help.
+        let least = if pass < 5 { 0.00000001 } else if pass < 15 { 0.0001 } else { 0.01 }
+        let give = Vec.from_fn<f64>(n) { j => if lo[j] == hi[j] { 0.0 } else { std.num.clamp(std.f64.min(x[j] - lo[j], hi[j] - x[j]), least, 10.0) } }
+        // Least squares by conjugate gradients, each constraint scaled by how easily it moves.
+        let ease = Vec.from_fn<f64>(rows) { i =>
+            let sum: f64 = 0.0
+            if on[i] { for k in m.rows.start[i]..m.rows.start[i + 1] { sum += m.rows.val[k] * m.rows.val[k] * give[m.rows.idx[k]] } }
+            if sum > 0.0 { 1.0 / sum } else { 0.0 }
+        }
+        let left = miss
+        let u: Vec<f64> = Vec.filled(rows, 0.0)
+        let way = Vec.from_fn<f64>(rows) { i => left[i] * ease[i] }
+        let size: f64 = 0.0
+        for i in 0..rows { size += left[i] * way[i] }
+        let goal = size * 0.000001
+        for _ in 0..100u64 {
+            if size <= goal { break }
+            let pull = Vec.from_fn<f64>(n) { j => sparse_dot(across, j, way) * give[j] }
+            let push = Vec.from_fn<f64>(rows) { i => if ease[i] > 0.0 { sparse_dot(m.rows, i, pull) } else { 0.0 } }
+            let bend: f64 = 0.0
+            for i in 0..rows { bend += way[i] * push[i] }
+            if !(bend > 0.0) { break }
+            let step = size / bend
+            let next: f64 = 0.0
+            for i in 0..rows { u[i] = u[i] + step * way[i]; left[i] = left[i] - step * push[i]; next += left[i] * left[i] * ease[i] }
+            for i in 0..rows { way[i] = left[i] * ease[i] + next / size * way[i] }
+            size = next
+        }
+        for j in 0..n { if give[j] > 0.0 { x[j] = std.f64.min(std.f64.max(x[j] + sparse_dot(across, j, u) * give[j], lo[j]), hi[j]) } }
+    }
+    false
+}
 
 /// For models too large for `solve`: looks for a good answer and a bound that says how good it is.
 /// Memory grows with the nonzeros. With `time_ms: 0` it stops once it no longer finds improvements.
 pub fn Model.solve_large(m: Model, opt: Options) -> Solution needs { std.tasks.Tasks } {
     let from = std.perf.now_ns()
-    let relaxed = if m.tightened() is .Some(t) { t.relax(rough_relax(opt)) } else { nothing_relaxed() }
+    let relaxed = if m.tightened() is .Some(t) { t.relax(rough_relax(t, opt)) } else { nothing_relaxed() }
     m.solve_large_from(opt.after(from), relaxed)
 }
 
@@ -359,6 +413,10 @@ pub fn Model.solve_large_from(m: Model, opt: Options, relaxed: Relaxed) -> Solut
     let proved = false
     let width = std.num.max(if opt.threads == 0 { std.tasks.Tasks.width() } else { opt.threads }, 1)
     let team = Vec.from_fn<Try>(width) { i => Try { seed: 88_172_645_463_325_252 + i * 7_919_777, size: 20 + 15 * (i % 8), cost: std.f64.INFINITY, x: [], finished: false } }
+    if !m.whole.contains(true) {
+        let x = f.x.clone()
+        if mend(m, f.across, f.lo, f.hi, mut x, deadline) && m.accepts(x.view_of(), 0.000001) { value = total(f.cost, x); best = x }
+    }
     let quiet: u64 = 0
     let tried: u64 = 2 * n + 1
     let round: u64 = 0
@@ -386,7 +444,7 @@ pub fn Model.solve_large_from(m: Model, opt: Options, relaxed: Relaxed) -> Solut
         }
         for i in 0..width { team[i].size = if team[i].finished { std.num.min(team[i].size * 5 / 4 + 1, 5000) } else { std.num.max(team[i].size * 2 / 3, 8) } }
         quiet = if value < was { 0 } else { quiet + 1 }
-        if value == std.f64.INFINITY { if quiet > 10 && deadline == 0 { break }; continue }
+        if value == std.f64.INFINITY { if quiet > 10 && (deadline == 0 || f.loose.len() == 0) { break }; continue }
 
         // Prices rule out values that can't lead to a better answer.
         let target = std.f64.min(value - opt.gap * std.f64.max(1.0, value.abs()), value - step * 0.9999)
@@ -409,6 +467,8 @@ pub fn Model.solve_large_from(m: Model, opt: Options, relaxed: Relaxed) -> Solut
             if !possible { proved = true; break }
             for j in 0..n { if !m.whole[j] { lo[j] = start_lo[j]; hi[j] = start_hi[j] } }
             if cut_out(m, f.cost, lo, hi) is .Some(p) {
+                // Too big to settle, and nothing left to search.
+                if p.cells() > TEAM_CELLS && f.loose.len() == 0 { break }
                 if p.cells() <= TEAM_CELLS {
                     tried = left
                     let now = std.perf.now_ns()

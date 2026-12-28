@@ -178,6 +178,6 @@ pub fn relax_best(m: milp.Model, opt: milp.RelaxOptions) -> milp.Relaxed needs {
 /// Like `milp.Model.solve_large`, with the relaxation done by `relax_best`. The search itself uses the processor.
 pub fn solve_large(m: milp.Model, opt: milp.Options) -> milp.Solution needs { metal.Driver, std.tasks.Tasks } {
     let from = std.perf.now_ns()
-    let relaxed = if m.tightened() is .Some(t) { relax_best(t, milp.rough_relax(opt)) } else { milp.nothing_relaxed() }
+    let relaxed = if m.tightened() is .Some(t) { relax_best(t, milp.rough_relax(t, opt)) } else { milp.nothing_relaxed() }
     m.solve_large_from(opt.after(from), relaxed)
 }
