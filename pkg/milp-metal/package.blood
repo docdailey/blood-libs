@@ -1,6 +1,6 @@
-/// `milp-metal`: solves the relaxation of large models on an Apple GPU, for `milp`.
+/// `milp_metal`: solves the relaxation of large models on an Apple GPU, for `milp`.
 Package {
-    name: "milp-metal"
+    name: "milp_metal"
     version: "0.1.0"
     caps: [.Scheduler]
     test_caps: [.Scheduler]
