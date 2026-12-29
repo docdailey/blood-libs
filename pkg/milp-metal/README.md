@@ -12,19 +12,14 @@ The GPU works in 32 bits. Accuracy and bounds are checked in 64 bits on the proc
 
 ## Install
 
-First let the packages it uses have threads and C code. Add these lines to your `package.blood`:
-
-```blood
-grants: [
-    Grant { via: ["milp_metal", "milp"], caps: [.Scheduler] }
-    Grant { via: ["milp_metal", "metal"], allow_ffi: true }
-]
-```
-
-Then:
-
 ```sh
+blood pkg add github:docdailey/blood-libs@v0.3.2 --path pkg/milp --name milp --caps Scheduler
+blood pkg add github:docdailey/blood-libs@v0.3.2 --path pkg/metal --name metal --allow-ffi
 blood pkg add github:docdailey/blood-libs@v0.3.2 --path pkg/milp-metal --name milp_metal --caps Scheduler --allow-ffi
 ```
 
-To build models yourself, add `milp` too, as in the [main README](../../README.md).
+Then, in `main`:
+
+```blood
+let r = provide { std.tasks.PoolTasks, metal.Driver } { milp_metal.relax_best(m, milp.RelaxOptions {}) }
+```

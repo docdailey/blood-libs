@@ -11,19 +11,14 @@ Accuracy and bounds are checked in 64 bits on the processor, so rounding can cos
 
 ## Install
 
-First let the packages it uses have threads and C code. Add these lines to your `package.blood`:
-
-```blood
-grants: [
-    Grant { via: ["milp_cuda", "milp"], caps: [.Scheduler] }
-    Grant { via: ["milp_cuda", "cuda"], allow_ffi: true }
-]
-```
-
-Then:
-
 ```sh
+blood pkg add github:docdailey/blood-libs@v0.3.2 --path pkg/milp --name milp --caps Scheduler
+blood pkg add github:docdailey/blood-libs@v0.3.2 --path pkg/cuda --name cuda --allow-ffi
 blood pkg add github:docdailey/blood-libs@v0.3.2 --path pkg/milp-cuda --name milp_cuda --caps Scheduler --allow-ffi
 ```
 
-To build models yourself, add `milp` too, as in the [main README](../../README.md).
+Then, in `main`:
+
+```blood
+let r = provide { std.tasks.PoolTasks, cuda.Driver } { milp_cuda.relax_best(m, milp.RelaxOptions {}) }
+```
