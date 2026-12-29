@@ -49,7 +49,7 @@ It solves the problem without its whole-number rule, then searches around that a
 
 ## Speed
 
-[BENCHMARKS.md](../../BENCHMARKS.md) compares five GPUs, cuOpt and HiGHS. `blood bench pkg/milp/milp_bench.blood` times two small problems on your machine; add `--compare REF` to see what a change did.
+[BENCHMARKS.md](../../BENCHMARKS.md) compares five GPUs, cuOpt and HiGHS. `blood bench apps/milp-bench/milp_bench.blood` times two small problems on your machine; add `--compare REF` to see what a change did.
 
 ## Checking against HiGHS
 

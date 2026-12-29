@@ -1,5 +1,5 @@
 /// Small, repeatable timings for `blood bench`. `BENCHMARKS.md` has the large problems.
-namespace milp.bench
+namespace milp_bench
 
 /// Choosing the cheapest sets that cover every row. The numbers are arbitrary but always the same.
 fn cover(rows: u64, cols: u64) -> milp.Model {

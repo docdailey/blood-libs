@@ -1,0 +1,6 @@
+/// `milp-bench`: repeatable timings of `milp`. They are apart from the library, because programs that install it aren't granted a benchmark's access.
+Package {
+    name: "milp-bench"
+    version: "0.1.0"
+    deps: [Dep { name: "milp", caps: [.Scheduler] }]
+}
