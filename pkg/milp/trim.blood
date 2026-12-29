@@ -1,113 +1,701 @@
-/// Making a model smaller before relaxing it, and putting the answer back.
+/// Making a model smaller before relaxing it, and putting the answer back. The rules follow
+/// Cederberg and Boyd's PSLP (arXiv 2604.23951); [[Trimmed.restored]] undoes them one by one, last first.
 namespace milp
 
 /// What is left of a model once everything that settles itself is out. See [[Model.trimmed]].
 pub struct Trimmed {
     /// The smaller model, with the same best objective.
     pub model: Model
-    /// Which of the first model's constraints and variables are left.
+    /// How many constraints and variables the first model had, and which are left.
+    priv row_count: u64, priv col_count: u64
     priv rows: Vec<u64>, priv cols: Vec<u64>
-    /// Every variable's value, where that is settled.
-    priv settled: Vec<f64>
-    /// Constraints that became a limit on a variable, in order: `(constraint, variable)`.
-    priv limits: Vec<(u64, u64)>
-    /// The constraint each variable's limits come from, or `OWN`.
-    priv lo_from: Vec<u64>, priv hi_from: Vec<u64>
-    priv across: Rows
+    priv steps: Vec<Undo>
+    /// The entries that steps refer to.
+    priv idx: Vec<u64>, priv val: Vec<f64>
 }
 
-/// Stands for the model's own limit rather than a constraint's.
-priv const OWN: u64 = 0xffff_ffff_ffff_ffff
+/// A run of entries kept for the way back.
+@derive(Copy) priv struct Span { priv from: u64, priv to: u64 }
 
-/// The model without constraints on a single variable, which are just limits, and without variables that
-/// have only one possible value. Taking some out can settle more, so this goes on until nothing changes.
-/// `None` if there is nothing to take out, nothing would be left, or the model has no solution.
-pub fn Model.trimmed(m: Model) -> Option<Trimmed> {
-    let n = m.lo.len(); let rows = m.rows.len()
-    let idle = for i in 0..rows { if m.rows.start[i + 1] - m.rows.start[i] < 2 { break false } } else { for j in 0..n { if m.lo[j] == m.hi[j] { break false } } else { true } }
-    if idle { return .None }
-    let across = m.rows.flip(n)
-    let lo = m.lo.clone(); let hi = m.hi.clone()
-    let lo_from: Vec<u64> = Vec.filled(n, OWN); let hi_from: Vec<u64> = Vec.filled(n, OWN)
-    let limits: Vec<(u64, u64)> = []
-    // How many open variables each constraint has, and what the settled ones add up to.
-    let open = Vec.from_fn<u64>(rows) { i => m.rows.start[i + 1] - m.rows.start[i] }
-    let sum: Vec<f64> = Vec.filled(rows, 0.0)
-    let gone: Vec<bool> = Vec.filled(rows, false); let done: Vec<bool> = Vec.filled(n, false)
-    let due: Vec<u64> = []; let at: u64 = 0
-    for i in 0..rows { if open[i] < 2 { due.push(i) } }
-    for j in 0..n { if lo[j] == hi[j] { settle(m, across, j, lo[j], mut done, mut open, mut sum, mut due) } }
-    while at < due.len() {
-        let i = due[at]; at += 1
-        if gone[i] { continue }
-        let low = m.row_lo[i] - sum[i]; let high = m.row_hi[i] - sum[i]
-        if open[i] == 0 {
-            let slack = 0.000000001 * (1.0 + sum[i].abs())
-            if low > slack || high < -slack { return .None }
-            gone[i] = true
-            continue
-        }
-        let k = m.rows.start[i]
-        while done[m.rows.idx[k]] { k += 1 }
-        let j = m.rows.idx[k]; let a = m.rows.val[k]
-        if a == 0.0 { continue }
-        let (least, most) = if a > 0.0 { (low / a, high / a) } else { (high / a, low / a) }
-        if least > lo[j] { lo[j] = least; lo_from[j] = i }
-        if most < hi[j] { hi[j] = most; hi_from[j] = i }
-        if lo[j] > hi[j] { return .None }
-        gone[i] = true
-        limits.push((i, j))
-        if lo[j] == hi[j] { settle(m, across, j, lo[j], mut done, mut open, mut sum, mut due) }
+/// Something taken out, with what it takes to put it back. `i` and `o` are constraints; `j` and `k`, variables.
+@derive(Copy) priv enum Undo {
+    /// `j` has a settled value. The span is its column.
+    Settled { j: u64, value: f64, cost: f64, col: Span }
+    /// Constraint `i` was only on `j`, and set the limits marked.
+    Limit { i: u64, j: u64, a: f64, low: bool, high: bool }
+    /// Constraint `i` can only just be met, at its high or low side, which settled all its variables.
+    Forced { i: u64, high: bool, row: Span }
+    /// `a*j + b*k == side` gave `j` in terms of `k`, and `k` the limits marked. The span is the rest of `j`'s column.
+    Tied { i: u64, j: u64, k: u64, a: f64, b: f64, side: f64, cost: f64, low: bool, high: bool, col: Span }
+    /// `j` was only in constraint `i`, which took over its limits and cost. The span is the rest of the constraint.
+    Slack { i: u64, j: u64, a: f64, lo: f64, hi: f64, row_lo: f64, row_hi: f64, cost: f64, row: Span }
+    /// `j` costs nothing and can go as far as its constraints need, so they all went. It starts here ...
+    Loose { j: u64, value: f64 }
+    /// ... and moves on until each is met. The span is the rest of the constraint.
+    Need { j: u64, a: f64, side: f64, up: bool, row: Span }
+    /// Constraint `o` was `scale` times constraint `i`, which took over the sides marked.
+    SameRow { i: u64, o: u64, scale: f64, low: bool, high: bool }
+    /// Variable `k` was `scale` times `j` in every way, so `j` stands for both. These are their limits before that.
+    SameCol { j: u64, k: u64, scale: f64, lo: f64, hi: f64, k_lo: f64, k_hi: f64 }
+}
+
+/// A model being taken apart. Entries are held by constraint and by variable; those of anything gone are
+/// skipped, and dropped now and then.
+priv struct Trim {
+    priv lo: Vec<f64>, priv hi: Vec<f64>, priv cost: Vec<f64>, priv row_lo: Vec<f64>, priv row_hi: Vec<f64>, priv offset: f64
+    priv r: Lines, priv c: Lines
+    /// How low and high each variable can really be, going by all the constraints. See [[Trim.learn]].
+    priv low_known: Vec<f64>, priv high_known: Vec<f64>
+    /// A limit that came from a constraint has a price there on the way back, which changes the reduced costs of the
+    /// constraint's other variables, so their limits' prices, and so on. This is how much the worst such chain can
+    /// multiply a price by, for each limit and for the settled variables of each constraint. A model's own limits: 0.
+    priv low_debt: Vec<f64>, priv high_debt: Vec<f64>, priv debt: Vec<f64>
+    /// Constraints and variables to look at again.
+    priv rows_due: Vec<u64>, priv cols_due: Vec<u64>, priv row_due: Vec<bool>, priv col_due: Vec<bool>
+    priv steps: Vec<Undo>, priv idx: Vec<u64>, priv val: Vec<f64>
+    /// There is no answer, or no best one.
+    priv bad: bool
+}
+
+/// Sparse lines that can lose entries, change them, and gain them.
+priv struct Lines { priv start: Vec<u64>, priv room: Vec<u64>, priv used: Vec<u64>, priv live: Vec<u64>, priv gone: Vec<bool>, priv idx: Vec<u64>, priv val: Vec<f64> }
+
+priv fn Lines.of(r: Rows) -> Lines {
+    let used = Vec.from_fn<u64>(r.len()) { i => r.start[i + 1] - r.start[i] }
+    Lines { start: r.start.clone(), room: used.clone(), used: used.clone(), live: used, gone: Vec.filled(r.len(), false), idx: r.idx.clone(), val: r.val.clone() }
+}
+
+/// The same without entries that are 0.
+priv fn Rows.solid(r: Rows) -> Rows {
+    let kept = Rows.empty()
+    for i in 0..r.len() {
+        for k in r.start[i]..r.start[i + 1] { if r.val[k] != 0.0 { kept.idx.push(r.idx[k]); kept.val.push(r.val[k]) } }
+        kept.start.push(kept.idx.len())
     }
+    kept
+}
 
+/// Drops entries of lines that are gone, by `other`'s account, once they are most of line `i`.
+priv fn Lines.tidy(mut l: Lines, i: u64, gone: Vec<bool>) {
+    if l.live[i] * 2 > l.used[i] { return }
+    let from = l.start[i]; let to = from
+    for k in from..from + l.used[i] { if !gone[l.idx[k]] { l.idx[to] = l.idx[k]; l.val[to] = l.val[k]; to += 1 } }
+    l.used[i] = to - from
+}
+
+/// Adds an entry, moving the line to the end, with room to grow, if it's full.
+priv fn Lines.add(mut l: Lines, i: u64, at: u64, v: f64) {
+    let used = l.used[i]
+    if used == l.room[i] {
+        let from = l.start[i]; l.start[i] = l.idx.len(); l.room[i] = used * 2 + 4
+        for k in from..from + used { let j = l.idx[k]; let w = l.val[k]; l.idx.push(j); l.val.push(w) }
+        for _ in 0..used + 4 { l.idx.push(0); l.val.push(0.0) }
+    }
+    let to = l.start[i] + used
+    l.idx[to] = at; l.val[to] = v
+    l.used[i] = used + 1; l.live[i] = l.live[i] + 1
+}
+
+/// Where line `i` holds an entry for `at`.
+priv fn Lines.find(l: Lines, i: u64, at: u64) -> Option<u64> {
+    for k in l.start[i]..l.start[i] + l.used[i] { if l.idx[k] == at { return .Some(k) } }
+    .None
+}
+
+/// Limits this close together, relative to their size, are as good as one value.
+priv const CLOSE: f64 = 0.0000000101
+
+priv fn close(low: f64, high: f64) -> bool { low == high || (low.is_finite() && high - low <= CLOSE * (1.0 + low.abs())) }
+
+/// The most that putting a limit's price back may multiply errors by. See [[Trim.debt]].
+priv const MOST_DEBT: f64 = 200.0
+/// Rounds over what has changed, and searches for duplicates, before stopping anyway.
+priv const TRIM_ROUNDS: u64 = 1000
+priv const TRIM_SEARCHES: u64 = 12
+
+/// The model without what settles itself: variables with one possible or one sensible value, constraints that
+/// are only limits or can't matter, variables given by another or only taking up slack, and duplicates. Taking
+/// some out can settle more, so this goes on until little changes. `None` if there is little to take out,
+/// nothing would be left, or the model has no best answer.
+pub fn Model.trimmed(m: Model) -> Option<Trimmed> {
+    let n = m.lo.len(); let rows = m.rows.len(); let solid = m.rows.solid(); let across = solid.flip(n)
+    let w = Trim {
+        lo: m.lo.clone(), hi: m.hi.clone(), cost: if m.maximize { m.cost.map { c => -c } } else { m.cost.clone() }, row_lo: m.row_lo.clone(), row_hi: m.row_hi.clone(), offset: 0.0
+        low_known: m.lo.clone(), high_known: m.hi.clone(), r: Lines.of(solid), c: Lines.of(across), rows_due: Vec.from_fn<u64>(rows) { i => i }, cols_due: Vec.from_fn<u64>(n) { j => j }
+        row_due: Vec.filled(rows, true), col_due: Vec.filled(n, true), low_debt: Vec.filled(n, 0.0), high_debt: Vec.filled(n, 0.0), debt: Vec.filled(rows, 0.0), steps: [], idx: [], val: [], bad: false
+    }
+    let searches: u64 = 0; let before: u64 = 0
+    for _ in 0..TRIM_ROUNDS {
+        if w.rows_due.len() + w.cols_due.len() == 0 {
+            // Only what is gone since the last search can make another worthwhile.
+            if searches == TRIM_SEARCHES || (searches > 0 && (w.steps.len() - before) * 200 < n + rows) { break }
+            before = w.steps.len(); searches += 1
+            w.match_rows(); w.match_cols(); w.learn(); w.weigh()
+        }
+        let some = std.mem.replace(mut w.rows_due, [])
+        for i in some { w.row_due[i] = false; if !w.r.gone[i] && !w.bad { w.look_at_row(i) } }
+        let some = std.mem.replace(mut w.cols_due, [])
+        for j in some { w.col_due[j] = false; if !w.c.gone[j] && !w.bad { w.look_at_col(j) } }
+        if w.bad { return .None }
+    }
+    w.packed(m)
+}
+
+/// The model that is left.
+priv fn Trim.packed(move w: Trim, m: Model) -> Option<Trimmed> {
+    let n = m.lo.len(); let rows = m.rows.len()
     let left_rows: Vec<u64> = []; let left_cols: Vec<u64> = []; let place: Vec<u64> = Vec.filled(n, 0u64)
-    for i in 0..rows { if !gone[i] { left_rows.push(i) } }
-    for j in 0..n { if !done[j] { place[j] = left_cols.len(); left_cols.push(j) } }
-    if left_rows.len() == 0 || left_cols.len() == 0 || (left_rows.len() == rows && left_cols.len() == n) { return .None }
+    for i in 0..rows { if !w.r.gone[i] { left_rows.push(i) } }
+    for j in 0..n { if !w.c.gone[j] { place[j] = left_cols.len(); left_cols.push(j) } }
+    if left_rows.len() == 0 || left_cols.len() == 0 || w.steps.len() == 0 { return .None }
     let kept = Rows.empty()
     for i in left_rows {
-        for k in m.rows.start[i]..m.rows.start[i + 1] {
-            let j = m.rows.idx[k]
-            if !done[j] { kept.idx.push(place[j]); kept.val.push(m.rows.val[k]) }
+        for k in w.r.start[i]..w.r.start[i] + w.r.used[i] {
+            let j = w.r.idx[k]
+            if !w.c.gone[j] { kept.idx.push(place[j]); kept.val.push(w.r.val[k]) }
         }
         kept.start.push(kept.idx.len())
     }
-    let offset = m.offset
-    for j in 0..n { if done[j] { offset += m.cost[j] * lo[j] } }
     let model = Model {
-        lo: left_cols.map { j => lo[j] }, hi: left_cols.map { j => hi[j] }, cost: left_cols.map { j => m.cost[j] }, whole: left_cols.map { j => m.whole[j] }, rows: kept
-        row_lo: left_rows.map { i => m.row_lo[i] - sum[i] }, row_hi: left_rows.map { i => m.row_hi[i] - sum[i] }, offset, maximize: m.maximize
+        lo: left_cols.map { j => w.lo[j] }, hi: left_cols.map { j => w.hi[j] }, cost: left_cols.map { j => if m.maximize { -w.cost[j] } else { w.cost[j] } }, whole: left_cols.map { j => m.whole[j] }, rows: kept
+        row_lo: left_rows.map { i => w.row_lo[i] }, row_hi: left_rows.map { i => w.row_hi[i] }, offset: m.offset + if m.maximize { -w.offset } else { w.offset }, maximize: m.maximize
     }
-    .Some(Trimmed { model, rows: left_rows, cols: left_cols, settled: lo, limits, lo_from, hi_from, across })
+    .Some(Trimmed { model, row_count: rows, col_count: n, rows: left_rows, cols: left_cols, steps: w.steps.clone(), idx: w.idx.clone(), val: w.val.clone() })
 }
 
-/// Takes variable `j` out of its constraints. Those with fewer than two variables left are due.
-priv fn settle(m: Model, across: Rows, j: u64, value: f64, mut done: Vec<bool>, mut open: Vec<u64>, mut sum: Vec<f64>, mut due: Vec<u64>) {
-    let _ = m
-    done[j] = true
-    for k in across.start[j]..across.start[j + 1] {
-        let i = across.idx[k]
-        sum[i] = sum[i] + across.val[k] * value
-        open[i] = open[i] - 1
-        if open[i] < 2 { due.push(i) }
+priv fn Trim.row_again(mut w: Trim, i: u64) { if !w.row_due[i] { w.row_due[i] = true; w.rows_due.push(i) } }
+priv fn Trim.col_again(mut w: Trim, j: u64) { if !w.col_due[j] { w.col_due[j] = true; w.cols_due.push(j) } }
+
+/// Keeps the entries of constraint `i`, or of variable `i` if `col`, except the one for `but`.
+priv fn Trim.keep(mut w: Trim, i: u64, col: bool, but: u64) -> Span {
+    let from = w.idx.len()
+    if col { for k in w.c.start[i]..w.c.start[i] + w.c.used[i] { let o = w.c.idx[k]; if !w.r.gone[o] && o != but { w.idx.push(o); let v = w.c.val[k]; w.val.push(v) } } }
+    else { for k in w.r.start[i]..w.r.start[i] + w.r.used[i] { let o = w.r.idx[k]; if !w.c.gone[o] && o != but { w.idx.push(o); let v = w.r.val[k]; w.val.push(v) } } }
+    Span { from, to: w.idx.len() }
+}
+
+/// Stands for no constraint or variable at all.
+priv const NONE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Takes out constraint `i`. Its variables may be freer now.
+priv fn Trim.drop_row(mut w: Trim, i: u64) {
+    w.r.gone[i] = true
+    for k in w.r.start[i]..w.r.start[i] + w.r.used[i] {
+        let j = w.r.idx[k]
+        if !w.c.gone[j] { w.c.live[j] = w.c.live[j] - 1; w.col_again(j) }
     }
 }
 
-/// The answer for `m`, the model this was trimmed from, given one for the smaller model.
-pub fn Trimmed.restored(t: Trimmed, m: Model, r: Relaxed) -> Relaxed {
-    let values = t.settled.clone(); let prices: Vec<f64> = Vec.filled(m.rows.len(), 0.0)
-    for q in 0..t.cols.len() { values[t.cols[q]] = r.values[q] }
-    for q in 0..t.rows.len() { prices[t.rows[q]] = r.prices[q] }
-    // A constraint that set a variable's limit takes over the reduced cost that rests on that limit. The last to
-    // go comes first: its price changes the reduced costs of variables settled before it.
-    for q in 0..t.limits.len() {
-        let (i, j) = t.limits[t.limits.len() - 1 - q]
-        let d = if m.maximize { -m.cost[j] } else { m.cost[j] }; let a = 0.0
-        for k in t.across.start[j]..t.across.start[j + 1] {
-            d -= t.across.val[k] * prices[t.across.idx[k]]
-            if t.across.idx[k] == i { a = t.across.val[k] }
+/// Takes out variable `j`, which has this value.
+priv fn Trim.settle(mut w: Trim, j: u64, value: f64) {
+    if w.c.gone[j] { return }
+    let col = w.keep(j, true, NONE)
+    w.steps.push(.Settled { j, value, cost: w.cost[j], col })
+    w.offset += w.cost[j] * value
+    w.c.gone[j] = true
+    let debt = if w.lo[j] == w.hi[j] { std.f64.max(w.low_debt[j], w.high_debt[j]) } else if value == w.lo[j] { w.low_debt[j] } else { w.high_debt[j] }
+    for k in col.from..col.to {
+        let i = w.idx[k]; let by = w.val[k] * value
+        w.row_lo[i] = w.row_lo[i] - by; w.row_hi[i] = w.row_hi[i] - by
+        w.r.live[i] = w.r.live[i] - 1
+        w.debt[i] = std.f64.max(w.debt[i], w.val[k].abs() * debt)
+        w.row_again(i)
+    }
+}
+
+/// Raises `j`'s low limit or lowers its high one, with these debts. Says which it did.
+priv fn Trim.narrow(mut w: Trim, j: u64, least: f64, most: f64, low_debt: f64, high_debt: f64) -> (bool, bool) {
+    let low = least > w.lo[j]; let high = most < w.hi[j]
+    if low { w.lo[j] = least; w.low_debt[j] = low_debt }
+    if high { w.hi[j] = most; w.high_debt[j] = high_debt }
+    if w.lo[j] > w.hi[j] {
+        // Rounding can make limits that meet cross.
+        if w.lo[j] - w.hi[j] > 0.000000001 * (1.0 + w.lo[j].abs()) { w.bad = true; return (low, high) }
+        if low { w.lo[j] = w.hi[j] } else { w.hi[j] = w.lo[j] }
+    }
+    if low || high {
+        w.col_again(j)
+        for k in w.c.start[j]..w.c.start[j] + w.c.used[j] { let i = w.c.idx[k]; if !w.r.gone[i] { w.row_again(i) } }
+    }
+    (low, high)
+}
+
+/// Whether there's anything to learn from constraint `i` alone.
+priv fn Trim.look_at_row(mut w: Trim, i: u64) {
+    w.r.tidy(i, w.c.gone)
+    let low = w.row_lo[i]; let high = w.row_hi[i]
+    if low != high && close(low, high) { w.row_hi[i] = low; high = low }
+    if low == std.f64.NEG_INFINITY && high == std.f64.INFINITY { w.drop_row(i); return }
+    let live = w.r.live[i]
+    if live == 0 {
+        if low > 0.0000001 || high < -0.0000001 { w.bad = true }
+        w.r.gone[i] = true
+        return
+    }
+    let from = w.r.start[i]; let to = from + w.r.used[i]
+    if live == 1 {
+        let k = from
+        while w.c.gone[w.r.idx[k]] { k += 1 }
+        let j = w.r.idx[k]; let a = w.r.val[k]
+        if a == 0.0 { return }
+        let (least, most) = if a > 0.0 { (low / a, high / a) } else { (high / a, low / a) }
+        let debt = (1.0 + w.debt[i]) / a.abs()
+        if debt > std.f64.max(MOST_DEBT, 1.0 / a.abs()) && (least > w.lo[j] || most < w.hi[j]) { return }
+        // It has to be gone before the limits are: they make its variable's constraints due.
+        w.drop_row(i)
+        let (by_low, by_high) = w.narrow(j, least, most, debt, debt)
+        if by_low || by_high { w.steps.push(.Limit { i, j, a, low: by_low, high: by_high }) }
+        return
+    }
+    if live == 2 && low == high && w.tie(i) { return }
+    // The least and most the constraint can come to, given its variables' limits.
+    let least = 0.0; let most = 0.0; let size = 0.0
+    for k in from..to {
+        let j = w.r.idx[k]; let a = w.r.val[k]
+        if w.c.gone[j] || a == 0.0 { continue }
+        let (x, y) = if a > 0.0 { (a * w.lo[j], a * w.hi[j]) } else { (a * w.hi[j], a * w.lo[j]) }
+        least += x; most += y
+        if least == std.f64.NEG_INFINITY && most == std.f64.INFINITY { return }
+        if x.is_finite() { size = std.f64.max(size, x.abs()) }
+        if y.is_finite() { size = std.f64.max(size, y.abs()) }
+    }
+    let slack = 0.000000001 * (1.0 + size)
+    if least > high + slack * 1000.0 || most < low - slack * 1000.0 { w.bad = true; return }
+    if least >= high - slack || most <= low + slack {
+        let debt = 1.0 + w.debt[i]; let small = std.f64.INFINITY
+        for k in from..to {
+            let j = w.r.idx[k]; let a = w.r.val[k]
+            if w.c.gone[j] || a == 0.0 { continue }
+            debt = std.f64.max(debt, 1.0 + a.abs() * if (a > 0.0) == (least >= high - slack) { w.low_debt[j] } else { w.high_debt[j] })
+            small = std.f64.min(small, a.abs())
         }
-        if (d > 0.0 && t.lo_from[j] == i) || (d < 0.0 && t.hi_from[j] == i) { prices[i] = d / a }
+        if debt > MOST_DEBT * small { return }
+        let at_high = least >= high - slack
+        let row = w.keep(i, false, NONE)
+        w.steps.push(.Forced { i, high: at_high, row })
+        w.r.gone[i] = true
+        for k in row.from..row.to { w.c.live[w.idx[k]] = w.c.live[w.idx[k]] - 1 }
+        for k in row.from..row.to { let j = w.idx[k]; let v = if (w.val[k] > 0.0) == at_high { w.lo[j] } else { w.hi[j] }; w.low_debt[j] = debt / w.val[k].abs(); w.high_debt[j] = w.low_debt[j]; w.settle(j, v) }
+        return
     }
-    Relaxed { solved: r.solved, values, prices, objective: r.objective, bound: r.bound, iterations: r.iterations, error: r.error }
+    let freer = false
+    if low.is_finite() && least >= low - slack * 0.01 { w.row_lo[i] = std.f64.NEG_INFINITY; freer = true }
+    if high.is_finite() && most <= high + slack * 0.01 { w.row_hi[i] = std.f64.INFINITY; freer = true }
+    if !freer { return }
+    if w.row_lo[i] == std.f64.NEG_INFINITY && w.row_hi[i] == std.f64.INFINITY { w.drop_row(i); return }
+    for k in from..to { let j = w.r.idx[k]; if !w.c.gone[j] { w.col_again(j) } }
+}
+
+/// Uses constraint `i`, which says `a*j + b*k == side`, to do without `j`. `false` if that isn't wise.
+priv fn Trim.tie(mut w: Trim, i: u64) -> bool {
+    let p = w.r.start[i]
+    while w.c.gone[w.r.idx[p]] { p += 1 }
+    let q = p + 1
+    while w.c.gone[w.r.idx[q]] { q += 1 }
+    let j = w.r.idx[p]; let k = w.r.idx[q]; let a = w.r.val[p]; let b = w.r.val[q]
+    if a == 0.0 || b == 0.0 { return false }
+    // The one in fewer constraints goes.
+    if w.c.live[j] > w.c.live[k] { let t = j; j = k; k = t; let t = a; a = b; b = t }
+    let share = b / a; let side = w.row_lo[i]
+    if share.abs() > 1000.0 || share.abs() < 0.001 || w.c.live[j] > 64 { return false }
+    let col = w.keep(j, true, i)
+    let cost = w.cost[j]
+    // j == side/a - share*k
+    let at = side / a
+    let (least, most) = if share > 0.0 { ((at - w.hi[j]) / share, (at - w.lo[j]) / share) } else { ((at - w.lo[j]) / share, (at - w.hi[j]) / share) }
+    w.r.gone[i] = true; w.c.gone[j] = true
+    w.c.live[k] = w.c.live[k] - 1
+    for e in col.from..col.to {
+        let o = w.idx[e]; let v = w.val[e]
+        w.row_lo[o] = w.row_lo[o] - v * at; w.row_hi[o] = w.row_hi[o] - v * at
+        w.r.live[o] = w.r.live[o] - 1
+        if v != 0.0 { w.change(o, k, -v * share, j) }
+        w.row_again(o)
+    }
+    w.cost[k] = w.cost[k] - cost * share; w.offset += cost * at
+    w.col_again(k)
+    let from_low = (w.debt[i] + a.abs() * w.low_debt[j]) / b.abs(); let from_high = (w.debt[i] + a.abs() * w.high_debt[j]) / b.abs()
+    let (low, high) = if share > 0.0 { w.narrow(k, least, most, from_high, from_low) } else { w.narrow(k, least, most, from_low, from_high) }
+    w.steps.push(.Tied { i, j, k, a, b, side, cost, low, high, col })
+    true
+}
+
+/// Adds `by` to the entry of constraint `o` for `k`, in the place of the one for `old` if there's none.
+priv fn Trim.change(mut w: Trim, o: u64, k: u64, by: f64, old: u64) {
+    if w.r.find(o, k) is .Some(at) {
+        let v = w.r.val[at] + by
+        if v.abs() < 0.0000000001 * by.abs() { v = 0.0 }
+        w.r.val[at] = v
+        if w.c.find(k, o) is .Some(up) { w.c.val[up] = v }
+        if v == 0.0 { w.lose(o, k) }
+    } else if w.r.find(o, old) is .Some(at) {
+        w.r.idx[at] = k; w.r.val[at] = by
+        w.r.live[o] = w.r.live[o] + 1
+        w.c.add(k, o, by)
+    }
+}
+
+/// Takes the entry of constraint `o` for `k` out of both.
+priv fn Trim.lose(mut w: Trim, o: u64, k: u64) {
+    if w.r.find(o, k) is .Some(at) { let last = w.r.start[o] + w.r.used[o] - 1; w.r.idx[at] = w.r.idx[last]; w.r.val[at] = w.r.val[last]; w.r.used[o] = w.r.used[o] - 1; w.r.live[o] = w.r.live[o] - 1 }
+    if w.c.find(k, o) is .Some(at) { let last = w.c.start[k] + w.c.used[k] - 1; w.c.idx[at] = w.c.idx[last]; w.c.val[at] = w.c.val[last]; w.c.used[k] = w.c.used[k] - 1; w.c.live[k] = w.c.live[k] - 1 }
+}
+
+/// Whether there's anything to learn from variable `j` alone.
+priv fn Trim.look_at_col(mut w: Trim, j: u64) {
+    w.c.tidy(j, w.r.gone)
+    if close(w.lo[j], w.hi[j]) { w.settle(j, w.lo[j]); return }
+    let cost = w.cost[j]
+    // How many constraints could stop it going up or down, up to two, and the last of each.
+    let up: u64 = 0; let down: u64 = 0; let over = NONE; let under = NONE; let over_a = 0.0; let under_a = 0.0
+    for k in w.c.start[j]..w.c.start[j] + w.c.used[j] {
+        let i = w.c.idx[k]; let a = w.c.val[k]
+        if w.r.gone[i] || a == 0.0 { continue }
+        if w.row_hi[i] < std.f64.INFINITY { if a > 0.0 { up += 1; over = i; over_a = a } else { down += 1; under = i; under_a = a } }
+        if w.row_lo[i] > std.f64.NEG_INFINITY { if a > 0.0 { down += 1; under = i; under_a = a } else { up += 1; over = i; over_a = a } }
+        if up > 1 && down > 1 { break }
+    }
+    if cost >= 0.0 && down == 0 {
+        if w.lo[j].is_finite() { w.settle(j, w.lo[j]) } else if cost > 0.0 { w.bad = true } else { w.loosen(j, false) }
+        return
+    }
+    if cost <= 0.0 && up == 0 {
+        if w.hi[j].is_finite() { w.settle(j, w.hi[j]) } else if cost < 0.0 { w.bad = true } else { w.loosen(j, true) }
+        return
+    }
+    // Only one thing stops it going where it would rather be, or might as well be: it will go there.
+    if cost <= 0.0 && up == 1 { w.press(over, j, over_a, true) } else if cost >= 0.0 && down == 1 { w.press(under, j, under_a, false) }
+    if w.c.live[j] == 1 { w.absorb(j) }
+}
+
+/// Makes constraint `i` exact, given that `j` goes up (or down) until it stops it, if that lets one of them go.
+priv fn Trim.press(mut w: Trim, i: u64, j: u64, a: f64, up: bool) {
+    if w.row_lo[i] == w.row_hi[i] || w.r.live[i] < 2 || (w.r.live[i] > 2 && (w.c.live[j] > 1 || !w.no_limit(j, !up))) { return }
+    let high = (a > 0.0) == up; let side = if high { w.row_hi[i] } else { w.row_lo[i] }; let limit = if up { w.hi[j] } else { w.lo[j] }
+    if limit.is_finite() {
+        // Its own limit must never stop it first.
+        let rest = 0.0
+        for k in w.r.start[i]..w.r.start[i] + w.r.used[i] {
+            let o = w.r.idx[k]; let v = w.r.val[k]
+            if !w.c.gone[o] && o != j { rest += v * if (v > 0.0) == high { w.lo[o] } else { w.hi[o] } }
+        }
+        let stop = (side - rest) / a
+        if !(if up { stop <= limit } else { stop >= limit }) && !w.never_reached(j, up) { return }
+        if up { w.hi[j] = std.f64.INFINITY } else { w.lo[j] = std.f64.NEG_INFINITY }
+    }
+    w.row_lo[i] = side; w.row_hi[i] = side
+    w.row_again(i)
+}
+
+/// Works out limits that the constraints put on variables, going over them all twice. Each limit rests on others,
+/// so they can't replace the model's own. But where a limit is stricter than the model's, the model's does nothing:
+/// if values beyond it were possible, so would be every value on the way there.
+priv fn Trim.learn(mut w: Trim) {
+    let inf = std.f64.INFINITY
+    for j in 0..w.lo.len() { w.low_known[j] = std.f64.max(w.low_known[j], w.lo[j]); w.high_known[j] = std.f64.min(w.high_known[j], w.hi[j]) }
+    for _ in 0..2u64 {
+        for i in 0..w.r.used.len() {
+            if w.r.gone[i] { continue }
+            let from = w.r.start[i]; let to = from + w.r.used[i]; let low = w.row_lo[i]; let high = w.row_hi[i]
+            // The least and most it comes to, apart from how many variables have no limit.
+            let least = 0.0; let most = 0.0; let below: u64 = 0; let above: u64 = 0
+            for k in from..to {
+                let j = w.r.idx[k]; let a = w.r.val[k]
+                if w.c.gone[j] || a == 0.0 { continue }
+                let (x, y) = if a > 0.0 { (a * w.low_known[j], a * w.high_known[j]) } else { (a * w.high_known[j], a * w.low_known[j]) }
+                if x == -inf { below += 1 } else { least += x }
+                if y == inf { above += 1 } else { most += y }
+            }
+            let by_high = high.is_finite() && below < 2; let by_low = low.is_finite() && above < 2
+            if !by_high && !by_low { continue }
+            for k in from..to {
+                let j = w.r.idx[k]; let a = w.r.val[k]
+                if w.c.gone[j] || a == 0.0 { continue }
+                let (x, y) = if a > 0.0 { (a * w.low_known[j], a * w.high_known[j]) } else { (a * w.high_known[j], a * w.low_known[j]) }
+                if by_high && (below == 0 || x == -inf) {
+                    let stop = (high - if x == -inf { least } else { least - x }) / a
+                    if a > 0.0 { w.high_known[j] = std.f64.min(w.high_known[j], stop) } else { w.low_known[j] = std.f64.max(w.low_known[j], stop) }
+                }
+                if by_low && (above == 0 || y == inf) {
+                    let stop = (low - if y == inf { most } else { most - y }) / a
+                    if a > 0.0 { w.low_known[j] = std.f64.max(w.low_known[j], stop) } else { w.high_known[j] = std.f64.min(w.high_known[j], stop) }
+                }
+            }
+        }
+    }
+    for j in 0..w.lo.len() { if !w.c.gone[j] && (w.never_reached(j, true) || w.never_reached(j, false)) { w.col_again(j) } }
+}
+
+/// Whether the constraints stop `j` short of its own high (or low) limit.
+priv fn Trim.never_reached(w: Trim, j: u64, high: bool) -> bool {
+    let limit = if high { w.hi[j] } else { w.lo[j] }; let slack = 0.000001 * (1.0 + limit.abs())
+    limit.is_finite() && if high { w.high_known[j] < limit - slack } else { w.low_known[j] > limit + slack }
+}
+
+/// Whether `j` has no high (or low) limit, or one that does nothing.
+priv fn Trim.no_limit(w: Trim, j: u64, high: bool) -> bool { !(if high { w.hi[j] } else { w.lo[j] }).is_finite() || w.never_reached(j, high) }
+
+/// Takes out `j`, which costs nothing and can go up (or down) for ever, and its constraints with it.
+priv fn Trim.loosen(mut w: Trim, j: u64, up: bool) {
+    let col = w.keep(j, true, NONE)
+    w.c.gone[j] = true
+    for e in col.from..col.to {
+        let i = w.idx[e]; let a = w.val[e]
+        let row = w.keep(i, false, j)
+        w.steps.push(.Need { j, a, side: if (a > 0.0) == up { w.row_lo[i] } else { w.row_hi[i] }, up, row })
+        w.drop_row(i)
+    }
+    let start = if up { w.lo[j] } else { w.hi[j] }
+    w.steps.push(.Loose { j, value: if start.is_finite() { start } else { 0.0 } })
+}
+
+/// Lets the only constraint on `j` do without it, where possible.
+priv fn Trim.absorb(mut w: Trim, j: u64) {
+    let at = w.c.start[j]
+    while w.r.gone[w.c.idx[at]] { at += 1 }
+    let i = w.c.idx[at]; let a = w.c.val[at]
+    if a == 0.0 || w.r.live[i] < 2 { return }
+    let cost = w.cost[j]; let lo = w.lo[j]; let hi = w.hi[j]; let low = w.row_lo[i]; let high = w.row_hi[i]
+    let largest = 0.0
+    for k in w.r.start[i]..w.r.start[i] + w.r.used[i] {
+        let o = w.r.idx[k]; let v = w.r.val[k]
+        if !w.c.gone[o] && o != j { largest = std.f64.max(largest, v.abs()) }
+    }
+    // Its value will be what is missing over `a`, so a tiny `a` would blow up errors.
+    if a.abs() < 0.001 * largest { return }
+    if cost != 0.0 {
+        // The cost would go to the other variables, which makes the model harder unless the constraint goes too.
+        // That takes an exact constraint, and limits that never matter.
+        if low != high || !w.no_limit(j, true) || !w.no_limit(j, false) { return }
+        lo = std.f64.NEG_INFINITY; hi = std.f64.INFINITY
+    }
+    let row = w.keep(i, false, j)
+    w.steps.push(.Slack { i, j, a, lo, hi, row_lo: low, row_hi: high, cost, row })
+    if cost != 0.0 {
+        let by = cost / a
+        for e in row.from..row.to { let k = w.idx[e]; w.cost[k] = w.cost[k] - by * w.val[e]; w.col_again(k) }
+        w.offset += by * low
+    }
+    let (x, y) = if a > 0.0 { (a * lo, a * hi) } else { (a * hi, a * lo) }
+    w.row_lo[i] = low - y; w.row_hi[i] = high - x
+    w.c.gone[j] = true; w.r.live[i] = w.r.live[i] - 1
+    w.row_again(i)
+    for e in row.from..row.to { w.col_again(w.idx[e]) }
+}
+
+/// A number that depends on which entries a line has and on their proportions, but not on their order or scale.
+@overflow(wrap) priv fn Lines.print_of(l: Lines, i: u64, gone: Vec<bool>) -> (u64, f64) {
+    let first = NONE; let by = 0.0
+    for k in l.start[i]..l.start[i] + l.used[i] { let j = l.idx[k]; if j < first && !gone[j] && l.val[k] != 0.0 { first = j; by = l.val[k] } }
+    let sum: u64 = l.live[i]
+    if by == 0.0 { return (0, 0.0) }
+    for k in l.start[i]..l.start[i] + l.used[i] {
+        let j = l.idx[k]
+        if gone[j] || l.val[k] == 0.0 { continue }
+        let x = (j + 1) * 0x9E37_79B9_7F4A_7C15 + std.f32.to_bits((l.val[k] / by).to_f32()).to_u64() * 0xC2B2_AE3D_27D4_EB4F
+        x = (x ^ (x >> 31)) * 0xBF58_476D_1CE4_E5B9
+        sum += x ^ (x >> 29)
+    }
+    (if sum == 0 { 1 } else { sum }, by)
+}
+
+/// Whether line `o` is `scale` times line `i`. `seen` is room to work in, all zero before and after.
+priv fn Lines.same(l: Lines, i: u64, o: u64, scale: f64, gone: Vec<bool>, mut seen: Vec<f64>) -> bool {
+    for k in l.start[i]..l.start[i] + l.used[i] { if !gone[l.idx[k]] { seen[l.idx[k]] = l.val[k] } }
+    let same = l.live[i] == l.live[o]
+    for k in l.start[o]..l.start[o] + l.used[o] {
+        let j = l.idx[k]
+        if !gone[j] && !((seen[j] * scale - l.val[k]).abs() <= 0.000000000001 * l.val[k].abs()) { same = false; break }
+    }
+    for k in l.start[i]..l.start[i] + l.used[i] { seen[l.idx[k]] = 0.0 }
+    same
+}
+
+/// Finds pairs of proportional lines, and calls `each` with both and the second's scale. A line taken by `each`
+/// should be marked as gone.
+priv fn Lines.twins(l: Lines, gone: Vec<bool>, others: u64) -> Vec<(u64, u64, f64)> {
+    let count = l.used.len(); let size: u64 = 16
+    while size < count * 2 { size *= 2 }
+    let table: Vec<u64> = Vec.filled(size, NONE); let prints: Vec<u64> = Vec.filled(count, 0u64); let by: Vec<f64> = Vec.filled(count, 0.0)
+    let seen: Vec<f64> = Vec.filled(others, 0.0); let found: Vec<(u64, u64, f64)> = []
+    for i in 0..count {
+        if l.gone[i] || l.live[i] == 0 { continue }
+        let (print, first) = l.print_of(i, gone)
+        if print == 0 { continue }
+        prints[i] = print; by[i] = first
+        let at = print % size
+        while table[at] != NONE && prints[table[at]] != print { at = (at + 1) % size }
+        if table[at] == NONE { table[at] = i } else {
+            let first_one = table[at]; let scale = first / by[first_one]
+            if l.same(first_one, i, scale, gone, mut seen) { found.push((first_one, i, scale)) }
+        }
+    }
+    found
+}
+
+/// Takes out constraints that are multiples of others.
+priv fn Trim.match_rows(mut w: Trim) {
+    for (i, o, scale) in w.r.twins(w.c.gone, w.c.used.len()) {
+        if scale.abs() > 1000.0 || scale.abs() < 0.001 { continue }
+        let (low, high) = if scale > 0.0 { (w.row_lo[o] / scale, w.row_hi[o] / scale) } else { (w.row_hi[o] / scale, w.row_lo[o] / scale) }
+        let by_low = low > w.row_lo[i]; let by_high = high < w.row_hi[i]
+        let new_low = if by_low { low } else { w.row_lo[i] }; let new_high = if by_high { high } else { w.row_hi[i] }
+        if new_low > new_high {
+            if new_low - new_high > 0.000000001 * (1.0 + new_low.abs()) { continue }
+            if by_low { new_low = new_high } else { new_high = new_low }
+        }
+        w.row_lo[i] = new_low; w.row_hi[i] = new_high
+        w.steps.push(.SameRow { i, o, scale, low: by_low, high: by_high })
+        w.drop_row(o); w.row_again(i)
+    }
+}
+
+/// Merges variables that are multiples of others, or settles the worse of the two.
+priv fn Trim.match_cols(mut w: Trim) {
+    let inf = std.f64.INFINITY
+    for (j, k, scale) in w.c.twins(w.r.gone, w.r.used.len()) {
+        if w.c.gone[j] || w.c.gone[k] || scale.abs() > 1000.0 || scale.abs() < 0.001 { continue }
+        let more = w.cost[k] - scale * w.cost[j]
+        if more.abs() <= 0.000000000001 * (w.cost[k].abs() + (scale * w.cost[j]).abs()) {
+            w.steps.push(.SameCol { j, k, scale, lo: w.lo[j], hi: w.hi[j], k_lo: w.lo[k], k_hi: w.hi[k] })
+            let (x, y) = if scale > 0.0 { (scale * w.lo[k], scale * w.hi[k]) } else { (scale * w.hi[k], scale * w.lo[k]) }
+            w.lo[j] = w.lo[j] + x; w.hi[j] = w.hi[j] + y
+            let (x, y) = if scale > 0.0 { (scale * w.low_known[k], scale * w.high_known[k]) } else { (scale * w.high_known[k], scale * w.low_known[k]) }
+            w.low_known[j] = w.low_known[j] + x; w.high_known[j] = w.high_known[j] + y
+            w.c.gone[k] = true
+            for e in w.c.start[k]..w.c.start[k] + w.c.used[k] { let i = w.c.idx[e]; if !w.r.gone[i] { w.r.live[i] = w.r.live[i] - 1; w.row_again(i) } }
+            w.col_again(j)
+            continue
+        }
+        // Moving from one to the other pays, so the worse one goes to its limit if the better one has none.
+        let dear = more > 0.0
+        if (if (scale > 0.0) == dear { w.hi[j] == inf } else { w.lo[j] == -inf }) {
+            let to = if dear { w.lo[k] } else { w.hi[k] }
+            if to.is_finite() { w.settle(k, to) } else { w.bad = true; return }
+        } else if (if dear { w.lo[k] == -inf } else { w.hi[k] == inf }) {
+            let to = if (scale > 0.0) == dear { w.hi[j] } else { w.lo[j] }
+            if to.is_finite() { w.settle(j, to) } else { w.bad = true; return }
+        }
+    }
+}
+
+/// Works out what the prices can be, and settles variables that no possible prices would make worth moving.
+priv fn Trim.weigh(mut w: Trim) {
+    let rows = w.r.used.len(); let n = w.c.used.len(); let inf = std.f64.INFINITY
+    let least = Vec.from_fn<f64>(rows) { i => if w.row_hi[i] < inf { -inf } else { 0.0 } }
+    let most = Vec.from_fn<f64>(rows) { i => if w.row_lo[i] > -inf { inf } else { 0.0 } }
+    for _ in 0..12u64 {
+        let changed = false
+        for j in 0..n {
+            // A variable without a high limit can't have a reduced cost below 0; without a low one, above 0.
+            if w.c.gone[j] || (w.hi[j] < inf && w.lo[j] > -inf) { continue }
+            let (x, y, x_open, y_open) = w.pull(j, least, most)
+            if x_open > 1 && y_open > 1 { continue }
+            for k in w.c.start[j]..w.c.start[j] + w.c.used[j] {
+                let i = w.c.idx[k]; let a = w.c.val[k]
+                if w.r.gone[i] || a == 0.0 { continue }
+                let (p, q) = if a > 0.0 { (a * least[i], a * most[i]) } else { (a * most[i], a * least[i]) }
+                if w.hi[j] == inf && (x_open == 0 || (x_open == 1 && p == -inf)) {
+                    // The rest come to at least this, so this one can't come to more than what they leave.
+                    let room = (w.cost[j] - if p == -inf { x } else { x - p }) / a
+                    if a > 0.0 { if room < most[i] - 0.000001 * (1.0 + room.abs()) { most[i] = room; changed = true } }
+                    else if room > least[i] + 0.000001 * (1.0 + room.abs()) { least[i] = room; changed = true }
+                    if least[i] > most[i] { if least[i] > most[i] + 0.00001 * (1.0 + most[i].abs()) { w.bad = true; return }; least[i] = most[i] }
+                }
+                if w.lo[j] == -inf && (y_open == 0 || (y_open == 1 && q == inf)) {
+                    let room = (w.cost[j] - if q == inf { y } else { y - q }) / a
+                    if a > 0.0 { if room > least[i] + 0.000001 * (1.0 + room.abs()) { least[i] = room; changed = true } }
+                    else if room < most[i] - 0.000001 * (1.0 + room.abs()) { most[i] = room; changed = true }
+                    if least[i] > most[i] { if least[i] > most[i] + 0.00001 * (1.0 + most[i].abs()) { w.bad = true; return }; most[i] = least[i] }
+                }
+            }
+        }
+        if !changed { break }
+    }
+    for j in 0..n {
+        if w.c.gone[j] { continue }
+        let (x, y, x_open, y_open) = w.pull(j, least, most); let c = w.cost[j]; let slack = 0.0000001 * (1.0 + c.abs())
+        if y_open == 0 && c - y > slack { if w.lo[j].is_finite() { w.settle(j, w.lo[j]) } else { w.bad = true; return } }
+        else if x_open == 0 && c - x < -slack { if w.hi[j].is_finite() { w.settle(j, w.hi[j]) } else { w.bad = true; return } }
+    }
+    // A constraint with a price is met exactly.
+    for i in 0..rows {
+        if w.r.gone[i] || w.row_lo[i] == w.row_hi[i] { continue }
+        if least[i] > 0.0000001 && w.row_lo[i].is_finite() { w.row_hi[i] = w.row_lo[i]; w.row_again(i) }
+        else if most[i] < -0.0000001 && w.row_hi[i].is_finite() { w.row_lo[i] = w.row_hi[i]; w.row_again(i) }
+    }
+}
+
+/// The least and most that prices within these limits can add up to for `j`, apart from how many have no limit.
+priv fn Trim.pull(w: Trim, j: u64, least: Vec<f64>, most: Vec<f64>) -> (f64, f64, u64, u64) {
+    let x = 0.0; let y = 0.0; let x_open: u64 = 0; let y_open: u64 = 0
+    for k in w.c.start[j]..w.c.start[j] + w.c.used[j] {
+        let i = w.c.idx[k]; let a = w.c.val[k]
+        if w.r.gone[i] || a == 0.0 { continue }
+        let (p, q) = if a > 0.0 { (a * least[i], a * most[i]) } else { (a * most[i], a * least[i]) }
+        if p == std.f64.NEG_INFINITY { x_open += 1 } else { x += p }
+        if q == std.f64.INFINITY { y_open += 1 } else { y += q }
+    }
+    (x, y, x_open, y_open)
+}
+
+/// The answer for the model this was trimmed from, given one for the smaller model. Its error is still the latter's.
+pub fn Trimmed.restored(t: Trimmed, r: Relaxed) -> Relaxed {
+    let x: Vec<f64> = Vec.filled(t.col_count, 0.0); let y: Vec<f64> = Vec.filled(t.row_count, 0.0)
+    // Reduced costs, for variables that are back.
+    let d: Vec<f64> = Vec.filled(t.col_count, 0.0)
+    for q in 0..t.cols.len() { x[t.cols[q]] = r.values[q]; d[t.cols[q]] = if t.model.maximize { -t.model.cost[q] } else { t.model.cost[q] } }
+    for q in 0..t.rows.len() {
+        let price = r.prices[q]
+        y[t.rows[q]] = price
+        for k in t.model.rows.start[q]..t.model.rows.start[q + 1] { let j = t.cols[t.model.rows.idx[k]]; d[j] = d[j] - price * t.model.rows.val[k] }
+    }
+    for q in 0..t.steps.len() {
+        match t.steps[t.steps.len() - 1 - q] {
+            .Settled { j, value, cost, col } => { x[j] = value; d[j] = cost - t.total(col, y) }
+            .Limit { i, j, a, low, high } => { if (low && d[j] > 0.0) || (high && d[j] < 0.0) { y[i] = d[j] / a; d[j] = 0.0 } }
+            .Forced { i, high, row } => {
+                // The smallest price at which none of its variables would rather move.
+                let price = 0.0
+                for k in row.from..row.to { let p = d[t.idx[k]] / t.val[k]; price = if high { std.f64.min(price, p) } else { std.f64.max(price, p) } }
+                y[i] = price
+                if price != 0.0 { for k in row.from..row.to { d[t.idx[k]] = d[t.idx[k]] - price * t.val[k] } }
+            }
+            .Tied { i, j, k, a, b, side, cost, low, high, col } => {
+                x[j] = (side - b * x[k]) / a
+                let price = (cost - t.total(col, y)) / a
+                d[j] = 0.0
+                // If it was j's limit that stopped k, j has the reduced cost.
+                if (low && d[k] > 0.0) || (high && d[k] < 0.0) { price += d[k] / b; d[j] = -a * d[k] / b; d[k] = 0.0 }
+                y[i] = price
+            }
+            .Slack { i, j, a, lo, hi, row_lo, row_hi, cost, row } => {
+                let rest = t.total(row, x)
+                let (least, most) = if a > 0.0 { ((row_lo - rest) / a, (row_hi - rest) / a) } else { ((row_hi - rest) / a, (row_lo - rest) / a) }
+                // Wherever it can be within its limits, and the constraint's sides if possible.
+                let v = if least.is_finite() { least } else if most.is_finite() { most } else { 0.0 }
+                x[j] = std.f64.max(lo, std.f64.min(hi, v))
+                y[i] = y[i] + cost / a
+                d[j] = cost - a * y[i]
+            }
+            .Loose { j, value } => { x[j] = value; d[j] = 0.0 }
+            .Need { j, a, side, up, row } => { if side.is_finite() { let v = (side - t.total(row, x)) / a; x[j] = if up { std.f64.max(x[j], v) } else { std.f64.min(x[j], v) } } }
+            .SameRow { i, o, scale, low, high } => { if (low && y[i] > 0.0) || (high && y[i] < 0.0) { y[o] = y[i] / scale; y[i] = 0.0 } }
+            .SameCol { j, k, scale, lo, hi, k_lo, k_hi } => {
+                let both = x[j]
+                let start = if lo.is_finite() { lo } else if hi.is_finite() { hi } else { 0.0 }
+                x[k] = std.f64.max(k_lo, std.f64.min(k_hi, (both - start) / scale))
+                x[j] = both - scale * x[k]
+                d[k] = scale * d[j]
+            }
+        }
+    }
+    Relaxed { solved: r.solved, values: x, prices: y, objective: r.objective, bound: r.bound, iterations: r.iterations, error: r.error }
+}
+
+/// The span's entries times what `by` holds for each.
+priv fn Trimmed.total(t: Trimmed, s: Span, by: Vec<f64>) -> f64 {
+    let sum = 0.0
+    for k in s.from..s.to { sum += t.val[k] * by[t.idx[k]] }
+    sum
 }

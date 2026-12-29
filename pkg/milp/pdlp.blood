@@ -168,10 +168,9 @@ priv fn bound_of(j: u64, across: Rows, cost: f64, lo: f64, hi: f64, row_lo: Vec<
 /// Solves the model without its whole-number rules. Meant for models too large for `solve`.
 pub fn Model.relax(m: Model, opt: RelaxOptions) -> Relaxed needs { std.tasks.Tasks } {
     let from = std.perf.now_ns()
-    if m.simpler() is .Some(t) { return t.restored(m, t.model.relax(t.options(m, opt, from)), opt) }
-    let cores = Cores.new()
-    let run = m.begin_relax(opt, false)
-    while run.next(m) is .Some(act) { cores.act(run.scaled, mut run.report, act) }
+    let s = m.simplified(); let cores = Cores.new()
+    let run = m.begin_relax(s, opt.after(from), false)
+    while run.next(m, s) is .Some(act) { cores.act(run.scaled, mut run.report, act) }
     run.result.clone()
 }
 
@@ -192,6 +191,10 @@ pub struct Run {
     priv left: Vec<f64>, priv right: Vec<f64>
     priv lo_known: Vec<f64>, priv hi_known: Vec<f64>
     priv true_cost: f64, priv true_rhs: f64
+    /// The same for the model before it was simplified, and how much of its objective is settled already.
+    priv first_cost: f64, priv first_rhs: f64, priv moved: f64
+    /// The error at which to try the answer on the first model.
+    priv target: f64
     /// Step size, and how it leans towards prices.
     priv step: f64, priv weight: f64
     /// The point reached in earlier rounds. Each round solves for what is still missing, magnified.
@@ -200,6 +203,10 @@ pub struct Run {
     priv up_x: f64, priv up_y: f64, priv base_x: f64, priv base_y: f64
     /// The latest relative error, and the lowest so far with the weight that gave it.
     priv error: f64, priv best_error: f64, priv best_weight: f64
+    /// Shifts the weight aimed for, when a run has stalled at the one its steps suggest. See [[Run.tilted]].
+    priv tilt: f64, priv turn: u64, priv turned: u64, priv turn_from: f64, priv turn_best: f64
+    /// Constraint, variable and entry of the variables in one constraint only, by constraint.
+    priv alone: Vec<(u64, u64, f64)>
     priv round: u64, priv total: u64, priv since: u64
     priv k: u64, priv count: u64
     priv first: f64, priv previous: f64, priv entry: f64, priv lowest: f64
@@ -215,9 +222,14 @@ pub struct Run {
 /// What was asked for last.
 @derive(Copy, Eq) priv enum Stage { Begin, Loaded, Stepped, Read, Restarted, Over }
 
-/// Prepares a relaxation. `rough` is for engines that work in 32 bits: it adds rounds that solve for the
+/// Prepares a relaxation of `m` by way of `s`, its [[Model.simplified]]. `rough` is for engines that work in 32 bits: it adds rounds that solve for the
 /// remaining error, and checks progress less often.
-pub fn Model.begin_relax(m: Model, opt: RelaxOptions, rough: bool) -> Run needs { std.tasks.Tasks } {
+pub fn Model.begin_relax(m: Model, s: Simplified, opt: RelaxOptions, rough: bool) -> Run needs { std.tasks.Tasks } {
+    s.model.prepared(m, opt, rough)
+}
+
+/// Prepares a relaxation of `m`, which stands for the model `first`.
+fn Model.prepared(m: Model, first: Model, opt: RelaxOptions, rough: bool) -> Run needs { std.tasks.Tasks } {
     let n = m.lo.len(); let rows = m.rows.len()
     let deadline = if opt.time_ms == 0 { 0u64 } else { std.perf.now_ns() + opt.time_ms * 1_000_000 }
     let cost = m.cost.map { c => if m.maximize { -c } else { c } }
@@ -252,6 +264,9 @@ pub fn Model.begin_relax(m: Model, opt: RelaxOptions, rough: bool) -> Run needs 
         }
     }
 
+    let alone: Vec<(u64, u64, f64)> = []
+    for i in 0..rows { for k in m.rows.start[i]..m.rows.start[i + 1] { let j = m.rows.idx[k]; if across.start[j + 1] - across.start[j] == 1 { alone.push((i, j, m.rows.val[k])) } } }
+
     // The matrix's largest singular value, by power iteration.
     let v = Vec.from_fn<f64>(n) { j => 1.0 + (j * 7919 % 1000).to_f64() / 1000.0 }
     let norm = 1.0; let size = length(v)
@@ -264,22 +279,28 @@ pub fn Model.begin_relax(m: Model, opt: RelaxOptions, rough: bool) -> Run needs 
     }
 
     Run {
+        first_cost: length(first.cost), first_rhs: length(Vec.from_fn<f64>(first.row_lo.len()) { i => widest(first.row_lo[i], first.row_hi[i]) })
+        moved: if m.maximize { first.offset - m.offset } else { m.offset - first.offset }, target: opt.tolerance
         true_cost: length(cost), true_rhs: length(Vec.from_fn<f64>(rows) { i => widest(m.row_lo[i], m.row_hi[i]) })
         scaled: Scaled { a, t, by_row, by_col, cost: [], lo: [], hi: [], row_lo: [], row_hi: [], base: [] }
         report: Report { dx: 0.0, dy: 0.0, cross: 0.0, next_x: Vec.filled(n, 0.0), next_y: Vec.filled(rows, 0.0) }
         result: Relaxed { solved: false, values: [], prices: [], objective: std.f64.INFINITY, bound: std.f64.NEG_INFINITY, iterations: 0, error: std.f64.INFINITY }
+        alone
         opt, rough, deadline, at: .Begin, cost, across, left, right, lo_known, hi_known
         // Power iteration comes from below, so leave some room.
         step: 0.99 / (norm * 1.01), weight: 1.0
         done_x: Vec.from_fn<f64>(n) { j => std.f64.min(std.f64.max(0.0, m.lo[j]), m.hi[j]) }, done_y: Vec.filled(rows, 0.0)
         up_x: 1.0, up_y: 1.0, base_x: 1.0, base_y: 1.0, error: 0.0, best_error: std.f64.INFINITY, best_weight: 1.0
+        tilt: 1.0, turn: 0, turned: 0, turn_from: std.f64.INFINITY, turn_best: std.f64.INFINITY
         round: 0, total: 0, since: 0, k: 0, count: 0
         first: 0.0, previous: 0.0, entry: 0.0, lowest: 0.0, gained: 0, begun: 0, col_size: if rough { squares(across) } else { [] }, row_size: if rough { squares(m.rows) } else { [] }, restart: false, late: false
     }
 }
 
-/// What to do next, or `None` when finished. `m` is the model the run began with.
-pub fn Run.next(mut r: Run, m: Model) -> Option<Act> needs { std.tasks.Tasks } {
+/// What to do next, or `None` when finished. `first` and `s` are what the run began with.
+pub fn Run.next(mut r: Run, first: Model, s: Simplified) -> Option<Act> needs { std.tasks.Tasks } { r.step_on(first, s, s.model) }
+
+priv fn Run.step_on(mut r: Run, first: Model, s: Simplified, m: Model) -> Option<Act> needs { std.tasks.Tasks } {
     match r.at {
         .Begin => return .Some(r.load(m)),
         .Loaded => {},
@@ -293,6 +314,9 @@ pub fn Run.next(mut r: Run, m: Model) -> Option<Act> needs { std.tasks.Tasks } {
             r.restart = false
             if r.k == 0 { r.first = moved } else { r.restart = moved <= 0.2 * r.first || (moved <= 0.5 * r.first && moved > r.previous) || r.k.to_f64() >= 0.36 * r.total.to_f64() }
             r.previous = moved
+            // Power iteration can stop well short of the largest singular value. Then steps are too long, and may
+            // go round in circles. A step that proves it shows here. Scaling by sums keeps that value to 1 at most.
+            if r.step > SAFE_STEP && r.step * p.cross.abs() > 1.00001 * (p.dx * p.dy).sqrt() { r.step = SAFE_STEP; r.restart = true }
             // The exact check is slow next to a GPU's steps, so do it less often there, and less still in a long run.
             r.late = r.deadline != 0 && std.perf.now_ns() > r.deadline
             if (r.count > 1 && r.since >= if r.rough { std.num.max(512, r.total / 32) } else { CHECK_EVERY }) || r.late || r.total >= r.opt.iterations {
@@ -302,8 +326,8 @@ pub fn Run.next(mut r: Run, m: Model) -> Option<Act> needs { std.tasks.Tasks } {
             }
         },
         .Read => {
-            let again = r.check(m)
-            if r.at == .Over { r.finish(m); return .None }
+            let again = r.check(first, s, m)
+            if r.at == .Over { r.finish(first, s, m); return .None }
             if again { return .Some(r.load(m)) }
         },
         .Restarted => {
@@ -312,7 +336,7 @@ pub fn Run.next(mut r: Run, m: Model) -> Option<Act> needs { std.tasks.Tasks } {
                 // Aim for steps as long in prices as in variables, but go back towards the best weight so far
                 // the further the error has grown since.
                 let trust = std.f64.exp(-0.05 * std.num.clamp(r.error / r.best_error, 1.0, 1000.0))
-                let even = std.f64.ln(r.weight) - std.f64.ln(r.lean() * dx / dy)
+                let even = std.f64.ln(r.weight) - std.f64.ln(r.lean() * dx / dy) + std.f64.ln(r.tilt)
                 r.weight = std.num.clamp(std.f64.exp(trust * even + (1.0 - trust) * std.f64.ln(r.best_weight)), 0.00001, 100000.0)
             }
             r.k = 0
@@ -360,7 +384,7 @@ priv fn Run.load(mut r: Run, m: Model) -> Act needs { std.tasks.Tasks } {
 }
 
 /// Measures the engine's point against the model itself, in 64 bits. `true`: start another round.
-priv fn Run.check(mut r: Run, m: Model) -> bool needs { std.tasks.Tasks } {
+priv fn Run.check(mut r: Run, first: Model, s: Simplified, m: Model) -> bool needs { std.tasks.Tasks } {
     let n = r.cost.len(); let rows = m.rows.len()
     let next_x = r.report.next_x; let next_y = r.report.next_y
     let x = Vec.from_fn<f64>(n) { j => std.f64.min(std.f64.max(r.done_x[j] + next_x[j] * r.right[j] / r.up_x, m.lo[j]), m.hi[j]) }
@@ -369,24 +393,30 @@ priv fn Run.check(mut r: Run, m: Model) -> bool needs { std.tasks.Tasks } {
         // Rounding may leave a trace of a price that points at a missing side.
         if (sum > 0.0 && !m.row_lo[i].is_finite()) || (sum < 0.0 && !m.row_hi[i].is_finite()) { 0.0 } else { sum }
     }
-    let off = 0.0; let dual = 0.0; let primal = 0.0; let wrong = 0.0
+    let off = 0.0; let dual = 0.0; let primal = 0.0; let wrong = 0.0; let far = 0.0; let near_dual = 0.0
     let at = times(m.rows, x); let pull = times(r.across, y)
+    r.mend(m, x, mut y, mut pull)
     for i in 0..rows {
         let miss = std.f64.max(std.f64.max(m.row_lo[i] - at[i], at[i] - m.row_hi[i]), 0.0)
         off += miss * miss
-        dual += if y[i] > 0.0 { y[i] * m.row_lo[i] } else if y[i] < 0.0 { y[i] * m.row_hi[i] } else { 0.0 }
+        let part = if y[i] > 0.0 { y[i] * m.row_lo[i] } else if y[i] < 0.0 { y[i] * m.row_hi[i] } else { 0.0 }
+        dual += part; near_dual += part
     }
     for j in 0..n {
         primal += r.cost[j] * x[j]
         let d = r.cost[j] - pull[j]
         let end = if d > 0.0 { m.lo[j] } else { m.hi[j] }
         if end.is_finite() { dual += d * end } else { wrong += d * d }
+        // For steering only: a limit far away makes much of a trace of a price.
+        if end.is_finite() && (x[j] - end).abs() <= x[j].abs() { near_dual += d * end } else if x[j] != end { far += d * d }
     }
-    let gap = (primal - dual).abs() / (1.0 + primal.abs() + dual.abs())
+    // Errors count by the sizes in the first model.
+    let gap = (primal - dual).abs() / (1.0 + (primal + r.moved).abs() + (dual + r.moved).abs())
     let off_x = off.sqrt() / (1.0 + r.true_rhs); let off_y = wrong.sqrt() / (1.0 + r.true_cost)
-    let error = std.f64.max(gap, std.f64.max(off_x, off_y))
+    let error = std.f64.max(gap, std.f64.max(off.sqrt() / (1.0 + r.first_rhs), wrong.sqrt() / (1.0 + r.first_cost)))
     r.error = error
     if error < r.best_error { r.best_error = error; r.best_weight = r.weight }
+    r.tilted(std.f64.max((primal - near_dual).abs() / (1.0 + (primal + r.moved).abs() + (near_dual + r.moved).abs()), std.f64.max(off.sqrt() / (1.0 + r.first_rhs), far.sqrt() / (1.0 + r.first_cost))))
     // An engine that ran out of range can't recover: keep the best point so far.
     let last = !error.is_finite() || r.late || r.total >= r.opt.iterations
     if r.entry == std.f64.INFINITY { r.entry = error }
@@ -397,7 +427,13 @@ priv fn Run.check(mut r: Run, m: Model) -> bool needs { std.tasks.Tasks } {
         if error <= r.result.error { r.result.values = x.clone(); r.result.prices = y.clone(); r.result.objective = primal; r.result.error = error }
     }
     r.result.iterations = r.total
-    if error <= r.opt.tolerance { r.result.solved = true }
+    if error <= r.target && !s.changed() { r.result.solved = true } else if error <= r.target {
+        // Going back can make errors larger. If they are too large, go on.
+        let back = s.restored(Relaxed { solved: true, values: x.clone(), prices: y.clone(), objective: primal, bound: 0.0, iterations: 0, error })
+        let real = first.accuracy(back.values, back.prices).worst()
+        if real <= r.opt.tolerance { r.result.solved = true; r.result.values = x.clone(); r.result.prices = y.clone(); r.result.objective = primal; r.result.error = error }
+        else { r.target = std.f64.min(r.target, error) * std.num.clamp(0.7 * r.opt.tolerance / real, 0.1, 0.7) }
+    }
     if r.result.solved || last { r.at = .Over; return false }
     // In 32 bits a round can only gain a few digits: then magnify what is left.
     let stuck = r.lowest < 0.01 && ((r.lowest < 0.02 * r.entry && r.lowest < 0.0001) || r.total - r.gained > std.num.max(8192, r.total / 3))
@@ -411,6 +447,65 @@ priv fn Run.check(mut r: Run, m: Model) -> bool needs { std.tasks.Tasks } {
     false
 }
 
+/// Moves prices just past the cost of a variable that is in no other constraint back to it, where that raises
+/// the bound. Such a variable often has an enormous limit that stands for none, by which the bound would multiply
+/// the last trace of a price.
+fn Run.mend(r: Run, m: Model, x: Vec<f64>, mut y: Vec<f64>, mut pull: Vec<f64>) {
+    let at: u64 = 0
+    while at < r.alone.len() {
+        let i = r.alone[at].0; let least = std.f64.NEG_INFINITY; let most = std.f64.INFINITY
+        while at < r.alone.len() && r.alone[at].0 == i {
+            let (_, j, a) = r.alone[at]; at += 1
+            let d = r.cost[j] - pull[j]; let end = if d > 0.0 { m.lo[j] } else { m.hi[j] }
+            if d == 0.0 || !end.is_finite() || (x[j] - end).abs() <= x[j].abs() { continue }
+            if (a > 0.0) == (d > 0.0) { least = std.f64.max(least, r.cost[j] / a) } else { most = std.f64.min(most, r.cost[j] / a) }
+        }
+        let new = std.f64.min(std.f64.max(y[i], least), most); let by = new - y[i]
+        if by == 0.0 || (new > 0.0 && !m.row_lo[i].is_finite()) || (new < 0.0 && !m.row_hi[i].is_finite()) { continue }
+        let gain = worth(new, m.row_lo[i], m.row_hi[i]) - worth(y[i], m.row_lo[i], m.row_hi[i])
+        let fits = for k in m.rows.start[i]..m.rows.start[i + 1] {
+            let j = m.rows.idx[k]; let d = r.cost[j] - pull[j]; let less = d - m.rows.val[k] * by
+            let was = if d > 0.0 { m.lo[j] } else { m.hi[j] }; let end = if less > 0.0 { m.lo[j] } else { m.hi[j] }
+            if less != 0.0 && !end.is_finite() && less.abs() > std.f64.max(d.abs(), TRACE * (1.0 + r.cost[j].abs())) { break false }
+            if end.is_finite() && less != 0.0 { gain += less * end }
+            if was.is_finite() && d != 0.0 { gain -= d * was }
+        } else { true }
+        if !fits || !(gain > 0.0) { continue }
+        y[i] = new
+        for k in m.rows.start[i]..m.rows.start[i + 1] { pull[m.rows.idx[k]] = pull[m.rows.idx[k]] + m.rows.val[k] * by }
+        // Exactly, not to within rounding.
+        for k in m.rows.start[i]..m.rows.start[i + 1] { let j = m.rows.idx[k]; if r.across.start[j + 1] - r.across.start[j] == 1 { pull[j] = m.rows.val[k] * new; if (pull[j] - r.cost[j]).abs() <= 0.000000000000001 * r.cost[j].abs() { pull[j] = r.cost[j] } } }
+    }
+}
+
+/// What a price adds to the bound, given its constraint's sides.
+priv fn worth(price: f64, low: f64, high: f64) -> f64 { if price > 0.0 { price * low } else if price < 0.0 { price * high } else { 0.0 } }
+
+/// A step that is never too long for a matrix scaled by its sums.
+priv const SAFE_STEP: f64 = 0.99
+
+/// How wrong [[Run.mend]] may leave the price of a variable without a limit.
+priv const TRACE: f64 = 0.00000001
+
+/// Aims for another weight when `error` has hardly fallen for a while, and stays with one that helps.
+priv fn Run.tilted(mut r: Run, error: f64) {
+    if r.turn_from == std.f64.INFINITY { r.turn_from = error }
+    r.turn_best = std.f64.min(r.turn_best, error)
+    if r.turn_best < 0.9 * r.turn_from { r.turned = r.total; r.turn_from = r.turn_best; return }
+    if r.total - r.turned <= std.num.max(PATIENCE, r.total / PART) { return }
+    r.turn += 1
+    r.tilt = TILTS[r.turn % TILTS.len()]
+    r.best_error = std.f64.INFINITY; r.best_weight = r.weight * r.tilt
+    r.weight = std.num.clamp(r.weight * r.tilt, 0.00001, 100000.0)
+    r.turned = r.total; r.turn_from = error; r.turn_best = error; r.restart = true
+}
+
+/// Weights to try in turn, as multiples of the one the steps suggest.
+priv const TILTS: Vec<f64> = [1.0f64, 0.2, 5.0, 0.04, 25.0]
+/// Steps without progress before trying the next: at least this many, and this part of all.
+priv const PATIENCE: u64 = 65536
+priv const PART: u64 = 2
+
 /// Whether an error left in the constraints or the prices is about what rounding alone makes of numbers this
 /// size in 32 bits, so that more steps can't lessen it. Large values with sides of 0 do that early on.
 priv fn Run.blurred(r: Run, off_x: f64, off_y: f64) -> bool {
@@ -420,19 +515,25 @@ priv fn Run.blurred(r: Run, off_x: f64, off_y: f64) -> bool {
     for j in 0..r.col_size.len() { let v = r.report.next_x[j] * r.right[j] / r.up_x; x += r.col_size[j] * v * v }
     for i in 0..r.row_size.len() { let v = r.report.next_y[i] * r.left[i] / r.up_y; y += r.row_size[i] * v * v }
     let least_x = BLUR * x.sqrt() / (1.0 + r.true_rhs); let least_y = BLUR * y.sqrt() / (1.0 + r.true_cost)
-    (off_x > r.opt.tolerance && off_x < least_x) || (off_y > r.opt.tolerance && off_y < least_y)
+    let enough_x = r.target * (1.0 + r.first_rhs) / (1.0 + r.true_rhs); let enough_y = r.target * (1.0 + r.first_cost) / (1.0 + r.true_cost)
+    (off_x > enough_x && off_x < least_x) || (off_y > enough_y && off_y < least_y)
 }
 
 /// The squared length of each row.
 priv fn squares(r: Rows) -> Vec<f64> { Vec.from_fn<f64>(r.len()) { i => let sum = 0.0; for k in r.start[i]..r.start[i + 1] { sum += r.val[k] * r.val[k] }; sum } }
 
-/// Puts the outcome in the model's own sense.
-priv fn Run.finish(mut r: Run, m: Model) {
+/// Turns the outcome into one for the first model, in that model's own sense.
+priv fn Run.finish(mut r: Run, first: Model, s: Simplified, m: Model) needs { std.tasks.Tasks } {
     // Stopped before any check: the point it started from.
     if r.result.values.len() == 0 { r.result.values = r.done_x.clone(); r.result.prices = r.done_y.clone() }
     let sign = if m.maximize { -1.0 } else { 1.0 }
     r.result.objective = sign * r.result.objective + m.offset
     r.result.bound = sign * r.result.bound + m.offset
+    if s.changed() {
+        r.result = s.restored(r.result)
+        r.result.error = first.accuracy(r.result.values, r.result.prices).worst()
+        r.result.solved = r.result.error <= r.opt.tolerance
+    }
 }
 
 /// How many of `n` items each worker should take at a time, given how much `work` they are in all.

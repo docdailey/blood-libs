@@ -124,44 +124,33 @@ pub fn Thinned.restored(t: Thinned, r: Relaxed) -> Relaxed {
     Relaxed { solved: r.solved, values: r.values.clone(), prices, objective: r.objective, bound: r.bound, iterations: r.iterations, error: r.error }
 }
 
-/// A model that is easier to relax, and the way back. See [[Model.simpler]].
-pub struct Simpler {
-    /// The easier model.
+/// A model made easier to relax, and the way back. See [[Model.simplified]].
+pub struct Simplified {
+    /// The easier model. The same as the first if nothing helped.
     pub model: Model
-    priv how: How
+    /// What was done, in order.
+    priv ways: Vec<Way>
 }
 
-priv enum How { Trimmed(Trimmed), Thinned(Thinned) }
+priv enum Way { Trimmed(Trimmed), Thinned(Thinned) }
 
-/// The model after one round of [[Model.trimmed]] or [[Model.thinned]], or `None` if neither helps. Relax that
-/// instead, which may simplify it further, then call [[Simpler.restored]].
-pub fn Model.simpler(m: Model) -> Option<Simpler> needs { std.tasks.Tasks } {
-    if m.trimmed() is .Some(t) { return .Some(Simpler { model: t.model.clone(), how: .Trimmed(t.clone()) }) }
-    if m.thinned() is .Some(t) { return .Some(Simpler { model: t.model.clone(), how: .Thinned(t.clone()) }) }
-    .None
+/// The model after [[Model.trimmed]] and [[Model.thinned]], for as long as each lets the other do more.
+pub fn Model.simplified(m: Model) -> Simplified needs { std.tasks.Tasks } {
+    let model = m.clone(); let ways: Vec<Way> = []
+    for _ in 0..4u64 {
+        if model.trimmed() is .Some(t) { model = t.model.clone(); ways.push(.Trimmed(t.clone())) }
+        if model.thinned() is .Some(t) { model = t.model.clone(); ways.push(.Thinned(t.clone())) } else { break }
+    }
+    Simplified { model, ways }
 }
 
-/// How to relax the easier model when `m` is to be relaxed with `opt`, given that work began at `from` (by
-/// `std.perf.now_ns`). Errors count for more in `m` if its sides or costs are smaller overall, and can grow on the
-/// way back, most of all from a thinned model. So the easier model has to be solved more closely.
-pub fn Simpler.options(s: Simpler, m: Model, opt: RelaxOptions, from: u64) -> RelaxOptions {
-    let o = opt.after(from); let (sides, costs) = m.sizes(); let (now_sides, now_costs) = s.model.sizes()
-    let share = std.f64.min(1.0, std.f64.min((1.0 + sides) / (1.0 + now_sides), (1.0 + costs) / (1.0 + now_costs)))
-    RelaxOptions { tolerance: o.tolerance * share * match s.how { .Trimmed(_) => 0.9, .Thinned(_) => 0.25 }, time_ms: o.time_ms, iterations: o.iterations }
-}
+/// Whether anything was done to the model.
+pub fn Simplified.changed(s: Simplified) -> bool { s.ways.len() > 0 }
 
-/// The Euclidean lengths of the constraints' sides and of the costs.
-priv fn Model.sizes(m: Model) -> (f64, f64) {
-    let sides = 0.0; let costs = 0.0
-    for i in 0..m.row_lo.len() { let side = widest(m.row_lo[i], m.row_hi[i]); sides += side * side }
-    for c in m.cost { costs += c * c }
-    (sides.sqrt(), costs.sqrt())
-}
-
-/// The answer for `m`, the model this was made from, given one for the easier model. `opt` is what `m` was to be
-/// relaxed with. The errors are measured again on `m`: it counts as solved only if they are within tolerance there.
-pub fn Simpler.restored(s: Simpler, m: Model, r: Relaxed, opt: RelaxOptions) -> Relaxed needs { std.tasks.Tasks } {
-    let back = match s.how { .Trimmed(t) => t.restored(m, r), .Thinned(t) => t.restored(r) }
-    let error = m.accuracy(back.values, back.prices).worst()
-    Relaxed { solved: error <= opt.tolerance, values: back.values.clone(), prices: back.prices.clone(), objective: back.objective, bound: back.bound, iterations: back.iterations, error }
+/// The answer for the first model, given one for the easier model. Its error is still that of the easier one:
+/// [[Model.accuracy]] measures the answer itself.
+pub fn Simplified.restored(s: Simplified, r: Relaxed) -> Relaxed {
+    let back = r.clone()
+    for q in 0..s.ways.len() { back = match s.ways[s.ways.len() - 1 - q] { .Trimmed(t) => t.restored(back), .Thinned(t) => t.restored(back) } }
+    back
 }

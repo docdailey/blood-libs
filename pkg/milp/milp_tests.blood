@@ -392,3 +392,107 @@ test "the large solver answers big models with no whole variables" {
         }
     }
 }
+
+test "steps that are too long are shortened" {
+    // Power iteration comes out low for this one, and steps by its answer go round in circles.
+    let vars: Vec<(f64, f64, f64)> = [
+        (0.0f64, std.f64.INFINITY, 3.0), (std.f64.NEG_INFINITY, 6.0, -4.0), (0.0, std.f64.INFINITY, 6.0), (0.0, 1.0, -4.0),
+        (0.0, std.f64.INFINITY, -9.0), (std.f64.NEG_INFINITY, std.f64.INFINITY, 0.0), (0.0, std.f64.INFINITY, 13.0), (std.f64.NEG_INFINITY, 4.0, 3.0),
+        (0.0, 1.0, -6.0), (-5.0, 0.0, -4.0), (std.f64.NEG_INFINITY, 2.0, 0.0), (0.0, std.f64.INFINITY, 6.0),
+        (0.0, std.f64.INFINITY, 2.0), (0.0, std.f64.INFINITY, 5.0), (std.f64.NEG_INFINITY, 5.0, -2.0), (std.f64.NEG_INFINITY, 2.0, 6.0),
+        (0.0, std.f64.INFINITY, -9.0), (0.0, 9.0, -6.0), (0.0, 3.0, -1.0), (0.0, 3.0, 15.0),
+        (0.0, std.f64.INFINITY, -9.0), (0.0, std.f64.INFINITY, 6.0), (0.0, std.f64.INFINITY, 0.0), (0.0, std.f64.INFINITY, 0.0),
+        (-3.0, 5.0, 4.0), (std.f64.NEG_INFINITY, 7.0, 6.0), (0.0, std.f64.INFINITY, 3.0), (-2.0, std.f64.INFINITY, 1.0),
+        (0.0, 8.0, 17.5), (0.0, 4.0, 3.0), (std.f64.NEG_INFINITY, 5.0, -1.0), (0.0, 1.0, -16.0),
+        (0.0, std.f64.INFINITY, 4.0), (0.0, std.f64.INFINITY, 3.0), (0.0, 6.0, 7.0), (0.0, 3.0, 3.0),
+        (std.f64.NEG_INFINITY, std.f64.INFINITY, 3.0), (0.0, std.f64.INFINITY, 0.0), (0.0, 3.0, 4.0), (0.0, std.f64.INFINITY, 4.0),
+        (0.0, 3.0, -4.0), (0.0, std.f64.INFINITY, 0.0), (0.0, 3.0, 2.0), (0.0, 3.0, -5.0),
+        (0.0, 3.0, -17.0), (0.0, 3.0, 6.0), (0.0, 3.0, -4.0)
+    ]
+    let rows: Vec<(f64, f64, Vec<(u64, f64)>)> = [
+        (std.f64.NEG_INFINITY, -10.0, [(7, -3.0), (13, 1.0), (43, -1.0)]),
+        (-1.0, std.f64.INFINITY, [(6, -2.0), (8, -3.0), (12, 1.0), (14, 1.0), (16, -3.0), (32, 1.0), (42, 1.0), (46, -1.0)]),
+        (std.f64.NEG_INFINITY, 23.0, [(0, 0.5), (5, -1.0), (28, 5.0), (35, 1.0), (38, 0.5)]),
+        (-2.0, -2.0, [(10, -1.0), (17, -1.0), (20, 1.0), (23, 1.0), (29, -2.0), (30, 1.0), (41, 1.0), (44, 2.0)]),
+        (5.0, std.f64.INFINITY, [(4, -3.0), (19, 5.0), (28, 0.5)]),
+        (17.0, 17.0, [(18, 5.0), (25, 0.5), (30, 1.0), (31, 0.5), (36, 2.0), (45, 0.5)]),
+        (1.5, 1.5, [(18, 0.5)]),
+        (13.0, 19.0, [(1, 5.0), (7, 0.5), (17, 0.5), (29, 0.5), (31, -1.0), (33, 0.5)]),
+        (0.0, 0.0, [(17, 1.0)]),
+        (0.0, std.f64.INFINITY, [(3, -2.0), (39, 2.0)]),
+        (-16.0, -16.0, [(0, -1.0), (2, -2.0), (11, -2.0), (15, -3.0), (16, 1.0), (25, -3.0), (31, 5.0), (36, -1.0), (38, -1.0), (45, -3.0)]),
+        (42.0, 44.0, [(6, 5.0), (7, 1.0), (13, 1.0), (17, -2.0), (20, -3.0), (21, 2.0), (28, 5.0), (34, 2.0), (43, -1.0), (44, -6.0)])
+    ]
+    let m = milp.Model.new(); let v: Vec<milp.Var> = []
+    for (lo, hi, cost) in vars { v.push(m.real(lo, hi, cost)?) }
+    for (lo, hi, line) in rows {
+        let terms: Vec<milp.Term> = []
+        for (j, a) in line { terms.push(v[j].times(a)) }
+        m.range(lo, terms, hi)?
+    }
+    let truth = m.solve(milp.Options {})?.objective
+    provide { std.tasks.PoolTasks } {
+        let r = m.relax(milp.RelaxOptions { tolerance: 0.0000001, iterations: 60_000 })
+        assert r.solved && std.f64.abs(r.objective - truth) < 0.0001
+    }
+}
+
+/// A linear program with everything trimming looks for: constraints and variables that repeat others, slack
+/// variables, equalities between two variables, missing limits, and sides no better than the limits give.
+fn tangled_model(seed: u64) -> milp.Model fails { milp.Error } {
+    let r = Rng { state: seed * 65537 + 11 }
+    let none = std.f64.INFINITY
+    let m = milp.Model.new(); let n = 6 + r.below(20)
+    let at = Vec.from_fn<f64>(n) { _ => 0.0 }; let cost = at.clone(); let v: Vec<milp.Var> = []
+    for j in 0..n { at[j] = r.below(5).to_f64() }
+    let lines: Vec<(f64, Vec<(u64, f64)>, f64)> = []
+    for _ in 0..4 + r.below(16) {
+        let line: Vec<(u64, f64)> = []; let start = r.below(n); let sum = 0.0
+        for q in 0..[2u64, 2, 3, 4, 6][r.below(5)] {
+            let j = (start + q) % n; let a = [1.0f64, -1.0, 2.0, -3.0, 0.5][r.below(5)]
+            line.push((j, a)); sum += a * at[j]
+        }
+        // Sides that hold at `at`, and a price that suits them, so that most models have a best answer.
+        let kind = r.below(4); let size = r.below(4).to_f64()
+        let (lo, hi, price): (f64, f64, f64) = if kind == 0 { (sum, sum, size - 2.0) } else if kind == 1 { (sum, none, size) } else if kind == 2 { (0.0 - none, sum, 0.0 - size) } else { (sum - 1.0, sum + 3.0, 0.0f64) }
+        for (j, a) in line { cost[j] = cost[j] + a * price }
+        if r.below(6) == 0 {
+            let double: Vec<(u64, f64)> = []
+            for (j, a) in line { double.push((j, 2.0 * a)) }
+            lines.push((lo * 2.0 - 1.0, double, hi * 2.0))
+        }
+        lines.push((lo, line, hi))
+    }
+    for j in 0..n {
+        let kind = r.below(5); let size = r.below(4).to_f64()
+        v.push(if kind == 0 { m.real(0.0 - none, none, cost[j])? } else if kind == 1 { m.real(0.0, at[j] + size, cost[j] + size - 2.0)? } else if kind == 2 { m.real(0.0 - none, at[j], cost[j] - size)? } else { m.real(0.0, none, cost[j] + size)? })
+    }
+    let twin = r.below(n); let copy = m.real(0.0, 3.0, 2.0 * m.cost[v[twin].index])?
+    for (lo, line, hi) in lines {
+        let terms: Vec<milp.Term> = []
+        for (j, a) in line { terms.push(v[j].times(a)); if j == twin { terms.push(copy.times(2.0 * a)) } }
+        if r.below(4) == 0 {
+            let slack = m.real(0.0, if r.below(2) == 0 { none } else { 5.0 }, r.below(2).to_f64())?
+            terms.push(slack.times(if r.below(2) == 0 { 1.0 } else { -1.0 }))
+        }
+        m.range(lo, terms, hi)?
+    }
+    m
+}
+
+test "trimming tangled models changes neither the answer nor what the prices prove" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let checked: u64 = 0
+        for k in 0..60u64 {
+            let m = tangled_model(seed % 1000000 * 1000 + k)?
+            let exact = m.solve(milp.Options {})?
+            let r = m.relax(milp.RelaxOptions { tolerance: 0.0000001, iterations: 400_000, time_ms: 3000 })
+            if exact.status != .Optimal { assert !r.solved; continue }
+            assert r.solved && r.values.len() == m.lo.len() && r.prices.len() == m.rows.len()
+            assert m.accuracy(r.values, r.prices).worst() <= 0.0000001
+            assert std.f64.abs(r.objective - exact.objective) < 0.00001 * (1.0 + exact.objective.abs())
+            checked += 1
+        }
+        assert checked > 10
+    }
+}

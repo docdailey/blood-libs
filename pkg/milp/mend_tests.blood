@@ -1,0 +1,27 @@
+namespace milp
+
+/// What [[Run.mend]] makes of `price` for one constraint, `short + x >= 5`, where `short` costs 10 and has an
+/// enormous limit, and `x` costs `cost` and is at `at`, at most 6.
+fn mended(price: f64, cost: f64, at: f64) -> (f64, Vec<f64>) needs { std.tasks.Tasks } fails { Error } {
+    let m = Model.new()
+    let short = m.real(0.0, 2147483647.0, 10.0)?; let x = m.real(0.0, 6.0, cost)?
+    m.at_least([short.times(1.0), x.times(1.0)], 5.0)?
+    let run = m.prepared(m, RelaxOptions {}, false)
+    let y: Vec<f64> = [price]; let pull: Vec<f64> = [price, price]
+    run.mend(m, [5.0 - at, at], mut y, mut pull)
+    (y[0], pull)
+}
+
+test "a trace of a price does not count against an enormous limit" {
+    provide { std.tasks.PoolTasks } {
+        // Just past the cost of `short`: back to it, exactly.
+        let (price, pull) = mended(10.000000001, 4.0, 3.0)?
+        assert price == 10.0 && pull[0] == 10.0 && (pull[1] - 10.0).abs() < 0.00000000001
+        // Below it, `short` belongs at 0, so there is nothing to do, whatever `x` costs.
+        let (price, _) = mended(9.5, 4.0, 5.0)?
+        assert price == 9.5
+        // Far past it, too: the bound can only gain.
+        let (price, _) = mended(12.0, 4.0, 3.0)?
+        assert price == 10.0
+    }
+}

@@ -25,7 +25,16 @@ let s = m.solve_large(milp.Options { time_ms: 8_000 })
 if s.values.len() > 0 { dbg((s.objective, s.bound)) }
 ```
 
-It solves the problem without its whole-number rule, then searches around that answer. It aims for a good answer and a bound that says how good, not a proof. `Model.relax` does only the first part. It first takes out constraints on a single variable and variables with only one possible value (`Model.trimmed`), subtracts long constraints that nearly repeat each other (`Model.thinned`), and undoes both in the answer. `Model.accuracy` measures the errors of any answer. [`milp-metal`](../milp-metal) and [`milp-cuda`](../milp-cuda) do it on a GPU; to add an engine of your own, see `milp.Run`.
+It solves the problem without its whole-number rule, then searches around that answer. It aims for a good answer and a bound that says how good, not a proof. `Model.relax` does only the first part. It simplifies the model first and undoes that in the answer, prices included, so what you get is always about your model. `Model.accuracy` measures the errors of any answer. [`milp-metal`](../milp-metal) and [`milp-cuda`](../milp-cuda) do it on a GPU; to add an engine of your own, see `milp.Run`.
+
+### Simplifying
+
+`Model.simplified` runs two passes in turn until neither helps:
+
+- `Model.trimmed` takes out what settles itself: constraints and variables that repeat others, constraints that always hold or can only just be met, variables whose cost and constraints all push one way, slack variables, and one variable of each two-variable equality.
+- `Model.thinned` subtracts long constraints that nearly repeat each other.
+
+An answer counts as solved only when it is accurate enough for the model you gave. If undoing the steps made errors larger, the engine goes on. `trimmed` leaves a limit alone if undoing it could multiply errors more than 200 times (`MOST_DEBT`). Without that, a chain of settled variables in `irish-electricity` made prices meaningless.
 
 ## Reading the result
 
@@ -45,7 +54,7 @@ It solves the problem without its whole-number rule, then searches around that a
 ## Limits
 
 - Dense: memory is rows x variables x 8 bytes per thread. Best up to a few hundred rows and a few thousand variables. That is for `solve`; `solve_large` is sparse.
-- No quadratic terms, no warm start from your own answer, little presolve.
+- No quadratic terms, no warm start from your own answer. `solve` simplifies little; `relax` and `solve_large` do more.
 
 ## Speed
 
