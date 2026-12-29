@@ -175,9 +175,15 @@ priv fn Desk.act(d: Desk, g: cuda.Gpu, s: milp.Scaled, mut p: milp.Report, act: 
 /// bounds are checked in 64 bits on the processor either way.
 pub fn relax(m: milp.Model, opt: milp.RelaxOptions, wide: bool) -> milp.Relaxed needs { cuda.Driver, std.tasks.Tasks } fails { cuda.Error } {
     let from = std.perf.now_ns()
-    if m.simpler() is .Some(t) { return t.restored(m, relax(t.model, t.options(m, opt, from), wide)?, opt) }
     let g = cuda.Gpu.open()?
     defer cuda.Gpu.close(move g)
+    relax_on(g, m, opt.after(from), wide)?
+}
+
+/// Like `relax`, on a GPU that is already open. Opening one can take over a second on servers with several.
+pub fn relax_on(g: cuda.Gpu, m: milp.Model, opt: milp.RelaxOptions, wide: bool) -> milp.Relaxed needs { cuda.Driver, std.tasks.Tasks } fails { cuda.Error } {
+    let from = std.perf.now_ns()
+    if m.simpler() is .Some(t) { return t.restored(m, relax_on(g, t.model, t.options(m, opt, from), wide)?, opt) }
     let run = m.begin_relax(opt, true)
     let d = Desk.set_up(g, m, run.scaled, wide)?
     while run.next(m) is .Some(act) { d.act(g, run.scaled, mut run.report, act)? }

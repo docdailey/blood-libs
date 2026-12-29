@@ -32,7 +32,7 @@ Each machine also had an idle language model loaded. On the M3 Ultra, unloading 
 
 ## Public problems
 
-Fourteen of the problems in Hans Mittelmann's [LP feasibility benchmark](https://plato.asu.edu/ftp/lpfeas.html). Seconds to a relative error of 1e-6, without reading the file. Ours are medians of three runs, except one run each for `set-cover-model`. The others are from the logs published there on 18 December 2026: MOSEK on an i7-11700K processor, COPT and cuOpt on an NVIDIA B200, a far larger GPU than any of ours.
+Fourteen of the problems in Hans Mittelmann's [LP feasibility benchmark](https://plato.asu.edu/ftp/lpfeas.html). Seconds to a relative error of 1e-6, without reading the file. Ours are medians of three runs, except one run each for `set-cover-model`. The others are from the logs published there on 18 December 2026: MOSEK on an i7-11700K processor, COPT and cuOpt on an NVIDIA B200, a far larger GPU than these four. [Our own runs on a B200](#the-same-b200-for-both) are below.
 
 | Problem | M3 Ultra | M5 Max | GB10 | RTX PRO 4500 | MOSEK | COPT | cuOpt |
 |---|---|---|---|---|---|---|---|
@@ -89,6 +89,77 @@ It now solves 17 of the 25 within a minute on the RTX PRO 4500, and the same 17 
 
 "no" means not solved within the limit. With the 14 above, that is 31 of the 39 public problems we have tried.
 
+## The same B200 for both
+
+The published times above come from an NVIDIA B200, a data-centre GPU with about nine times the memory speed of the RTX PRO 4500. To see how much of the gap is hardware, we rented one (1,000 W, Xeon Platinum 8559C) and ran `lp-solve` and cuOpt 26.10.1 on it. Both had to reach 1e-6; cuOpt chose its own method, with crossover off. Medians of three runs, in seconds. Reading the file and opening the GPU are left out for both on the B200. Our RTX PRO 4500 times include opening the GPU, about 0.1 s.
+
+| Problem | Ours, RTX PRO 4500 | Ours, B200 | cuOpt, B200 | cuOpt's winning method |
+|---|---|---|---|---|
+| `graph40-40` | 0.31 | **0.34** | 0.79 | first-order |
+| `nug08-3rd` | 0.21 | **0.09** | 0.22 | first-order |
+| `savsched1` | 0.76 | **0.87** | 1.10 | first-order |
+| `qap15` | 0.33 | **0.33** | 0.43 | first-order |
+| `ex10` | 0.31 | **0.26** | 0.39 | first-order |
+| `datt256` | 0.45 | 0.50 | **0.46** | first-order |
+| `fome13` | 0.56 | **0.62** | 0.88 | first-order |
+| `pds-100` | 1.30 | 1.37 | **1.15** | first-order |
+| `s250r10` | 1.54 | **1.56** | 1.77 | first-order |
+| `s100` | 6.37 | 5.95 | **3.08** | barrier |
+| `scpm1` | 14.12 | 7.98 | **3.49** | barrier |
+| `rail4284` | 31.19 | 22.29 | **5.27** | barrier |
+| `square41` | 1.72 | **3.33** | 5.57 | barrier |
+| `set-cover-model` | 115.79 | 44.55 | **13.93** | barrier |
+
+The other 25 problems, one run each, with a limit of 60 seconds:
+
+| Problem | Ours, RTX PRO 4500 | Ours, B200 | cuOpt, B200 | cuOpt's winning method |
+|---|---|---|---|---|
+| `L1_sixm250obs` | 1.61 | **1.58** | 2.21 | first-order |
+| `Linf_520c` | 5.89 | 9.33 | **1.12** | first-order |
+| `Primal2_1000` | no | no | **5.95** | first-order |
+| `a2864` | 4.88 | 5.58 | **1.62** | first-order |
+| `bdry2` | no | no | **11.79** | barrier |
+| `cont1` | 5.19 | 9.32 | **1.79** | barrier |
+| `cont11` | no | no | **1.26** | barrier |
+| `dlr1` | no | no | **9.71** | first-order |
+| `fhnw-binschedule1` | no | 58.35 | **33.87** | first-order |
+| `irish-electricity` | no | no | **2.27** | first-order |
+| `neos` | 13.52 | 15.16 | **8.47** | first-order |
+| `neos-3025225` | 10.72 | 7.10 | **3.06** | first-order |
+| `neos-5052403-cygnet` | 3.14 | 3.57 | **1.95** | first-order |
+| `neos-5251015` | 0.93 | **1.07** | 1.08 | first-order |
+| `neos3` | 0.43 | **0.31** | 0.85 | first-order |
+| `ns1687037` | 2.22 | **2.12** | 2.83 | first-order |
+| `ns1688926` | no | no | **2.72** | barrier |
+| `physiciansched3-3` | 17.56 | 24.82 | **1.62** | first-order |
+| `rmine15` | 1.96 | 2.30 | **1.95** | first-order |
+| `s82` | no | 58.03 | **36.40** | first-order |
+| `stormG2_1000` | 2.97 | 2.78 | **2.52** | first-order |
+| `supportcase10` | 1.20 | **1.63** | 1.65 | first-order |
+| `thk_63` | 27.04 | 19.60 | **14.27** | first-order |
+| `tpl-tub-ws1617` | 9.66 | 6.02 | **4.01** | first-order |
+| `woodlands09` | 1.20 | 1.20 | **0.91** | first-order |
+
+We solved 33 of the 39 and cuOpt solved all of them. We were faster on 8 of the first 14 and 5 of the other 25.
+
+**The hardware makes little difference to us.** Over the 31 problems both GPUs solved, the B200 was 4% faster on average. Only the largest gain much: `set-cover-model` ran 2.6 times faster. On most of the others, something besides memory speed sets the pace.
+
+**The method makes most of it.** On the five hardest of the first 14, and four of the rest, cuOpt wins with a barrier method, which takes a few dozen expensive steps. Ours is a first-order method, which takes many thousands of cheap ones. Here is cuOpt held to its own first-order method, with a limit of 100 seconds against our 200 for the first five and 60 for the rest:
+
+| Problem | Ours | cuOpt, first-order only | Ours, µs a step | cuOpt, µs a step |
+|---|---|---|---|---|
+| `s100` | 5.95 | 3.43 | 45 | 46 |
+| `scpm1` | 7.98 | 6.62 | 74 | 98 |
+| `rail4284` | 22.29 | 29.82 | 154 | 126 |
+| `square41` | 3.33 | 32.53 | 34 | 54 |
+| `set-cover-model` | 44.55 | no | 179 | 217 |
+| `cont1` | 9.32 | 7.01 | 26 | 26 |
+| `bdry2` | no | no | 30 | 34 |
+| `cont11` | no | no | 12 | 22 |
+| `ns1688926` | no | no | 27 | 26 |
+
+Step for step, the two are close. cuOpt's first-order method also solved three problems we couldn't: `Primal2_1000`, `dlr1` and `irish-electricity`. It simplifies models more first, cutting `dlr1` from 18.4 million coefficients to 2.4 million. A barrier method and stronger simplifying would gain us more than faster steps.
+
 ## Relaxation against cuOpt
 
 NVIDIA cuOpt 26.10.1 on the same GB10. Seconds, median of up to three runs. cuOpt's are the times it reports itself. Tolerances were 1e-6 for both, though the two don't define error in quite the same way. The PDLP column, the method closest to ours, takes the faster of cuOpt's 32-bit and default precision for each problem.
@@ -117,7 +188,7 @@ Measured before the latest changes to the method. Best answer after 8 seconds on
 ## Where others are better
 
 - COPT on its B200 was 9 times faster than our best on `rail4284` and 21 times on `set-cover-model`. `set-cover-model` takes us about 250,000 steps; COPT's log shows 12,900.
-- Eight of the 25 problems above weren't solved in a minute. COPT on its B200 solved each of them in 10 seconds or less. Some of the others simplify models much more first: HPR-LP's log shows it cutting `cont11` to a ninth of its size.
+- Eight of the 25 problems above weren't solved in a minute on our own GPUs, and six weren't on a B200. COPT on its B200 solved each of them in 10 seconds or less. Some of the others simplify models much more first: HPR-LP's log shows it cutting `cont11` to a ninth of its size.
 - HiGHS, a free solver for ordinary processors, solved `tr-m` in 0.06 s and `tr-l` in 0.64 s on the M3 Ultra, exactly. The GPU engine there took 0.16 s and 0.36 s, to 1e-6. HiGHS didn't finish `cov-xl` in 75 seconds, by simplex or interior point.
 - cuOpt proved the best answer to `cov-m`; `solve_large` didn't.
 - Below about 40,000 coefficients, variables and constraints together, the processor beats the GPU, so `solve_large` in both GPU packages uses it.

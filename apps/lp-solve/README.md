@@ -17,6 +17,7 @@ price error       4.117588559183452e-8
 objective gap     1.7827526843267195e-8
 steps             17551
 reading           0.030862558 s
+starting          0.045 s
 solving           0.398327752 s
 ```
 
@@ -50,4 +51,4 @@ They are measured in 64 bits on the problem as given, from the answer alone (`mi
 - **price error**: how far reduced costs and prices point at limits that don't exist, over 1 plus the size of the costs.
 - **objective gap**: how far apart the two objectives are, over 1 plus the size of both.
 
-`solving` covers simplifying the model, starting the GPU and solving. It leaves out reading the file and measuring these errors.
+`starting` is the time to open the GPU, which can take a second on servers with several. `solving` covers simplifying the model, moving it to the GPU and solving. Neither includes reading the file or measuring these errors.

@@ -10,7 +10,7 @@ Libraries written in [Blood](https://blood-lang.org/). `milp` and `routing` are 
 | [`cuda`](pkg/cuda) | The same for NVIDIA GPUs |
 | [`milp-metal`](pkg/milp-metal), [`milp-cuda`](pkg/milp-cuda) | Run the relaxation of large `milp` models on a GPU |
 
-[Benchmarks](BENCHMARKS.md) compare four GPUs, cuOpt and HiGHS.
+[Benchmarks](BENCHMARKS.md) compare five GPUs, cuOpt and HiGHS.
 
 Programs that use them live in `apps/`. [`milp-solve`](apps/milp-solve) solves a problem in MPS format and prints one line of JSON. [`lp-solve`](apps/lp-solve) solves large linear programs on an NVIDIA GPU and reports the errors. [`vrp-solve`](apps/vrp-solve) plans routes for a VRPLIB file and can compare strategies.
 
@@ -19,7 +19,7 @@ Programs that use them live in `apps/`. [`milp-solve`](apps/milp-solve) solves a
 For `milp`:
 
 ```sh
-blood pkg add github:docdailey/blood-libs@v0.2.0 --path pkg/milp --name milp --caps Scheduler
+blood pkg add github:docdailey/blood-libs@v0.3.0 --path pkg/milp --name milp --caps Scheduler
 ```
 
 `routing` uses `milp`, so first let `milp` use threads. Add this line to your `package.blood`:
@@ -31,7 +31,7 @@ grants: [Grant { via: ["routing", "milp"], caps: [.Scheduler] }]
 Then:
 
 ```sh
-blood pkg add github:docdailey/blood-libs@v0.2.0 --path pkg/routing --name routing --caps Scheduler
+blood pkg add github:docdailey/blood-libs@v0.3.0 --path pkg/routing --name routing --caps Scheduler
 ```
 
 ## Work on this repository

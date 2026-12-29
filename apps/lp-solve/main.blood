@@ -15,6 +15,7 @@ struct Report {
     gap: f64
     steps: u64
     read_seconds: f64
+    start_seconds: f64
     solve_seconds: f64
     rows: u64
     columns: u64
@@ -72,27 +73,32 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
     let m = try { milp.Model.from_mps(text)? } catch { e => { std.sys.Stdio.eprintln("lp-solve: ${ask.file}: $e"); return 1 } }
     let read_seconds = since(from)
     let engine = "processor"
+    let start_seconds = 0.0
     let begun = std.perf.now_ns()
-    let (r, seconds, a) = provide { std.tasks.PoolTasks, cuda.Driver } {
+    let seconds = 0.0
+    let (r, a) = provide { std.tasks.PoolTasks, cuda.Driver } {
         let r = if ask.cpu { m.relax(ask.opt) } else {
             try {
                 let g = cuda.Gpu.open()?
+                defer cuda.Gpu.close(move g)
                 engine = g.info().name.clone()
-                cuda.Gpu.close(move g)
-                milp_cuda.relax(m, ask.opt, false)?
-            } catch { e => { std.sys.Stdio.eprintln("lp-solve: using the processor: $e"); engine = "processor"; m.relax(ask.opt.after(begun)) } }
+                start_seconds = since(begun)
+                let found = milp_cuda.relax_on(g, m, ask.opt, false)?
+                seconds = since(begun) - start_seconds
+                found
+            } catch { e => { std.sys.Stdio.eprintln("lp-solve: using the processor: $e"); engine = "processor"; start_seconds = 0.0; m.relax(ask.opt.after(begun)) } }
         }
-        let seconds = since(begun)
-        (r, seconds, m.accuracy(r.values, r.prices))
+        if engine == "processor" { seconds = since(begun) }
+        (r, m.accuracy(r.values, r.prices))
     }
     let p = m.profile()
     let report = Report {
         file: ask.file.clone(), status: if r.solved { "optimal" } else { "not solved" }, objective: if r.objective.is_finite() { .Some(r.objective) } else { .None }
         constraint_error: a.constraints, limit_error: a.limits, price_error: a.prices, gap: a.gap, steps: r.iterations
-        read_seconds, solve_seconds: seconds, rows: p.rows, columns: p.cols, entries: p.entries, engine
+        read_seconds, start_seconds, solve_seconds: seconds, rows: p.rows, columns: p.cols, entries: p.entries, engine
     }
     if ask.json { std.sys.Stdio.write_out("${std.json.encode(report)}\n")? } else {
-        std.sys.Stdio.write_out("problem           ${report.file}: ${p.rows} rows, ${p.cols} columns, ${p.entries} entries\nengine            ${report.engine}\nstatus            ${report.status}\nobjective         ${r.objective}\nconstraint error  ${a.constraints}\nlimit error       ${a.limits}\nprice error       ${a.prices}\nobjective gap     ${a.gap}\nsteps             ${r.iterations}\nreading           $read_seconds s\nsolving           $seconds s\n")?
+        std.sys.Stdio.write_out("problem           ${report.file}: ${p.rows} rows, ${p.cols} columns, ${p.entries} entries\nengine            ${report.engine}\nstatus            ${report.status}\nobjective         ${r.objective}\nconstraint error  ${a.constraints}\nlimit error       ${a.limits}\nprice error       ${a.prices}\nobjective gap     ${a.gap}\nsteps             ${r.iterations}\nreading           $read_seconds s\nstarting          $start_seconds s\nsolving           $seconds s\n")?
     }
     if r.solved { 0 } else { 3 }
 }
