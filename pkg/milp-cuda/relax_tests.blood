@@ -47,3 +47,34 @@ test "the large solver works with or without a GPU" {
         assert m.accepts(s.values.view_of(), 0.000001)
     }
 }
+
+/// Least-cost flows round a grid that wraps, where every arc must carry a large amount and what flows into a crossing
+/// flows out. All sides are 0, so errors count in full while the values take up most of what 32 bits can hold.
+fn circulation() -> milp.Model fails { milp.Error } {
+    let m = milp.Model.new(); let wide: u64 = 24
+    let right: Vec<milp.Var> = []; let down: Vec<milp.Var> = []
+    for i in 0..wide * wide {
+        let least = ((i * 7919 % 800 + 100) * 1000 + i * 31 % 997).to_f64()
+        right.push(m.real(least, std.f64.INFINITY, (i * 37 % 19 + 1).to_f64())?)
+        down.push(m.real(least / 2.0, std.f64.INFINITY, (i * 53 % 23 + 1).to_f64())?)
+    }
+    for r in 0..wide {
+        for c in 0..wide {
+            let at = r * wide + c; let left = r * wide + (c + wide - 1) % wide; let up = (r + wide - 1) % wide * wide + c
+            m.exactly([right[left].times(1.0), down[up].times(1.0), right[at].times(-1.0), down[at].times(-1.0)], 0.0)?
+        }
+    }
+    m
+}
+
+test "large values with sides of 0 are solved past 32-bit rounding" {
+    provide { std.tasks.PoolTasks, cuda.Driver } {
+        let here = try { cuda.Gpu.close(cuda.Gpu.open()?); true } catch { cuda.Error.NoGpu { .. } => false, _ => ? }
+        if !here { return () }
+        let m = circulation()?
+        let truth = m.solve(milp.Options {})?.objective
+        let r = milp_cuda.relax(m, milp.RelaxOptions { iterations: 300_000 }, false)?
+        assert r.solved && m.accuracy(r.values, r.prices).worst() < 0.000002
+        assert std.f64.abs(r.objective - truth) < 0.00001 * truth
+    }
+}

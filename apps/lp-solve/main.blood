@@ -1,0 +1,98 @@
+/// `lp-solve FILE [--time SECONDS] [--tolerance T] [--cpu] [--json]` solves the linear program in an MPS file,
+/// which may be compressed (`.gz` or `.bz2`), and prints the status, objective, errors and time. Whole-number
+/// rules are ignored. It uses the first NVIDIA GPU, or the processor if there is none.
+namespace lp_solve
+
+@derive(std.Json)
+struct Report {
+    file: str
+    /// `optimal`, or `not solved` if the time or steps ran out first.
+    status: str
+    objective: Option<f64>
+    constraint_error: f64
+    limit_error: f64
+    price_error: f64
+    gap: f64
+    steps: u64
+    read_seconds: f64
+    solve_seconds: f64
+    rows: u64
+    columns: u64
+    entries: u64
+    engine: str
+}
+
+const USAGE: str = "usage: lp-solve FILE.mps[.gz|.bz2] [--time SECONDS] [--tolerance T] [--cpu] [--json]"
+
+struct Asked { file: str, opt: milp.RelaxOptions, cpu: bool, json: bool }
+
+fn asked(args: Vec<str>) -> Option<Asked> {
+    let file = ""; let seconds: u64 = 0; let tolerance = 0.000001; let cpu = false; let json = false
+    let at: u64 = 0
+    while at < args.len() {
+        let a = args[at]; at += 1
+        if a == "--cpu" { cpu = true } else if a == "--json" { json = true }
+        else if (a == "--time" || a == "--tolerance") && at < args.len() {
+            try { if a == "--time" { seconds = std.num.parse_u64(args[at])? } else { tolerance = std.num.parse_f64(args[at])? } } catch { std.Malformed { .. } | std.Overflow => return .None }
+            at += 1
+        }
+        else if a.starts_with("--") || file != "" { return .None } else { file = a.clone() }
+    }
+    if file == "" || !(tolerance > 0.0) { return .None }
+    .Some(Asked { file, opt: milp.RelaxOptions { tolerance, time_ms: seconds * 1000, iterations: 100_000_000 }, cpu, json })
+}
+
+/// The text of a file, unpacked by `gzip` or `bzip2` if its name says so.
+fn text_of(file: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Damaged } {
+    let tool = if file.ends_with(".gz") { "gzip" } else if file.ends_with(".bz2") { "bzip2" } else { return std.sys.Fs.read_text(file)? }
+    let unpack = std.sys.command(tool)
+    unpack.args = ["-dc", "--", file.clone()]
+    // Unpacked models can be larger than what `Process.run` keeps, so read as they come.
+    let child = std.sys.spawn_io(unpack, std.sys.SpawnOptions.piped())?
+    child.close_stdin()
+    let all = std.bytes.Bytes.new()
+    try { while child.read_stdout_some(mut all)? > 0 {} } catch { e => { child.abort(); fail e } }
+    if child.close_exit()? != .Code(0) { fail Damaged {} }
+    all.to_str()?
+}
+
+/// `gzip` or `bzip2` couldn't unpack the file.
+@derive(Copy, Show) struct Damaged {}
+
+fn since(from: u64) -> f64 { (std.perf.now_ns() - from).to_f64() / 1_000_000_000.0 }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let ask = if asked(std.os.args()) is .Some(a) { a } else { std.sys.Stdio.eprintln(USAGE); return 2 }
+    let from = std.perf.now_ns()
+    let text = try { text_of(ask.file)? } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("lp-solve: can't read ${ask.file}: $kind"); return 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("lp-solve: ${ask.file} isn't text"); return 1 }
+        Damaged { .. } => { std.sys.Stdio.eprintln("lp-solve: can't unpack ${ask.file}"); return 1 }
+    }
+    let m = try { milp.Model.from_mps(text)? } catch { e => { std.sys.Stdio.eprintln("lp-solve: ${ask.file}: $e"); return 1 } }
+    let read_seconds = since(from)
+    let engine = "processor"
+    let begun = std.perf.now_ns()
+    let (r, seconds, a) = provide { std.tasks.PoolTasks, cuda.Driver } {
+        let r = if ask.cpu { m.relax(ask.opt) } else {
+            try {
+                let g = cuda.Gpu.open()?
+                engine = g.info().name.clone()
+                cuda.Gpu.close(move g)
+                milp_cuda.relax(m, ask.opt, false)?
+            } catch { e => { std.sys.Stdio.eprintln("lp-solve: using the processor: $e"); engine = "processor"; m.relax(ask.opt.after(begun)) } }
+        }
+        let seconds = since(begun)
+        (r, seconds, m.accuracy(r.values, r.prices))
+    }
+    let p = m.profile()
+    let report = Report {
+        file: ask.file.clone(), status: if r.solved { "optimal" } else { "not solved" }, objective: if r.objective.is_finite() { .Some(r.objective) } else { .None }
+        constraint_error: a.constraints, limit_error: a.limits, price_error: a.prices, gap: a.gap, steps: r.iterations
+        read_seconds, solve_seconds: seconds, rows: p.rows, columns: p.cols, entries: p.entries, engine
+    }
+    if ask.json { std.sys.Stdio.write_out("${std.json.encode(report)}\n")? } else {
+        std.sys.Stdio.write_out("problem           ${report.file}: ${p.rows} rows, ${p.cols} columns, ${p.entries} entries\nengine            ${report.engine}\nstatus            ${report.status}\nobjective         ${r.objective}\nconstraint error  ${a.constraints}\nlimit error       ${a.limits}\nprice error       ${a.prices}\nobjective gap     ${a.gap}\nsteps             ${r.iterations}\nreading           $read_seconds s\nsolving           $seconds s\n")?
+    }
+    if r.solved { 0 } else { 3 }
+}

@@ -1,0 +1,11 @@
+/// `lp-solve FILE`: solves a linear program from an MPS file on an NVIDIA GPU and reports how accurate the answer is.
+Package {
+    name: "lp-solve"
+    version: "0.1.0"
+    entry: "lp_solve.main"
+    deps: [
+        Dep { name: "milp", caps: [.Scheduler] }
+        Dep { name: "cuda", allow_ffi: true }
+        Dep { name: "milp-cuda", caps: [.Scheduler], allow_ffi: true }
+    ]
+}

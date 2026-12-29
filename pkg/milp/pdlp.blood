@@ -93,6 +93,10 @@ pub struct Report {
 /// Least work worth handing to another thread, in nonzeros.
 priv const CHUNK_WORK: u64 = 20_000
 priv const CHECK_EVERY: u64 = 64
+/// Rounds of refinement to allow.
+priv const MOST_ROUNDS: u64 = 40
+/// Relative rounding in 32 bits (0.00000006), times 200 for how it builds up over many steps.
+priv const BLUR: f64 = 0.000012
 
 fn Rows.flip(r: Rows, n: u64) -> Rows {
     let start: Vec<u64> = Vec.filled(n + 1, 0u64)
@@ -164,7 +168,7 @@ priv fn bound_of(j: u64, across: Rows, cost: f64, lo: f64, hi: f64, row_lo: Vec<
 /// Solves the model without its whole-number rules. Meant for models too large for `solve`.
 pub fn Model.relax(m: Model, opt: RelaxOptions) -> Relaxed needs { std.tasks.Tasks } {
     let from = std.perf.now_ns()
-    if m.trimmed() is .Some(t) { return t.restored(m, t.model.relax(opt.after(from))) }
+    if m.simpler() is .Some(t) { return t.restored(m, t.model.relax(t.options(m, opt, from)), opt) }
     let cores = Cores.new()
     let run = m.begin_relax(opt, false)
     while run.next(m) is .Some(act) { cores.act(run.scaled, mut run.report, act) }
@@ -201,6 +205,10 @@ pub struct Run {
     priv first: f64, priv previous: f64, priv entry: f64, priv lowest: f64
     /// The step at which this round last made real progress.
     priv gained: u64
+    /// Steps taken when this round began.
+    priv begun: u64
+    /// Squared lengths of the model's columns and rows, for estimating what rounding can do. Empty in 64 bits.
+    priv col_size: Vec<f64>, priv row_size: Vec<f64>
     priv restart: bool, priv late: bool
 }
 
@@ -266,7 +274,7 @@ pub fn Model.begin_relax(m: Model, opt: RelaxOptions, rough: bool) -> Run needs 
         done_x: Vec.from_fn<f64>(n) { j => std.f64.min(std.f64.max(0.0, m.lo[j]), m.hi[j]) }, done_y: Vec.filled(rows, 0.0)
         up_x: 1.0, up_y: 1.0, base_x: 1.0, base_y: 1.0, error: 0.0, best_error: std.f64.INFINITY, best_weight: 1.0
         round: 0, total: 0, since: 0, k: 0, count: 0
-        first: 0.0, previous: 0.0, entry: 0.0, lowest: 0.0, gained: 0, restart: false, late: false
+        first: 0.0, previous: 0.0, entry: 0.0, lowest: 0.0, gained: 0, begun: 0, col_size: if rough { squares(across) } else { [] }, row_size: if rough { squares(m.rows) } else { [] }, restart: false, late: false
     }
 }
 
@@ -345,7 +353,7 @@ priv fn Run.load(mut r: Run, m: Model) -> Act needs { std.tasks.Tasks } {
     r.scaled.row_hi = Vec.from_fn<f64>(rows) { i => (m.row_hi[i] - ax[i]) * r.left[i] * up_x }
     r.scaled.base = Vec.from_fn<f64>(rows) { i => r.done_y[i] / r.left[i] * up_y }
     r.round += 1
-    r.since = 0; r.k = 0; r.gained = r.total
+    r.since = 0; r.k = 0; r.gained = r.total; r.begun = r.total
     r.first = std.f64.INFINITY; r.previous = std.f64.INFINITY; r.entry = std.f64.INFINITY; r.lowest = std.f64.INFINITY
     r.at = .Loaded
     .Load
@@ -392,16 +400,31 @@ priv fn Run.check(mut r: Run, m: Model) -> bool needs { std.tasks.Tasks } {
     if error <= r.opt.tolerance { r.result.solved = true }
     if r.result.solved || last { r.at = .Over; return false }
     // In 32 bits a round can only gain a few digits: then magnify what is left.
-    if r.rough && r.lowest < 0.01 && ((r.lowest < 0.02 * r.entry && r.lowest < 0.0001) || r.total - r.gained > std.num.max(8192, r.total / 3)) {
+    let stuck = r.lowest < 0.01 && ((r.lowest < 0.02 * r.entry && r.lowest < 0.0001) || r.total - r.gained > std.num.max(8192, r.total / 3))
+    if r.rough && r.round < MOST_ROUNDS && (stuck || r.blurred(off_x, off_y)) {
         r.up_x = r.base_x * zoom(off_x)
         r.up_y = r.base_y * zoom(off_y)
         // Go on from here, not from the best point so far: that can go round in circles.
         r.done_x = x; r.done_y = y
-        if r.round >= 40 { r.at = .Over; return false }
         return true
     }
     false
 }
+
+/// Whether an error left in the constraints or the prices is about what rounding alone makes of numbers this
+/// size in 32 bits, so that more steps can't lessen it. Large values with sides of 0 do that early on.
+priv fn Run.blurred(r: Run, off_x: f64, off_y: f64) -> bool {
+    // Later rounds have to last longer, or there would be no end of them.
+    if r.total - r.begun < std.num.max(1000, r.total / 4) { return false }
+    let x = 0.0; let y = 0.0
+    for j in 0..r.col_size.len() { let v = r.report.next_x[j] * r.right[j] / r.up_x; x += r.col_size[j] * v * v }
+    for i in 0..r.row_size.len() { let v = r.report.next_y[i] * r.left[i] / r.up_y; y += r.row_size[i] * v * v }
+    let least_x = BLUR * x.sqrt() / (1.0 + r.true_rhs); let least_y = BLUR * y.sqrt() / (1.0 + r.true_cost)
+    (off_x > r.opt.tolerance && off_x < least_x) || (off_y > r.opt.tolerance && off_y < least_y)
+}
+
+/// The squared length of each row.
+priv fn squares(r: Rows) -> Vec<f64> { Vec.from_fn<f64>(r.len()) { i => let sum = 0.0; for k in r.start[i]..r.start[i + 1] { sum += r.val[k] * r.val[k] }; sum } }
 
 /// Puts the outcome in the model's own sense.
 priv fn Run.finish(mut r: Run, m: Model) {

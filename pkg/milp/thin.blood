@@ -1,0 +1,167 @@
+/// Making a model's constraints shorter before relaxing it, and putting the answer back.
+namespace milp
+
+/// A model in which some constraints have had others taken off them. See [[Model.thinned]].
+pub struct Thinned {
+    /// The model with shorter constraints and the same solutions.
+    pub model: Model
+    /// What was taken off each constraint: `scale` times constraint `other`, if `scale` isn't 0.
+    priv taken: Vec<Taken>
+}
+
+@derive(Copy) priv struct Taken { priv other: u64, priv scale: f64, priv size: u64 }
+
+/// Shorter constraints than this aren't worth changing.
+priv const LONG_ROW: u64 = 32
+/// How many entries of a constraint to look at when searching for others like it.
+priv const LOOKS: u64 = 64
+
+/// The model with similar constraints subtracted from each other: if one must equal something, taking it off
+/// another changes no solution, and cancels whatever the two share. `None` if that wouldn't save much.
+pub fn Model.thinned(m: Model) -> Option<Thinned> needs { std.tasks.Tasks } {
+    let rows = m.rows.len(); let n = m.lo.len()
+    // Constraints long enough to matter, and among them those that can be taken off others.
+    let long: Vec<u64> = []; let fixed: u64 = 0; let held: u64 = 0
+    for i in 0..rows {
+        let size = m.rows.start[i + 1] - m.rows.start[i]
+        if size < LONG_ROW { continue }
+        long.push(i); held += size
+        if m.row_lo[i] == m.row_hi[i] { fixed += 1 }
+    }
+    if fixed == 0 || long.len() > 100_000 || held * 2 < m.rows.idx.len() { return .None }
+    let across = m.rows.flip(n)
+    // Twice across puts every constraint's variables in order.
+    let sorted = across.flip(rows)
+    let place: Vec<u64> = Vec.filled(rows, rows)
+    for q in 0..long.len() { if m.row_lo[long[q]] == m.row_hi[long[q]] { place[long[q]] = q } }
+    let blank = Taken { other: 0, scale: 0.0, size: 0 }
+    let taken: Vec<Taken> = Vec.filled(long.len(), blank)
+    let size = long.len() / (std.tasks.Tasks.width() * 2) + 1
+    std.tasks.par_for_chunks_mut(mut taken.slice_mut(0, long.len()), size) { c, mut some =>
+        let count: Vec<u64> = Vec.filled(long.len(), 0u64); let ratio: Vec<f64> = Vec.filled(long.len(), 0.0)
+        for q in 0..some.len() { some[q] = best_to_take(sorted, across, long, place, c * size + q, mut count, mut ratio) }
+    }
+    let total: u64 = 0; let all: Vec<Taken> = Vec.filled(rows, blank)
+    for q in 0..long.len() { all[long[q]] = taken[q] }
+    let kept = Rows.empty()
+    let row_lo = m.row_lo.clone(); let row_hi = m.row_hi.clone()
+    for i in 0..rows {
+        let t = all[i]
+        if t.scale == 0.0 {
+            for k in sorted.start[i]..sorted.start[i + 1] { kept.idx.push(sorted.idx[k]); kept.val.push(sorted.val[k]) }
+        } else {
+            let _ = differ(sorted, i, t.other, t.scale) { j, v => kept.idx.push(j); kept.val.push(v) }
+            row_lo[i] = row_lo[i] - t.scale * m.row_lo[t.other]; row_hi[i] = row_hi[i] - t.scale * m.row_lo[t.other]
+            total += 1
+        }
+        kept.start.push(kept.idx.len())
+    }
+    if total == 0 || kept.idx.len() * 5 > m.rows.idx.len() * 4 { return .None }
+    let model = Model { lo: m.lo.clone(), hi: m.hi.clone(), cost: m.cost.clone(), whole: m.whole.clone(), rows: kept, row_lo, row_hi, offset: m.offset, maximize: m.maximize }
+    .Some(Thinned { model, taken: all })
+}
+
+/// The best constraint to take off number `at` of `long`, if any. Only shorter ones count, so that none is ever
+/// taken off itself by way of others. `count` and `ratio` are room to work in, all zero before and after.
+priv fn best_to_take(r: Rows, across: Rows, long: Vec<u64>, place: Vec<u64>, at: u64, mut count: Vec<u64>, mut ratio: Vec<f64>) -> Taken {
+    let i = long[at]; let from = r.start[i]; let size = r.start[i + 1] - from
+    let looks = std.num.min(size, LOOKS)
+    let seen: Vec<u64> = []
+    for q in 0..looks {
+        let k = from + q * size / looks
+        let j = r.idx[k]
+        for p in across.start[j]..across.start[j + 1] {
+            let o = across.idx[p]; let to = place[o]
+            if to == place.len() || o == i || across.val[p] == 0.0 { continue }
+            let other = r.start[o + 1] - r.start[o]
+            if other > size || (other == size && o > i) { continue }
+            let by = r.val[k] / across.val[p]
+            if count[to] == 0 { seen.push(to); ratio[to] = by }
+            if ratio[to] == by { count[to] = count[to] + 1 }
+        }
+    }
+    // What would be left, going by the entries looked at. Work out the most promising few exactly.
+    let best = Taken { other: 0, scale: 0.0, size: size * 7 / 10 }
+    let tried: Vec<u64> = []
+    for _ in 0..4u64 {
+        let pick = place.len(); let least = std.f64.INFINITY
+        for to in seen {
+            let o = long[to]; let other = r.start[o + 1] - r.start[o]
+            let left = (size + other).to_f64() - 2.0 * size.to_f64() * count[to].to_f64() / looks.to_f64()
+            if left < least && !(for t in tried { if t == to { break true } } else { false }) { least = left; pick = to }
+        }
+        if pick == place.len() { break }
+        tried.push(pick)
+        let left: u64 = 0
+        let exact = differ(r, i, long[pick], ratio[pick]) { _, _ => left += 1 }
+        if exact && left < best.size { best = Taken { other: long[pick], scale: ratio[pick], size: left } }
+    }
+    for to in seen { count[to] = 0 }
+    if best.scale == 0.0 { Taken { other: 0, scale: 0.0, size: 0 } } else { best }
+}
+
+/// Goes through what is left of constraint `i` after taking `scale` times constraint `o` off it. `false` if
+/// rounding left a trace where the two should have cancelled.
+priv fn differ(r: Rows, i: u64, o: u64, scale: f64, each: (u64, f64) -> ()) -> bool {
+    let a = r.start[i]; let b = r.start[o]; let a_end = r.start[i + 1]; let b_end = r.start[o + 1]
+    let clean = true
+    while a < a_end || b < b_end {
+        if b == b_end || (a < a_end && r.idx[a] < r.idx[b]) { each(r.idx[a], r.val[a]); a += 1 }
+        else if a == a_end || r.idx[b] < r.idx[a] { each(r.idx[b], -scale * r.val[b]); b += 1 }
+        else {
+            let v = r.val[a] - scale * r.val[b]
+            if v != 0.0 { if v.abs() < 0.000001 * r.val[a].abs() { clean = false }; each(r.idx[a], v) }
+            a += 1; b += 1
+        }
+    }
+    clean
+}
+
+/// The answer for `m`, the model this was made from. Its error is still that of the shorter constraints.
+pub fn Thinned.restored(t: Thinned, r: Relaxed) -> Relaxed {
+    let prices = r.prices.clone()
+    for i in 0..t.taken.len() { let k = t.taken[i]; if k.scale != 0.0 { prices[k.other] = prices[k.other] - k.scale * r.prices[i] } }
+    Relaxed { solved: r.solved, values: r.values.clone(), prices, objective: r.objective, bound: r.bound, iterations: r.iterations, error: r.error }
+}
+
+/// A model that is easier to relax, and the way back. See [[Model.simpler]].
+pub struct Simpler {
+    /// The easier model.
+    pub model: Model
+    priv how: How
+}
+
+priv enum How { Trimmed(Trimmed), Thinned(Thinned) }
+
+/// The model after one round of [[Model.trimmed]] or [[Model.thinned]], or `None` if neither helps. Relax that
+/// instead, which may simplify it further, then call [[Simpler.restored]].
+pub fn Model.simpler(m: Model) -> Option<Simpler> needs { std.tasks.Tasks } {
+    if m.trimmed() is .Some(t) { return .Some(Simpler { model: t.model.clone(), how: .Trimmed(t.clone()) }) }
+    if m.thinned() is .Some(t) { return .Some(Simpler { model: t.model.clone(), how: .Thinned(t.clone()) }) }
+    .None
+}
+
+/// How to relax the easier model when `m` is to be relaxed with `opt`, given that work began at `from` (by
+/// `std.perf.now_ns`). Errors count for more in `m` if its sides or costs are smaller overall, and can grow on the
+/// way back, most of all from a thinned model. So the easier model has to be solved more closely.
+pub fn Simpler.options(s: Simpler, m: Model, opt: RelaxOptions, from: u64) -> RelaxOptions {
+    let o = opt.after(from); let (sides, costs) = m.sizes(); let (now_sides, now_costs) = s.model.sizes()
+    let share = std.f64.min(1.0, std.f64.min((1.0 + sides) / (1.0 + now_sides), (1.0 + costs) / (1.0 + now_costs)))
+    RelaxOptions { tolerance: o.tolerance * share * match s.how { .Trimmed(_) => 0.9, .Thinned(_) => 0.25 }, time_ms: o.time_ms, iterations: o.iterations }
+}
+
+/// The Euclidean lengths of the constraints' sides and of the costs.
+priv fn Model.sizes(m: Model) -> (f64, f64) {
+    let sides = 0.0; let costs = 0.0
+    for i in 0..m.row_lo.len() { let side = widest(m.row_lo[i], m.row_hi[i]); sides += side * side }
+    for c in m.cost { costs += c * c }
+    (sides.sqrt(), costs.sqrt())
+}
+
+/// The answer for `m`, the model this was made from, given one for the easier model. `opt` is what `m` was to be
+/// relaxed with. The errors are measured again on `m`: it counts as solved only if they are within tolerance there.
+pub fn Simpler.restored(s: Simpler, m: Model, r: Relaxed, opt: RelaxOptions) -> Relaxed needs { std.tasks.Tasks } {
+    let back = match s.how { .Trimmed(t) => t.restored(m, r), .Thinned(t) => t.restored(r) }
+    let error = m.accuracy(back.values, back.prices).worst()
+    Relaxed { solved: error <= opt.tolerance, values: back.values.clone(), prices: back.prices.clone(), objective: back.objective, bound: back.bound, iterations: back.iterations, error }
+}

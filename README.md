@@ -12,7 +12,7 @@ Libraries written in [Blood](https://blood-lang.org/). `milp` and `routing` are 
 
 [Benchmarks](BENCHMARKS.md) compare four GPUs, cuOpt and HiGHS.
 
-Programs that use them live in `apps/`. [`milp-solve`](apps/milp-solve) solves a problem in MPS format and prints one line of JSON. [`vrp-solve`](apps/vrp-solve) plans routes for a VRPLIB file and can compare strategies.
+Programs that use them live in `apps/`. [`milp-solve`](apps/milp-solve) solves a problem in MPS format and prints one line of JSON. [`lp-solve`](apps/lp-solve) solves large linear programs on an NVIDIA GPU and reports the errors. [`vrp-solve`](apps/vrp-solve) plans routes for a VRPLIB file and can compare strategies.
 
 ## Use a library
 

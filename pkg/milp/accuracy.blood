@@ -1,0 +1,44 @@
+/// Measuring how nearly an answer to the relaxation is right, from the model and the answer alone.
+namespace milp
+
+/// Relative errors of an answer to a model's relaxation. All zero means it is exactly optimal.
+@derive(Copy) pub struct Accuracy {
+    /// How far the constraints are missed, over 1 plus the size of their sides.
+    pub constraints: f64
+    /// How far variables are outside their limits, over 1 plus the size of those limits.
+    pub limits: f64
+    /// How far reduced costs and prices point at sides that don't exist, over 1 plus the size of the costs.
+    pub prices: f64
+    /// How far apart the objective and what the prices say it should be are, over 1 plus the size of both.
+    pub gap: f64
+}
+
+/// The largest of the four errors.
+pub fn Accuracy.worst(a: Accuracy) -> f64 { std.f64.max(std.f64.max(a.constraints, a.limits), std.f64.max(a.prices, a.gap)) }
+
+/// The errors of these `values`, one per variable, and `prices`, one per constraint, as in [[Relaxed]]. Sizes
+/// are Euclidean norms, as is usual when comparing solvers of this kind.
+pub fn Model.accuracy(m: Model, values: Vec<f64>, prices: Vec<f64>) -> Accuracy needs { std.tasks.Tasks } {
+    let at = times(m.rows, values); let pull = times(m.rows.flip(values.len()), prices)
+    let miss = 0.0; let sides = 0.0; let out = 0.0; let ends = 0.0; let wrong = 0.0; let costs = 0.0
+    let primal = 0.0; let dual = 0.0
+    for i in 0..at.len() {
+        let off = std.f64.max(std.f64.max(m.row_lo[i] - at[i], at[i] - m.row_hi[i]), 0.0); let side = widest(m.row_lo[i], m.row_hi[i])
+        miss += off * off; sides += side * side
+        let y = prices[i]; let end = if y > 0.0 { m.row_lo[i] } else { m.row_hi[i] }
+        if y == 0.0 { continue }
+        if end.is_finite() { dual += y * end } else { wrong += y * y }
+    }
+    for j in 0..values.len() {
+        let x = values[j]; let cost = if m.maximize { -m.cost[j] } else { m.cost[j] }; let d = cost - pull[j]
+        let off = std.f64.max(std.f64.max(m.lo[j] - x, x - m.hi[j]), 0.0); let side = widest(m.lo[j], m.hi[j])
+        out += off * off; ends += side * side; costs += cost * cost; primal += cost * x
+        if d == 0.0 { continue }
+        let end = if d > 0.0 { m.lo[j] } else { m.hi[j] }
+        if end.is_finite() { dual += d * end } else { wrong += d * d }
+    }
+    Accuracy {
+        constraints: miss.sqrt() / (1.0 + sides.sqrt()), limits: out.sqrt() / (1.0 + ends.sqrt())
+        prices: wrong.sqrt() / (1.0 + costs.sqrt()), gap: (primal - dual).abs() / (1.0 + primal.abs() + dual.abs())
+    }
+}

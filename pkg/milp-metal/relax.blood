@@ -195,7 +195,7 @@ priv fn Desk.act(d: Desk, g: metal.Gpu, s: milp.Scaled, mut p: milp.Report, act:
 /// processor, so a GPU's rounding can slow the solve down but never make a bound wrong.
 pub fn relax(m: milp.Model, opt: milp.RelaxOptions) -> milp.Relaxed needs { metal.Driver, std.tasks.Tasks } fails { metal.Error } {
     let from = std.perf.now_ns()
-    if m.trimmed() is .Some(t) { return t.restored(m, relax(t.model, opt.after(from))?) }
+    if m.simpler() is .Some(t) { return t.restored(m, relax(t.model, t.options(m, opt, from))?, opt) }
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
     let run = m.begin_relax(opt, true)
