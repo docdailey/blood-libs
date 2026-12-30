@@ -3,6 +3,7 @@ Package {
     name: "metal"
     version: "0.1.0"
     caps: []
+    test_caps: [.Fs, .Env]
     ffi: .Some { value: Ffi {
         symbols: ["blood_metal_*"]
         macos: Link {

@@ -1,0 +1,382 @@
+/// Text to token numbers and back, for the byte-level BPE vocabularies that `tokenizer.json` files hold.
+///
+/// Text is first cut around the vocabulary's own marks (such as `<|im_end|>`), then into pieces by a
+/// fixed rule, and each piece's bytes are merged pair by pair in the order the vocabulary ranks them.
+/// A vocabulary that asks for composed text (Unicode NFC) gets it.
+namespace llm
+
+/// The rule Qwen and other recent vocabularies cut text by before merging. `piece_end` follows it by hand.
+priv const SPLIT: str = r#"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+
+/// A mark the vocabulary adds beside its merged pieces: matched whole, wherever it appears in text.
+priv struct Mark { text: Vec<u8>, id: u32, special: bool }
+
+/// A vocabulary, from [[Tokenizer.from_json]].
+pub struct Tokenizer {
+    /// The bytes each token stands for, by number. Empty for a number that isn't used.
+    priv pieces: Vec<Vec<u8>>
+    priv ids: Map<Vec<u8>, u32>
+    /// Two tokens side by side, as `left << 32 | right`, to `rank << 32 | merged token`.
+    priv merges: Map<u64, u64>
+    /// The token for each single byte.
+    priv single: Vec<u32>
+    /// Longest first.
+    priv marks: Vec<Mark>
+    /// Whether some mark starts with this byte.
+    priv starts: Vec<bool>
+    /// Whether text is put in Unicode's composed form first.
+    priv compose: bool
+}
+
+/// Vocabulary files write each byte as one character. Which byte `c` stands for.
+priv fn byte_of(c: u32) -> u8 fails { Error } {
+    if (c >= 33 && c <= 126) || (c >= 161 && c <= 172) || (c >= 174 && c <= 255) { return c.to_u8() }
+    if c >= 0x100 && c <= 0x120 { return (c - 0x100).to_u8() }
+    if c == 0x121 { return 127 }
+    if c >= 0x122 && c <= 0x142 { return (c - 0x122 + 128).to_u8() }
+    if c == 0x143 { return 173 }
+    fail .BadVocabulary { why: "a token holds code point $c, which stands for no byte" }
+}
+
+priv fn raw(piece: str) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    for c in piece.chars() { out.push(byte_of(c)?) }
+    out
+}
+
+priv fn id_in(ids: Map<Vec<u8>, u32>, bytes: [u8]) -> u32 fails { Error } {
+    let .Some(i) = ids.index_of_slice_opt(bytes) else { fail .BadVocabulary { why: "a merge names a token that isn't in the vocabulary" } }
+    ids.values_view()[i]
+}
+
+/// Whether the file cuts text the way `piece_end` does.
+priv fn known_split(root: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(pre) = root.opt_field("pre_tokenizer")? else { return false }
+    if !(pre.kind()? is .Object) || pre.str_or("type", "")? != "Sequence" { return false }
+    let steps = pre.field("pretokenizers")?
+    let .Some(cut) = steps.next_elem()? else { return false }
+    let .Some(bytes) = steps.next_elem()? else { return false }
+    if steps.next_elem()? is .Some(_) { return false }
+    if cut.str_or("type", "")? != "Split" || cut.str_or("behavior", "")? != "Isolated" || cut.bool_or("invert", false)? { return false }
+    let .Some(rule) = cut.field("pattern")?.opt_str("Regex")? else { return false }
+    rule == SPLIT && bytes.str_or("type", "")? == "ByteLevel" && !bytes.bool_or("add_prefix_space", false)? && !bytes.bool_or("use_regex", false)?
+}
+
+/// Makes `pieces` at least `need` long, with empty ones.
+priv fn grow(mut pieces: Vec<Vec<u8>>, need: u64) {
+    if pieces.len() < need {
+        pieces.reserve(need - pieces.len())
+        while pieces.len() < need { pieces.push([]) }
+    }
+}
+
+priv fn parsed(json: [u8]) -> Tokenizer fails { Error, std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    let model = root.field("model")?
+    if model.str_or("type", "")? != "BPE" { fail .BadVocabulary { why: "only BPE vocabularies are known" } }
+    if !known_split(root)? { fail .BadVocabulary { why: "it cuts text into pieces by a rule this library doesn't know" } }
+    let compose = false
+    if root.opt_field("normalizer")? is .Some(n) && n.kind()? is .Object {
+        if n.str_or("type", "")? != "NFC" { fail .BadVocabulary { why: "it rewrites text first by a rule this library doesn't know" } }
+        compose = true
+    }
+    let pieces: Vec<Vec<u8>> = []
+    let ids: Map<Vec<u8>, u32> = Map.new()
+    let vocab = model.field("vocab")?
+    while vocab.next_field()? is .Some(f) {
+        let id = f.value.as_u64()?
+        if id > 16_000_000 { fail .BadVocabulary { why: "token number $id is too large" } }
+        let bytes = raw(f.key_str()?)?
+        grow(mut pieces, id + 1)
+        pieces[id] = bytes.clone()
+        ids.insert(move bytes, id.to_u32())
+    }
+    let single: Vec<u32> = []
+    for b in 0..256u64 {
+        let one: Vec<u8> = [b.to_u8()]
+        let .Some(i) = ids.index_of_slice_opt(one) else { fail .BadVocabulary { why: "no token for byte $b" } }
+        single.push(ids.values_view()[i])
+    }
+    let merges: Map<u64, u64> = Map.new()
+    let list = model.field("merges")?
+    let rank: u64 = 0
+    while list.next_elem()? is .Some(m) {
+        // Either ["left", "right"] or "left right".
+        let left: Vec<u8> = []
+        let right: Vec<u8> = []
+        if m.kind()? is .Array {
+            left = raw(m.index(0)?.as_str()?)?
+            right = raw(m.index(1)?.as_str()?)?
+        } else {
+            let both = m.as_str()?
+            let at = both.find(" ") catch { NotFound => fail .BadVocabulary { why: "a merge isn't two tokens" } }
+            left = raw(both[..at])?
+            right = raw(both[at + 1..])?
+        }
+        let a = id_in(ids, left)?
+        let b = id_in(ids, right)?
+        left.append_copy(right)
+        let merged = id_in(ids, left)?
+        merges.insert(a.to_u64() << 32 | b.to_u64(), rank << 32 | merged.to_u64())
+        rank += 1
+    }
+    let marks: Vec<Mark> = []
+    let starts: Vec<bool> = Vec.filled(256, false)
+    if root.opt_field("added_tokens")? is .Some(found) {
+        let added = found
+        while added.next_elem()? is .Some(a) {
+            let id = a.field("id")?.as_u64()?
+            if id > 16_000_000 { fail .BadVocabulary { why: "token number $id is too large" } }
+            let text: Vec<u8> = std.bytes.of_str(a.field("content")?.as_str()?)
+            if text.len() == 0 { continue }
+            if a.bool_or("lstrip", false)? || a.bool_or("rstrip", false)? || a.bool_or("single_word", false)? || a.bool_or("normalized", false)? { fail .BadVocabulary { why: "a mark that trims or needs word edges isn't known" } }
+            grow(mut pieces, id + 1)
+            pieces[id] = text.clone()
+            starts[text[0].to_u64()] = true
+            marks.push(Mark { text, id: id.to_u32(), special: a.bool_or("special", false)? })
+        }
+    }
+    marks.sort_by { a, b => b.text.len().cmp(a.text.len()) }
+    Tokenizer { pieces, ids, merges, single, marks, starts, compose }
+}
+
+/// Reads a `tokenizer.json`.
+pub fn Tokenizer.from_json(json: [u8]) -> Tokenizer fails { Error } {
+    try { parsed(json)? } catch {
+        std.json.Bad { at, expected, .. } => fail .BadVocabulary { why: "it isn't the JSON it should be: at byte $at it needed $expected" },
+        _ => ?,
+    }
+}
+
+/// How many token numbers there are, used or not.
+pub fn Tokenizer.len(t: Tokenizer) -> u64 { t.pieces.len() }
+
+/// The number of the mark written `text`, such as `<|im_end|>`.
+pub fn Tokenizer.mark(t: Tokenizer, text: str) -> Option<u32> {
+    let want: [u8] = text
+    for m in t.marks { if m.text.view_of().eq(want) { return .Some(m.id) } }
+    .None
+}
+
+/// Whether `id` is a mark that controls the model rather than text to show.
+pub fn Tokenizer.is_special(t: Tokenizer, id: u32) -> bool {
+    for m in t.marks { if m.id == id { return m.special } }
+    false
+}
+
+priv fn fold(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    // The long s counts as an s.
+    if c == 0x17F { return 's' }
+    c
+}
+
+priv fn other(c: u32) -> bool { !is_space(c) && !is_letter(c) && !is_number(c) }
+priv fn line_end(c: u32) -> bool { c == '\r' || c == '\n' }
+
+/// Where the piece that starts at `i` ends, following `SPLIT`: its alternatives in order, first match wins.
+priv fn piece_end(c: [u32], i: u64) -> u64 {
+    let n = c.len()
+    let x = c[i]
+    // 's 't 're 've 'm 'll 'd, in either case.
+    if x == '\'' && i + 1 < n {
+        let d = fold(c[i + 1])
+        if d == 's' || d == 't' || d == 'm' || d == 'd' { return i + 2 }
+        if i + 2 < n {
+            let e = fold(c[i + 2])
+            if (d == 'r' && e == 'e') || (d == 'v' && e == 'e') || (d == 'l' && e == 'l') { return i + 3 }
+        }
+    }
+    // Letters, with at most one character before them that is no letter, number or line end.
+    let word = if is_letter(x) { i } else if !line_end(x) && !is_number(x) && i + 1 < n && is_letter(c[i + 1]) { i + 1 } else { n }
+    if word < n {
+        let j = word
+        while j < n && is_letter(c[j]) { j += 1 }
+        return j
+    }
+    // One number character.
+    if is_number(x) { return i + 1 }
+    // Anything but letters, numbers and white space, with a space before it at most, and the line ends after it.
+    let j = if x == ' ' && i + 1 < n && other(c[i + 1]) { i + 1 } else { i }
+    if other(c[j]) {
+        while j < n && other(c[j]) { j += 1 }
+        while j < n && line_end(c[j]) { j += 1 }
+        return j
+    }
+    // White space. Up to its last line end, if it has one.
+    let e = i
+    let lines = i
+    while e < n && is_space(c[e]) {
+        e += 1
+        if line_end(c[e - 1]) { lines = e }
+    }
+    if lines > i { return lines }
+    // Otherwise all of it, less the last one when text follows, which then starts the next piece.
+    if e == n || e - i == 1 { e } else { e - 1 }
+}
+
+/// Merges one piece's bytes into tokens.
+priv fn Tokenizer.merge(t: Tokenizer, bytes: [u8], mut out: Vec<u32>) {
+    let syms: Vec<u32> = []
+    for b in bytes { syms.push(t.single[b.to_u64()]) }
+    let ranks = t.merges.values_view()
+    loop {
+        // The best-ranked pair anywhere in the piece.
+        let best = std.u64.MAX
+        let pair: u64 = 0
+        for i in 1..syms.len() {
+            let key = syms[i - 1].to_u64() << 32 | syms[i].to_u64()
+            if t.merges.index_of_opt(key) is .Some(at) && ranks[at] < best {
+                best = ranks[at]
+                pair = key
+            }
+        }
+        if best == std.u64.MAX { break }
+        // Joined wherever it occurs, left to right.
+        let merged = (best & 0xFFFF_FFFF).to_u32()
+        let w: u64 = 0
+        let r: u64 = 0
+        while r < syms.len() {
+            if r + 1 < syms.len() && (syms[r].to_u64() << 32 | syms[r + 1].to_u64()) == pair {
+                syms[w] = merged
+                r += 2
+            } else {
+                syms[w] = syms[r]
+                r += 1
+            }
+            w += 1
+        }
+        syms.truncate(w)
+    }
+    out.append_copy(syms)
+}
+
+priv fn utf8_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+/// Cuts characters into pieces and merges each. `b` is the same text as bytes.
+priv fn Tokenizer.cut(t: Tokenizer, chars: [u32], b: [u8], mut out: Vec<u32>) {
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < chars.len() {
+        let to = piece_end(chars, at)
+        let bytes: u64 = 0
+        for k in at..to { bytes += utf8_len(chars[k]) }
+        t.merge(b[from..from + bytes], mut out)
+        from += bytes
+        at = to
+    }
+}
+
+/// Text with no marks in it.
+priv fn Tokenizer.plain(t: Tokenizer, b: [u8], mut out: Vec<u32>) {
+    let chars: Vec<u32> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i].to_u32()
+        let n: u64 = if x < 0x80 { 1 } else if x < 0xE0 { 2 } else if x < 0xF0 { 3 } else { 4 }
+        if i + n > b.len() { break }
+        let c = x
+        if n == 2 { c = (x & 0x1F) << 6 | (b[i + 1].to_u32() & 0x3F) }
+        if n == 3 { c = (x & 0x0F) << 12 | (b[i + 1].to_u32() & 0x3F) << 6 | (b[i + 2].to_u32() & 0x3F) }
+        if n == 4 { c = (x & 0x07) << 18 | (b[i + 1].to_u32() & 0x3F) << 12 | (b[i + 2].to_u32() & 0x3F) << 6 | (b[i + 3].to_u32() & 0x3F) }
+        i += n
+        chars.push(c)
+    }
+    if !t.compose || !unsettled(chars) {
+        t.cut(chars, b, mut out)
+        return
+    }
+    let fixed = composed(chars)
+    let again: Vec<u8> = []
+    for c in fixed {
+        if c < 0x80 { again.push(c.to_u8()) } else if c < 0x800 {
+            again.push((0xC0 | c >> 6).to_u8())
+            again.push((0x80 | c & 0x3F).to_u8())
+        } else if c < 0x10000 {
+            again.push((0xE0 | c >> 12).to_u8())
+            again.push((0x80 | c >> 6 & 0x3F).to_u8())
+            again.push((0x80 | c & 0x3F).to_u8())
+        } else {
+            again.push((0xF0 | c >> 18).to_u8())
+            again.push((0x80 | c >> 12 & 0x3F).to_u8())
+            again.push((0x80 | c >> 6 & 0x3F).to_u8())
+            again.push((0x80 | c & 0x3F).to_u8())
+        }
+    }
+    t.cut(fixed, again, mut out)
+}
+
+/// The mark that starts at byte `at` of `b`, if one does: its place in `marks`.
+priv fn Tokenizer.mark_at(t: Tokenizer, b: [u8], at: u64) -> Option<u64> {
+    if !t.starts[b[at].to_u64()] { return .None }
+    for i in 0..t.marks.len() {
+        let m: [u8] = t.marks[i].text
+        if at + m.len() <= b.len() && b[at..at + m.len()].eq(m) { return .Some(i) }
+    }
+    .None
+}
+
+/// The tokens for `text`. Marks written in the text, such as `<|im_end|>`, become their own tokens;
+/// nothing is added at the start or the end.
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let b: [u8] = text
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        if t.mark_at(b, at) is .Some(m) {
+            if at > from { t.plain(b[from..at], mut out) }
+            out.push(t.marks[m].id)
+            at += t.marks[m].text.len()
+            from = at
+        } else {
+            at += 1
+        }
+    }
+    if from < b.len() { t.plain(b[from..], mut out) }
+    out
+}
+
+/// The bytes that tokens stand for, end to end. They need not be whole characters: a character can be
+/// split across tokens.
+pub fn Tokenizer.bytes(t: Tokenizer, ids: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for id in ids { if id.to_u64() < t.pieces.len() { out.append_copy(t.pieces[id.to_u64()]) } }
+    out
+}
+
+/// The text that tokens stand for. Bytes that make no character come out as U+FFFD.
+pub fn Tokenizer.decode(t: Tokenizer, ids: [u32]) -> str { std.text.from_utf8_lossy(t.bytes(ids)) }
+
+/// Text arriving a token at a time: holds back the bytes of a character until all of them are in.
+pub struct Stream { priv held: Vec<u8> }
+
+/// An empty stream.
+pub fn Stream.new() -> Stream { Stream { held: [] } }
+
+/// Adds one token and returns the text that is now complete, which may be nothing.
+pub fn Tokenizer.feed(t: Tokenizer, mut s: Stream, id: u32) -> str {
+    if id.to_u64() < t.pieces.len() { s.held.append_copy(t.pieces[id.to_u64()]) }
+    // A character's last bytes may still be on their way: find where the last one starts.
+    let n = s.held.len()
+    let keep: u64 = 0
+    for back in 1..=std.num.min(n, 3) {
+        let x = s.held[n - back]
+        if x >= 0xC0 {
+            let needs: u64 = if x >= 0xF0 { 4 } else if x >= 0xE0 { 3 } else { 2 }
+            if needs > back { keep = back }
+            break
+        }
+        if x < 0x80 { break }
+    }
+    let done = std.text.from_utf8_lossy(s.held.view_of()[..n - keep])
+    s.held = s.held.slice(n - keep, n)
+    done
+}
+
+/// What is still held back, as text, once no more tokens are coming.
+pub fn Stream.finish(mut s: Stream) -> str {
+    let done = std.text.from_utf8_lossy(s.held)
+    s.held = []
+    done
+}

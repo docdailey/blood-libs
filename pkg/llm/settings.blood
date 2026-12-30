@@ -1,0 +1,159 @@
+/// A model's shape, and how the next token is picked from its scores.
+namespace llm
+
+/// A model's shape, from its `config.json`.
+pub struct Settings {
+    /// The family of model, as the file names it, such as `qwen3`.
+    pub family: str
+    /// How many tokens the model knows.
+    pub vocabulary: u64
+    /// How many numbers run through the model for each token.
+    pub width: u64
+    pub layers: u64
+    /// Attention heads asking questions.
+    pub heads: u64
+    /// Attention heads holding keys and values. Divides `heads`.
+    pub shared_heads: u64
+    /// Numbers in each head.
+    pub head_width: u64
+    /// Numbers inside each layer's feed-forward step.
+    pub inner: u64
+    /// Added before the square root when a vector is normalized.
+    pub norm_floor: f64
+    /// The base of the rotation that marks each token's position.
+    pub turn_base: f64
+    /// The most tokens the model was trained to see at once.
+    pub longest: u64
+    /// Whether scoring the next token reuses the table that turns tokens into vectors.
+    pub tied: bool
+    /// Bits each stored weight takes, unless a layer's own shape says otherwise. 0 if the weights aren't packed.
+    pub bits: u64
+    /// How many weights in a row share one scale and offset.
+    pub group: u64
+    /// Tokens that end an answer.
+    pub stop: Vec<u32>
+}
+
+priv fn settings(json: [u8]) -> Settings fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    let heads = c.field("num_attention_heads")?.as_u64()?
+    let width = c.field("hidden_size")?.as_u64()?
+    let stop: Vec<u32> = []
+    if c.opt_field("eos_token_id")? is .Some(found) {
+        let e = found
+        if e.kind()? is .Array {
+            while e.next_elem()? is .Some(x) { stop.push(x.as_u64()?.to_u32()) }
+        } else if e.kind()? is .Number {
+            stop.push(e.as_u64()?.to_u32())
+        }
+    }
+    let bits: u64 = 0
+    let group: u64 = 64
+    if c.opt_field("quantization")? is .Some(q) && q.kind()? is .Object {
+        bits = q.u64_or("bits", 4)?
+        group = q.u64_or("group_size", 64)?
+    }
+    Settings {
+        family: c.str_or("model_type", "")?,
+        vocabulary: c.field("vocab_size")?.as_u64()?,
+        width,
+        layers: c.field("num_hidden_layers")?.as_u64()?,
+        heads,
+        shared_heads: c.u64_or("num_key_value_heads", heads)?,
+        head_width: c.u64_or("head_dim", width / std.num.max(heads, 1))?,
+        inner: c.field("intermediate_size")?.as_u64()?,
+        norm_floor: c.f64_or("rms_norm_eps", 0.000001)?,
+        turn_base: c.f64_or("rope_theta", 10000.0)?,
+        longest: c.u64_or("max_position_embeddings", 4096)?,
+        tied: c.bool_or("tie_word_embeddings", false)?,
+        bits,
+        group,
+        stop,
+    }
+}
+
+/// Reads a `config.json`.
+pub fn Settings.from_json(json: [u8]) -> Settings fails { Error } {
+    let s = try { settings(json)? } catch {
+        std.json.Bad { at, expected, field, .. } => fail .BadSettings { why: "at byte $at it needed $expected${if field is .Some(f) { " for $f" } else { "" }}" },
+    }
+    let sane = s.vocabulary > 0 && s.width > 0 && s.layers > 0 && s.heads > 0 && s.shared_heads > 0 && s.heads % s.shared_heads == 0 && s.head_width > 0 && s.head_width % 2 == 0 && s.inner > 0 && s.group > 0
+    if !sane { fail .BadSettings { why: "a size is zero, or the heads don't divide evenly" } }
+    s
+}
+
+/// How the next token is picked from the model's scores.
+@derive(Copy)
+pub struct Sampling {
+    /// 0 always takes the best-scoring token. Higher spreads the choice wider.
+    pub temperature: f64 = 0.0
+    /// Choose among this many of the best only. 0: no such limit.
+    pub top_k: u64 = 0
+    /// Choose among the best tokens that together make up this share of the probability.
+    pub top_p: f64 = 1.0
+    /// Two samplers with one seed make the same choices.
+    pub seed: u64 = 1
+}
+
+/// Picks tokens, from [[Sampler.new]].
+pub struct Sampler { priv how: Sampling, priv state: u64 }
+
+/// A sampler that starts from `how.seed`.
+pub fn Sampler.new(how: Sampling) -> Sampler { Sampler { how, state: how.seed * 0x9E37_79B9 + 0x2545_F491_4F6C_DD1D } }
+
+/// The best-scoring token, the first of them if several tie.
+pub fn best(scores: [f32]) -> u32 {
+    let at: u64 = 0
+    for i in 1..scores.len() { if scores[i] > scores[at] { at = i } }
+    at.to_u32()
+}
+
+@overflow(wrap)
+priv fn Sampler.next(mut s: Sampler) -> f64 {
+    let x = s.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s.state = x
+    // 53 random bits, as a number from 0 up to but not including 1.
+    ((x * 0x2545_F491_4F6C_DD1D) >> 11).to_f64() / 9_007_199_254_740_992.0
+}
+
+/// Picks the next token from `scores`, one score per token.
+pub fn Sampler.pick(mut s: Sampler, scores: [f32]) -> u32 {
+    let top = best(scores)
+    if s.how.temperature <= 0.0 || s.how.top_k == 1 { return top }
+    // Tokens too unlikely to ever come up are left out before sorting: a trillionth of the best one's chance.
+    let floor = scores[top.to_u64()].to_f64() - 27.6 * s.how.temperature
+    let kept: Vec<(f64, u32)> = []
+    for i in 0..scores.len() { if scores[i].to_f64() >= floor { kept.push((scores[i].to_f64(), i.to_u32())) } }
+    kept.sort_by { a, b => if b.0 > a.0 { Ordering.Greater } else if b.0 < a.0 { Ordering.Less } else { a.1.cmp(b.1) } }
+    if s.how.top_k > 0 && kept.len() > s.how.top_k { kept.truncate(s.how.top_k) }
+    let total = 0.0
+    let chance: Vec<f64> = []
+    for k in kept {
+        let c = std.f64.exp((k.0 - kept[0].0) / s.how.temperature)
+        chance.push(c)
+        total += c
+    }
+    // The fewest of the best that reach the wanted share.
+    let n = chance.len()
+    if s.how.top_p < 1.0 {
+        let sum = 0.0
+        for i in 0..chance.len() {
+            sum += chance[i]
+            if sum >= s.how.top_p * total {
+                n = i + 1
+                break
+            }
+        }
+        total = sum
+    }
+    let aim = s.next() * total
+    let sum = 0.0
+    for i in 0..n {
+        sum += chance[i]
+        if aim < sum { return kept[i].1 }
+    }
+    kept[n - 1].1
+}

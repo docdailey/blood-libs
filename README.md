@@ -1,6 +1,6 @@
 # blood-libs
 
-Libraries written in [Blood](https://blood-lang.org/). `milp` and `routing` are pure Blood; the GPU libraries include a little C to reach the system's GPU driver.
+Libraries written in [Blood](https://blood-lang.org/). `milp`, `routing` and `llm` are pure Blood; the GPU libraries include a little C to reach the system's GPU driver.
 
 | Library | What it does |
 |---|---|
@@ -9,10 +9,12 @@ Libraries written in [Blood](https://blood-lang.org/). `milp` and `routing` are 
 | [`metal`](pkg/metal) | Runs compute shaders on Apple GPUs, with common operations ready made |
 | [`cuda`](pkg/cuda) | The same for NVIDIA GPUs |
 | [`milp-metal`](pkg/milp-metal), [`milp-cuda`](pkg/milp-cuda) | Run the relaxation of large `milp` models on a GPU |
+| [`llm`](pkg/llm) | Reads language-model files: weights, settings and vocabulary, with text to tokens and back |
+| [`llm-metal`](pkg/llm-metal) | Runs a language model on an Apple GPU straight from its files. Early: one small model family so far |
 
 [Benchmarks](BENCHMARKS.md) compare five GPUs, cuOpt and HiGHS.
 
-Programs that use them live in `apps/`. [`milp-solve`](apps/milp-solve) solves a problem in MPS format and prints one line of JSON. [`lp-solve`](apps/lp-solve) solves large linear programs on an NVIDIA GPU and reports the errors. [`vrp-solve`](apps/vrp-solve) plans routes for a VRPLIB file and can compare strategies.
+Programs that use them live in `apps/`. [`milp-solve`](apps/milp-solve) solves a problem in MPS format and prints one line of JSON. [`lp-solve`](apps/lp-solve) solves large linear programs on an NVIDIA GPU and reports the errors. [`vrp-solve`](apps/vrp-solve) plans routes for a VRPLIB file and can compare strategies. [`llm-run`](apps/llm-run) answers a prompt with a model in MLX's file format and checks the engine against reference answers.
 
 ## Use a library
 

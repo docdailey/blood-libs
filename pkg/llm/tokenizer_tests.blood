@@ -1,0 +1,133 @@
+// In `llm` itself, to reach `piece_end` and `SPLIT`.
+namespace llm
+
+/// The character a vocabulary file writes for byte `b`.
+priv fn test_letter(b: u32) -> u32 {
+    if (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174 { return b }
+    if b <= 32 { return 0x100 + b }
+    if b == 127 { return 0x121 }
+    if b <= 160 { return 0x122 + b - 128 }
+    0x143
+}
+
+/// A small made-up vocabulary: a token for every byte, numbered as the byte, a few merges, and one mark.
+priv fn test_vocabulary(rule: str, bytes: u32) -> str {
+    let s = "{\"added_tokens\":[{\"id\":300,\"content\":\"<|end|>\",\"special\":true}],\"normalizer\":{\"type\":\"NFC\"},"
+    s.push("\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":${std.json.encode(rule)}},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false}]},")
+    s.push("\"model\":{\"type\":\"BPE\",\"vocab\":{")
+    for b in 0..bytes { s.push("${std.json.encode(std.text.from_scalar(test_letter(b)))}:$b,") }
+    s.push("\"he\":256,\"ll\":257,\"hell\":258,\"hello\":259,\"Ġhello\":260,\"Ã©\":261},")
+    s.push("\"merges\":[[\"h\",\"e\"],[\"l\",\"l\"],[\"he\",\"ll\"],\"hell o\",[\"Ġ\",\"hello\"],[\"Ã\",\"©\"]]}}")
+    s
+}
+
+test "text to tokens and back" {
+    let t = Tokenizer.from_json(test_vocabulary(SPLIT, 256))?
+    assert t.len() == 301
+    assert t.encode("hello hello") == [259u32, 260]
+    assert t.encode("hel") == [256u32, 'l']
+    assert t.encode("hello<|end|>!") == [259u32, 300, '!']
+    assert t.encode("<|end|><|end|>") == [300u32, 300]
+    assert t.encode("<|end") == ['<', '|', 'e', 'n', 'd']
+    assert t.encode("").len() == 0
+    // An e and a separate accent are first composed into é, which this vocabulary has a token for.
+    assert t.encode("e${std.text.from_scalar(0x301)}") == [261u32]
+    assert t.decode([259u32, 300, 260, 261]) == "hello<|end|> helloé"
+    assert t.mark("<|end|>") == .Some(300) && t.mark("<|start|>") == .None
+    assert t.is_special(300) && !t.is_special(259)
+}
+
+test "a character split across tokens waits until it is whole" {
+    let t = Tokenizer.from_json(test_vocabulary(SPLIT, 256))?
+    let s = Stream.new()
+    // 日 is the bytes E6 97 A5.
+    assert t.feed(mut s, 'h') == "h"
+    assert t.feed(mut s, 0xE6) == ""
+    assert t.feed(mut s, 0x97) == ""
+    assert t.feed(mut s, 0xA5) == "日"
+    assert t.feed(mut s, 261) == "é"
+    assert t.feed(mut s, 0xE6) == ""
+    assert s.finish().len() > 0
+    assert s.finish() == ""
+}
+
+test "vocabularies this library doesn't know are refused" {
+    let other_rule = try { let _ = Tokenizer.from_json(test_vocabulary("\\s+", 256))?; false } catch { Error.BadVocabulary { .. } => true, _ => ? }
+    assert other_rule
+    let missing_byte = try { let _ = Tokenizer.from_json(test_vocabulary(SPLIT, 255))?; false } catch { Error.BadVocabulary { .. } => true, _ => ? }
+    assert missing_byte
+    let not_json = try { let _ = Tokenizer.from_json("{\"model\":")?; false } catch { Error.BadVocabulary { .. } => true, _ => ? }
+    assert not_json
+}
+
+priv fn test_pieces(text: str) -> Vec<str> {
+    let chars: Vec<u32> = []
+    for c in text.chars() {
+        let x: u32 = c
+        chars.push(x)
+    }
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < chars.len() {
+        let to = piece_end(chars, at)
+        let piece = ""
+        for k in at..to { piece.push(std.text.from_scalar(chars[k])) }
+        out.push(piece)
+        at = to
+    }
+    out
+}
+
+// What the tokenizers library itself cuts these into.
+test "text is cut into pieces as the rule says" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("Hello, world!", ["Hello", ",", " world", "!"]),
+        ("don't stop", ["don", "'t", " stop"]),
+        ("I'LL go; he'd say it's 'quoted'", ["I", "'LL", " go", ";", " he", "'d", " say", " it", "'s", " '", "quoted", "'"]),
+        ("x  y   z", ["x", " ", " y", "  ", " z"]),
+        ("a\nb\n\n  c", ["a", "\n", "b", "\n\n", " ", " c"]),
+        ("  \n  \n  x", ["  \n  \n", " ", " x"]),
+        ("tab\tword\t\t2", ["tab", "\tword", "\t", "\t", "2"]),
+        ("3.14 and 2,718", ["3", ".", "1", "4", " and", " ", "2", ",", "7", "1", "8"]),
+        ("(note) [1] {x}", ["(note", ")", " [", "1", "]", " {", "x", "}"]),
+        (" ...\n\nnext", [" ...\n\n", "next"]),
+        ("end.  ", ["end", ".", "  "]),
+        ("日本語 text", ["日本語", " text"]),
+        ("1st 2nd", ["1", "st", " ", "2", "nd"]),
+        ("'re 'RE 'r 'x", ["'re", " '", "RE", " '", "r", " '", "x"]),
+        ("\r\n\r\nwin", ["\r\n\r\n", "win"]),
+        ("hi !?\n", ["hi", " !?\n"]),
+        ("x=1+2", ["x", "=", "1", "+", "2"]),
+        ("naïve café", ["naïve", " café"]),
+        ("emoji 😀🎉 ok", ["emoji", " 😀🎉", " ok"]),
+        ("'", ["'"]),
+        (" ", [" "]),
+        ("a \n b", ["a", " \n", " b"]),
+        ("\tindent", ["\tindent"]),
+    ]
+    for c in cases { assert test_pieces(c.0) == c.1 }
+    // A no-break space and an em space are white space too.
+    let wide = "a${std.text.from_scalar(0xA0)}b${std.text.from_scalar(0x2003)}c"
+    assert test_pieces(wide) == ["a", "${std.text.from_scalar(0xA0)}b", "${std.text.from_scalar(0x2003)}c"]
+}
+
+// What Unicode's own data says these compose into.
+test "characters compose" {
+    let cases: Vec<(Vec<u32>, Vec<u32>)> = [
+        ([0x61, 0x301], [0xE1]),
+        ([0x1100, 0x1161, 0x11A8], [0xAC01]),
+        ([0x44, 0x307, 0x323], [0x1E0C, 0x307]),
+        ([0x41, 0x30A], [0xC5]),
+        ([0x212B], [0xC5]),
+        ([0x1E0A, 0x323], [0x1E0C, 0x307]),
+        ([0x65E5, 0x672C], [0x65E5, 0x672C]),
+        ([0xD55C], [0xD55C]),
+        ([0x61, 0x315, 0x300, 0x5AE, 0x300, 0x62], [0xE0, 0x5AE, 0x300, 0x315, 0x62]),
+        ([0x3B1, 0x313, 0x301, 0x345], [0x1F84]),
+        ([0x915, 0x93C], [0x915, 0x93C]),
+        ([0x9C7, 0x9BE], [0x9CB]),
+        ([0x301, 0x61], [0x301, 0x61]),
+    ]
+    for c in cases { assert composed(c.0) == c.1 }
+    assert !unsettled([0x48, 0xE9, 0x65E5, 0x416]) && unsettled([0x65, 0x301]) && unsettled([0x212B])
+}

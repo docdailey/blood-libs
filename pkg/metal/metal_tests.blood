@@ -229,3 +229,38 @@ test "sparse products with long, short and empty rows" {
         assert bad
     }
 }
+
+test "a file mapped as a buffer" {
+    provide { metal.Driver, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("metal-map")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "numbers.bin")
+        // 40,000 floats: more than one page, and not a whole number of pages.
+        let raw = std.bytes.Bytes.new()
+        for i in 0..40_000u32 { raw.push_u32_le((i.to_f32() * 0.5).to_bits()) }
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move raw))?
+        let g = metal.Gpu.open()?
+        defer metal.Gpu.close(move g)
+        let file = g.map_file(path)?
+        assert file.bytes == 160_000
+        assert g.read(file, 39_999, 1)?[0] == 19_999.5
+        g.compile("${HEAD}kernel void twice(device const float *a [[buffer(0)]], device float *out [[buffer(1)]], uint i [[thread_position_in_grid]]) { out[i] = 2.0f * a[i]; }")?
+        let out = g.buffer(100)?
+        let p = metal.Plan.new()
+        // Starts at float 30,000.
+        p.pass(metal.Pass { kernel: g.kernel("twice")?, threads: metal.Grid { x: 100, y: 1, z: 1 }, buffers: [file, out], offsets: [120_000] })
+        let _ = g.run(p, 1)?
+        let got = g.read(out, 0, 100)?
+        for i in 0..100u64 { assert got[i] == (30_000 + i).to_f32() }
+        // It can't be written to.
+        let refused = try { g.write(file, 0, [1.0f32])?; false } catch { metal.Error.BadBuffer => true, _ => ? }
+        assert refused
+        let fill = metal.Plan.new()
+        fill.fill(file, 0)
+        let stopped = try { let _ = g.run(fill, 1)?; false } catch { metal.Error.Failed { .. } => true, _ => ? }
+        assert stopped
+        let missing = try { let _ = g.map_file(std.path.join(dir.path(), "nothing"))?; false } catch { metal.Error.Failed { .. } => true, _ => ? }
+        assert missing
+        g.free(file)
+    }
+}

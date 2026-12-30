@@ -1,0 +1,56 @@
+namespace llm.tests
+
+/// A made-up safetensors file: its header, then zeros for the numbers.
+fn file(header: str, numbers: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(header.len())
+    out.push_str(header)
+    out.resize(out.len() + numbers, 0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "a weights header" {
+    let header = r#"{"__metadata__":{"format":"mlx"},"layer.weight":{"dtype":"U32","shape":[4,2],"data_offsets":[0,32]},"layer.scales":{"dtype":"BF16","shape":[4,1],"data_offsets":[32,40]},"one":{"dtype":"F32","shape":[],"data_offsets":[40,44]}}"#
+    let f = file(header, 44)
+    let n = llm.header_len(f.view_of()[0..8])?
+    assert n == header.len()
+    let ts = llm.tensors(f.view_of()[8..8 + n], f.len())?
+    assert ts.len() == 3
+    assert ts[0].name == "layer.weight" && ts[0].kind == llm.Kind.U32 && ts[0].shape == [4u64, 2] && ts[0].from == 8 + n && ts[0].bytes == 32
+    assert ts[1].kind == llm.Kind.BF16 && ts[1].from == 8 + n + 32 && ts[1].count() == 4
+    assert ts[2].shape.len() == 0 && ts[2].count() == 1 && ts[2].bytes == 4
+}
+
+fn refused(header: str, numbers: u64) -> bool fails { llm.Error } {
+    let f = file(header, numbers)
+    try { let _ = llm.tensors(f.view_of()[8..8 + header.len()], f.len())?; false } catch { llm.Error.BadWeights { .. } => true, _ => ? }
+}
+
+test "weights headers that don't add up are refused" {
+    // The size disagrees with the shape.
+    assert refused(r#"{"a":{"dtype":"F32","shape":[3],"data_offsets":[0,8]}}"#, 8)?
+    // Past the end of the file.
+    assert refused(r#"{"a":{"dtype":"F32","shape":[3],"data_offsets":[0,12]}}"#, 8)?
+    // A type nobody has heard of.
+    assert refused(r#"{"a":{"dtype":"F12","shape":[3],"data_offsets":[0,12]}}"#, 12)?
+    // Not JSON.
+    assert refused(r#"{"a":{"dtype":"F32","shape":[3],"data_offsets":[0,12]"#, 12)?
+    assert !refused(r#"{"a":{"dtype":"F32","shape":[3],"data_offsets":[0,12]}}"#, 12)?
+    let short = try { let _ = llm.header_len([1u8, 2, 3])?; false } catch { llm.Error.BadWeights { .. } => true, _ => ? }
+    assert short
+}
+
+test "letters, numbers and white space" {
+    let v1: Vec<u32> = ['a', 'Z', 0xE9, 0x3B1, 0x416, 0x65E5, 0xD55C, 0x5D0, 0x627, 0xE01, 0x905, 0x1E9E, 0x1F00]
+    for c in v1 { assert llm.is_letter(c) }
+    let v2: Vec<u32> = ['0', ' ', '_', '-', 0xD7, 0x301, 0x200B, 0x1F600, 0x2460, 0x660, 0x3000]
+    for c in v2 { assert !llm.is_letter(c) }
+    let v3: Vec<u32> = ['7', 0xB2, 0xBD, 0x2460, 0x2167, 0x660, 0x966, 0xFF11]
+    for c in v3 { assert llm.is_number(c) }
+    let v4: Vec<u32> = ['x', ' ', '.', 0x65E5, 0x301]
+    for c in v4 { assert !llm.is_number(c) }
+    let v5: Vec<u32> = [' ', 9, 10, 13, 0x85, 0xA0, 0x2003, 0x2028, 0x3000]
+    for c in v5 { assert llm.is_space(c) }
+    let v6: Vec<u32> = ['a', 0, 0x200B, 0x2060, 0xFEFF]
+    for c in v6 { assert !llm.is_space(c) }
+}

@@ -1,0 +1,17 @@
+# llm-run
+
+Answers a prompt with a language model on an Apple GPU, and checks the engine ([`llm-metal`](../../pkg/llm-metal)) against reference answers.
+
+```sh
+blood build llm_run.main --release -o llm-run
+./llm-run run MODEL "Why is the sky blue?"
+```
+
+`MODEL` is a folder in MLX's format, such as [`mlx-community/Qwen3-0.6B-4bit`](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit), holding `config.json`, `tokenizer.json` and `model.safetensors`.
+
+- `run MODEL PROMPT` writes the answer as it comes, then how fast it went. `--max N` limits the tokens written (256). `--temp`, `--top-p`, `--top-k` and `--seed` choose how the next token is picked; without them the best one is always taken. `--think` lets a Qwen 3 model think first. `--raw` continues the text as given instead of treating it as a question. `--room N` sets how many tokens fit (4096).
+- `check MODEL FORWARD.json` puts each case's tokens through the model and compares, after every token, the best next tokens and their scores with the reference, then the tokens that follow when the best is always taken.
+- `check-tokens MODEL CASES.jsonl` compares text-to-token results with a reference.
+- `profile MODEL [TOKENS]` shows what each kind of GPU pass costs once that many tokens are in.
+
+The reference files for `check` and `check-tokens` come from MLX and the `tokenizers` library: `python3 tools/reference.py MODEL OUT` writes them. They are made from a downloaded model, so they are not kept in this repository. `tools/mlx_speed.py MODEL` times MLX itself for comparison.

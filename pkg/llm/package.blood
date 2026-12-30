@@ -1,0 +1,6 @@
+/// `llm`: reads language-model files (weights, settings, vocabulary) and turns text into tokens and back, in pure Blood with no FFI.
+Package {
+    name: "llm"
+    version: "0.1.0"
+    caps: []
+}

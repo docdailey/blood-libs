@@ -2,8 +2,13 @@
 // Nothing here is reached with an unchecked number: every call validates what Blood passes in.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 @interface BloodMetal : NSObject
 @property id<MTLDevice> device;
@@ -12,6 +17,7 @@
 @property NSMutableArray<id<MTLComputePipelineState>> *kernels;
 @property NSMutableArray *buffers; // NSNull once freed
 @property NSMutableIndexSet *spare;
+@property NSMutableIndexSet *mapped; // buffers that are files: read-only
 @property NSString *why;
 @end
 @implementation BloodMetal
@@ -24,6 +30,7 @@
 
 #define ME BloodMetal *m = (__bridge BloodMetal *)(void *)h
 enum { MAX_BUFFERS = 29, AT_VALUES = 29, AT_ROUND = 30 };
+#define START(w) ((uint64_t)(w)[0] | (uint64_t)(w)[1] << 32)
 enum { OP_RUN = 0, OP_BARRIER = 1, OP_COPY = 2, OP_FILL = 3, OP_INDIRECT = 4 };
 
 static uint64_t say(uint8_t *out, size_t room, NSString *text) {
@@ -39,6 +46,14 @@ static id<MTLBuffer> buf(BloodMetal *m, uint64_t b) {
     return x == NSNull.null ? nil : x;
 }
 static int fits(id<MTLBuffer> b, uint64_t at, uint64_t bytes) { return b && at <= b.length && bytes <= b.length - at; }
+// Gives a new buffer a number, reusing a freed one's.
+static int64_t keep(BloodMetal *m, id<MTLBuffer> b) {
+    NSUInteger at = m.spare.firstIndex;
+    if (at == NSNotFound) { [m.buffers addObject:b]; return (int64_t)m.buffers.count - 1; }
+    [m.spare removeIndex:at];
+    m.buffers[at] = b;
+    return (int64_t)at;
+}
 
 uint64_t blood_metal_open(void) {
     @autoreleasepool {
@@ -47,7 +62,7 @@ uint64_t blood_metal_open(void) {
         BloodMetal *m = [BloodMetal new];
         m.device = d; m.queue = [d newCommandQueue];
         m.libraries = [NSMutableArray new]; m.kernels = [NSMutableArray new]; m.buffers = [NSMutableArray new];
-        m.spare = [NSMutableIndexSet new]; m.why = @"";
+        m.spare = [NSMutableIndexSet new]; m.mapped = [NSMutableIndexSet new]; m.why = @"";
         return (uint64_t)CFBridgingRetain(m);
     }
 }
@@ -116,21 +131,42 @@ int64_t blood_metal_buffer(uint64_t h, uint64_t bytes, uint32_t hidden) {
         if (bytes > m.device.maxBufferLength) return -1;
         id<MTLBuffer> b = [m.device newBufferWithLength:MAX(bytes, 16) options:hidden ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared];
         if (!b) return -1;
-        NSUInteger at = m.spare.firstIndex;
-        if (at == NSNotFound) { [m.buffers addObject:b]; return (int64_t)m.buffers.count - 1; }
-        [m.spare removeIndex:at];
-        m.buffers[at] = b;
-        return (int64_t)at;
+        return keep(m, b);
+    }
+}
+
+// Maps a whole file as a buffer without copying it: the GPU reads the file's own pages. Read-only. `size` gets the
+// file's length in bytes.
+int64_t blood_metal_map(uint64_t h, const uint8_t *path, size_t len, uint64_t *size, size_t room) {
+    @autoreleasepool {
+        ME;
+        if (!room) return -1;
+        int fd = open(str(path, len).fileSystemRepresentation, O_RDONLY);
+        if (fd < 0) { m.why = [NSString stringWithFormat:@"%s: %s", str(path, len).UTF8String, strerror(errno)]; return -1; }
+        struct stat st;
+        if (fstat(fd, &st) || st.st_size <= 0) { close(fd); m.why = @"not a file with something in it"; return -1; }
+        size_t page = (size_t)getpagesize(), whole = ((size_t)st.st_size + page - 1) / page * page;
+        if (whole > m.device.maxBufferLength) { close(fd); m.why = @"the file is larger than one buffer can be"; return -1; }
+        void *at = mmap(NULL, whole, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        if (at == MAP_FAILED) { m.why = [NSString stringWithFormat:@"mapping failed: %s", strerror(errno)]; return -1; }
+        id<MTLBuffer> b = [m.device newBufferWithBytesNoCopy:at length:whole options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) { munmap(p, n); }];
+        if (!b) { munmap(at, whole); m.why = @"the GPU refused the mapping"; return -1; }
+        size[0] = (uint64_t)st.st_size;
+        int64_t k = keep(m, b);
+        [m.mapped addIndex:(NSUInteger)k];
+        return k;
     }
 }
 // Work already under way keeps the memory alive until it finishes.
-void blood_metal_free(uint64_t h, uint64_t b) { ME; if (buf(m, b)) { m.buffers[b] = NSNull.null; [m.spare addIndex:b]; } }
+void blood_metal_free(uint64_t h, uint64_t b) { ME; if (buf(m, b)) { m.buffers[b] = NSNull.null; [m.spare addIndex:b]; [m.mapped removeIndex:b]; } }
 
 static int64_t move(uint64_t h, uint64_t b, uint64_t at, void *outside, uint64_t bytes, int in) {
     @autoreleasepool {
         ME;
         id<MTLBuffer> x = buf(m, b);
         if (!fits(x, at, bytes)) return -1;
+        if (in && [m.mapped containsIndex:b]) return -1;
         if (!bytes) return 0;
         if (x.storageMode == MTLStorageModeShared) {
             if (in) memcpy((char *)x.contents + at, outside, bytes); else memcpy(outside, (char *)x.contents + at, bytes);
@@ -158,19 +194,19 @@ MOVES(float, f32) MOVES(uint32_t, u32) MOVES(int32_t, i32) MOVES(uint8_t, u8) MO
 static size_t check(BloodMetal *m, const uint32_t *p, size_t left) {
     if (!left) return 0;
     if (p[0] == OP_BARRIER) return 1;
-    if (p[0] == OP_COPY) return left >= 6 && p[5] % 4 == 0 && p[2] % 4 == 0 && p[4] % 4 == 0 && fits(buf(m, p[1]), p[2], p[5]) && fits(buf(m, p[3]), p[4], p[5]) ? 6 : 0;
-    if (p[0] == OP_FILL) return left >= 5 && p[2] % 4 == 0 && p[3] % 4 == 0 && fits(buf(m, p[1]), p[2], p[3]) ? 5 : 0;
+    if (p[0] == OP_COPY) return left >= 6 && p[5] % 4 == 0 && p[2] % 4 == 0 && p[4] % 4 == 0 && fits(buf(m, p[1]), p[2], p[5]) && fits(buf(m, p[3]), p[4], p[5]) && ![m.mapped containsIndex:p[3]] ? 6 : 0;
+    if (p[0] == OP_FILL) return left >= 5 && p[2] % 4 == 0 && p[3] % 4 == 0 && fits(buf(m, p[1]), p[2], p[3]) && ![m.mapped containsIndex:p[1]] ? 5 : 0;
     if (p[0] != OP_RUN && p[0] != OP_INDIRECT) return 0;
-    // op kernel gx gy gz tx ty tz nbuf nval nlocal
+    // op kernel gx gy gz tx ty tz nbuf nval nlocal, then per buffer: number, start (low half), start (high half)
     if (left < 11 || p[1] >= m.kernels.count || p[8] > MAX_BUFFERS || p[9] > 1024 || p[10] > 8) return 0;
-    size_t len = 11 + 2 * (size_t)p[8] + p[9] + p[10];
+    size_t len = 11 + 3 * (size_t)p[8] + p[9] + p[10];
     if (len > left) return 0;
     uint64_t group = (uint64_t)p[5] * p[6] * p[7];
     if (group > m.kernels[p[1]].maxTotalThreadsPerThreadgroup) return 0;
     if (p[0] == OP_INDIRECT && (!group || p[3] % 4 || !fits(buf(m, p[2]), p[3], 12))) return 0;
     uint64_t local = 0;
-    for (uint32_t q = 0; q < p[8]; q++) { id<MTLBuffer> b = buf(m, p[11 + 2 * q]); if (!b || p[12 + 2 * q] >= b.length || p[12 + 2 * q] % 4) return 0; }
-    for (uint32_t q = 0; q < p[10]; q++) { uint32_t v = p[11 + 2 * p[8] + p[9] + q]; if (!v || v % 16) return 0; local += v; }
+    for (uint32_t q = 0; q < p[8]; q++) { id<MTLBuffer> b = buf(m, p[11 + 3 * q]); uint64_t from = START(p + 12 + 3 * q); if (!b || from >= b.length || from % 4) return 0; }
+    for (uint32_t q = 0; q < p[10]; q++) { uint32_t v = p[11 + 3 * p[8] + p[9] + q]; if (!v || v % 16) return 0; local += v; }
     return local > m.device.maxThreadgroupMemoryLength ? 0 : len;
 }
 
@@ -218,7 +254,7 @@ uint64_t blood_metal_start(uint64_t h, const uint32_t *plan, size_t len, uint32_
                 [e setComputePipelineState:k];
                 [e setBytes:at length:sizeof at atIndex:AT_ROUND];
                 const uint32_t *q = p + 11;
-                for (uint32_t n = 0; n < p[8]; n++, q += 2) [e setBuffer:buf(m, q[0]) offset:q[1] atIndex:n];
+                for (uint32_t n = 0; n < p[8]; n++, q += 3) [e setBuffer:buf(m, q[0]) offset:START(q + 1) atIndex:n];
                 if (p[9]) [e setBytes:q length:p[9] * 4 atIndex:AT_VALUES];
                 q += p[9];
                 for (uint32_t n = 0; n < p[10]; n++) [e setThreadgroupMemoryLength:q[n] atIndex:n];

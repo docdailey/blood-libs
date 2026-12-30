@@ -14,6 +14,7 @@ pub extern service Driver {
     fn kernel(h: u64, name: [u8], constants: [u32]) -> i64 = "blood_metal_kernel";
     fn kernel_info(h: u64, k: u64, what: u32) -> u64 = "blood_metal_kernel_info";
     fn buffer(h: u64, bytes: u64, hidden: u32) -> i64 = "blood_metal_buffer";
+    fn map(h: u64, path: [u8], mut size: [u64]) -> i64 = "blood_metal_map";
     fn free(h: u64, b: u64) = "blood_metal_free";
     fn write_f32(h: u64, b: u64, at: u64, v: [f32]) -> i64 = "blood_metal_write_f32";
     fn write_u32(h: u64, b: u64, at: u64, v: [u32]) -> i64 = "blood_metal_write_u32";
@@ -136,6 +137,17 @@ priv fn Gpu.room(g: Gpu, bytes: u64, hidden: u32) -> Buffer needs { Driver } fai
     Buffer { at: at.to_u32(), bytes: std.num.max(bytes, 16) }
 }
 
+/// A whole file as a buffer, without copying it: the GPU reads the file's own pages as it needs them, so
+/// opening is instant and the system can drop pages it can read again. Read-only: `write`, `fill` and
+/// `move_bytes` into it are refused, and a kernel that writes to it stops the job. `bytes` is the file's
+/// length.
+pub fn Gpu.map_file(g: Gpu, path: str) -> Buffer needs { Driver } fails { Error } {
+    let size: Vec<u64> = [0u64]
+    let at = Driver.map(g.handle, std.bytes.of_str(path).view_of(), mut size.view_of_mut())
+    if at < 0 { fail .Failed { why: g.why() } }
+    Buffer { at: at.to_u32(), bytes: size[0] }
+}
+
 /// Room for `count` 4-byte numbers that both the processor and the GPU reach quickly. Starts as zeros.
 pub fn Gpu.buffer(g: Gpu, count: u64) -> Buffer needs { Driver } fails { Error } { g.room(count * 4, 0)? }
 /// Room in bytes, for other sizes of number. Starts as zeros.
@@ -214,7 +226,10 @@ pub fn Plan.add_with(mut p: Plan, kernel: Kernel, threads: u64, buffers: Vec<Buf
 priv fn Plan.tail(mut p: Plan, s: Pass) {
     p.words.push(s.group.x.to_u32()); p.words.push(s.group.y.to_u32()); p.words.push(s.group.z.to_u32())
     p.words.push(s.buffers.len().to_u32()); p.words.push(s.values.len().to_u32()); p.words.push(s.local.len().to_u32())
-    for i in 0..s.buffers.len() { p.words.push(s.buffers[i].at); p.words.push(if i < s.offsets.len() { s.offsets[i].to_u32() } else { 0u32 }) }
+    for i in 0..s.buffers.len() {
+        let from: u64 = if i < s.offsets.len() { s.offsets[i] } else { 0 }
+        p.words.push(s.buffers[i].at); p.words.push((from & 0xFFFF_FFFF).to_u32()); p.words.push((from >> 32).to_u32())
+    }
     for v in s.values { p.words.push(v) }
     for v in s.local { p.words.push(v.to_u32()) }
 }

@@ -1,0 +1,29 @@
+# llm
+
+Reads the files a language model comes in, in pure Blood: no C, and no access to files or anything else. You hand it bytes.
+
+- **Weights:** `llm.header_len` and `llm.tensors` read a safetensors header: every tensor's name, number type, shape and where its bytes are in the file. Nothing is copied.
+- **Settings:** `llm.Settings.from_json` reads a model's `config.json`.
+- **Vocabulary:** `llm.Tokenizer.from_json` reads a `tokenizer.json`. `encode` turns text into tokens, `decode` turns them back, and `feed` gives text a token at a time, holding back a character until all its bytes are in.
+- **Choosing the next token:** `llm.Sampler` picks from a model's scores by temperature, top-k and top-p, repeatably from a seed. `llm.best` is the plain maximum.
+- **Conversations:** `llm.chatml` writes messages out in ChatML.
+
+```blood
+let t = llm.Tokenizer.from_json(std.sys.Fs.read("tokenizer.json")?)?
+let ids = t.encode("Hello, world!")
+dbg(t.decode(ids))
+```
+
+To run a model, see [`llm-metal`](../llm-metal).
+
+## What the vocabulary reader covers
+
+Byte-level BPE vocabularies that cut text by the rule Qwen uses, with or without Unicode composition (NFC) first. Other schemes are refused with a reason rather than read wrongly. The cutting rule is written out by hand rather than run through a regular-expression engine, and the Unicode tables (letters, numbers, white space, composition) are generated from Unicode 16 by `tools/unicode_tables.py`.
+
+Checked against the `tokenizers` library on Qwen3's vocabulary of 151,669: 3,070 texts in a dozen scripts, with emoji, combining marks, odd white space and the model's own marks, all became the same tokens and turned back into the same text. On an M3 Ultra the vocabulary loads in 60 ms and text is cut at about 7.8 million tokens a second on one thread.
+
+## Limits
+
+- One cutting rule and one kind of vocabulary, as above.
+- A mark (such as `<|im_end|>`) written in the text always becomes its token. If the text comes from someone else, take the marks out first.
+- Not yet in a tagged release, so expect the API to change.

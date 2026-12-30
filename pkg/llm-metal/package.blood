@@ -1,0 +1,11 @@
+/// `llm_metal`: runs a language model from MLX files on an Apple GPU, for `llm`. macOS only.
+Package {
+    name: "llm_metal"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "llm" }
+        Dep { name: "metal", allow_ffi: true }
+    ]
+}

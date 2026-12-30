@@ -1,0 +1,247 @@
+/// `llm-run`: runs a language model from a folder of MLX files on an Apple GPU, and checks the engine against
+/// reference answers.
+namespace llm_run
+
+priv const USAGE: str = "usage: llm-run run MODEL [--max N] [--temp T] [--top-p P] [--top-k K] [--seed S] [--room N] [--think] [--raw] PROMPT
+       llm-run check MODEL FORWARD.json
+       llm-run profile MODEL [TOKENS]
+       llm-run check-tokens MODEL CASES.jsonl
+"
+
+priv fn numbers(c: std.json.Cursor) -> Vec<u32> fails { std.json.Bad } {
+    let out: Vec<u32> = []
+    let list = c
+    while list.next_elem()? is .Some(x) { out.push(x.as_u64()?.to_u32()) }
+    out
+}
+
+priv fn floats(c: std.json.Cursor) -> Vec<f64> fails { std.json.Bad } {
+    let out: Vec<f64> = []
+    let list = c
+    while list.next_elem()? is .Some(x) { out.push(x.as_f64()?) }
+    out
+}
+
+priv fn shown(ids: Vec<u32>) -> str {
+    let s = ""
+    for id in ids { s.push("$id ") }
+    s
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(s)? }
+priv fn ms(ns: u64) -> f64 { ns.to_f64() / 1_000_000.0 }
+priv fn per_second(n: u64, ns: u64) -> f64 { n.to_f64() * 1_000_000_000.0 / std.num.max(ns, 1).to_f64() }
+priv fn round1(x: f64) -> f64 { (x * 10.0 + 0.5).floor() / 10.0 }
+
+/// `check-tokens MODEL CASES.jsonl`: each line of CASES holds `text`, the `ids` it should become and the text
+/// those ids should turn `back` into.
+priv fn check_tokens(dir: str, cases: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, llm.Error, std.json.Bad } {
+    let from = std.perf.now_ns()
+    let t = llm.Tokenizer.from_json(std.sys.Fs.read(std.path.join(dir, "tokenizer.json"))?)?
+    let loaded = std.perf.now_ns()
+    let data = std.sys.Fs.read(cases)?
+    let c = std.json.Cursor.new(data)
+    let total: u64 = 0
+    let wrong: u64 = 0
+    let wrong_back: u64 = 0
+    let tokens: u64 = 0
+    let spent: u64 = 0
+    while c.next_doc()? is .Some(doc) {
+        let text = doc.field("text")?.as_str()?
+        let want = numbers(doc.field("ids")?)?
+        let t0 = std.perf.now_ns()
+        let got = t.encode(text)
+        spent += std.perf.now_ns() - t0
+        total += 1
+        tokens += got.len()
+        if got != want {
+            wrong += 1
+            if wrong <= 8 { say("WRONG ${std.json.encode(text)}\n  want ${shown(want)}\n  got  ${shown(got)}\n")? }
+        }
+        if t.decode(want) != doc.field("back")?.as_str()? {
+            wrong_back += 1
+            if wrong_back <= 4 { say("WRONG BACK ${std.json.encode(text)}\n  got ${std.json.encode(t.decode(want))}\n")? }
+        }
+    }
+    say("vocabulary of ${t.len()} read in ${(loaded - from) / 1_000_000} ms\n")?
+    say("$total texts, $tokens tokens: $wrong came out as different tokens, $wrong_back turned back into different text; ${tokens * 1_000_000_000 / std.num.max(spent, 1)} tokens a second\n")?
+    if wrong + wrong_back == 0 { 0 } else { 1 }
+}
+
+/// `check MODEL FORWARD.json`: FORWARD holds `cases`, each with `ids` and, under `exact`, the five best next
+/// tokens and their scores after every one of them (`top_ids`, `top_vals`) and the tokens that follow when the
+/// best is always taken (`greedy`).
+priv fn check(dir: str, cases: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fails { std.sys.IoError, llm.Error, metal.Error, std.json.Bad } {
+    let data = std.sys.Fs.read(cases)?
+    let list = std.json.Cursor.new(data).field("cases")?
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let from = std.perf.now_ns()
+    let e = llm_metal.Engine.open(g, dir, 1024)?
+    say("${g.info().name}: ${e.settings.layers} layers, ${e.weight_bytes / 1_000_000} MB of weights mapped, ready in ${round1(ms(std.perf.now_ns() - from))} ms\n")?
+    let bad: u64 = 0
+    let n: u64 = 0
+    let pushes: u64 = 0
+    let started = std.perf.now_ns()
+    while list.next_elem()? is .Some(c) {
+        let ids = numbers(c.field("ids")?)?
+        let exact = c.field("exact")?
+        let top_ids = exact.field("top_ids")?
+        let top_vals = exact.field("top_vals")?
+        e.rewind(0)
+        let other_choice: u64 = 0
+        let furthest = 0.0
+        let scores: Vec<f32> = []
+        for i in 0..ids.len() {
+            e.push(g, ids[i], true)?
+            scores = e.scores(g)?
+            let want = numbers(top_ids.index(i)?)?
+            let vals = floats(top_vals.index(i)?)?
+            if llm.best(scores) != want[0] {
+                other_choice += 1
+                say("  case $n, after token $i: the reference's best is ${want[0]} at ${vals[0]}; ours is ${llm.best(scores)} at ${scores[llm.best(scores).to_u64()]}, with ${want[0]} at ${scores[want[0].to_u64()]}\n")?
+            }
+            for j in 0..want.len() { furthest = std.num.max(furthest, (scores[want[j].to_u64()].to_f64() - vals[j]).abs()) }
+        }
+        // The whole last row of scores, if it was kept.
+        let whole = ""
+        let last = std.sys.Fs.read(std.path.join(std.path.parent(cases) ?? ".", "last-$n.f32")) catch { std.sys.IoError { .. } => [] }
+        if last.len() == scores.len() * 4 {
+            let off = 0.0
+            for i in 0..scores.len() {
+                let bits = last[4 * i].to_u32() | last[4 * i + 1].to_u32() << 8 | last[4 * i + 2].to_u32() << 16 | last[4 * i + 3].to_u32() << 24
+                off = std.num.max(off, (scores[i].to_f64() - std.f32.from_bits(bits).to_f64()).abs())
+            }
+            whole = ", and by $off at most over all ${scores.len()} scores after the last"
+        }
+        let want = numbers(exact.field("greedy")?)?
+        let same = want.len()
+        for i in 0..want.len() {
+            let t = llm.best(scores)
+            if t != want[i] {
+                same = i
+                break
+            }
+            e.push(g, t, true)?
+            scores = e.scores(g)?
+        }
+        pushes += e.filled
+        let ok = other_choice == 0 && same == want.len()
+        if !ok { bad += 1 }
+        say("case $n: ${ids.len()} tokens in, best next token the same after ${ids.len() - other_choice} of them, top-5 scores differ by $furthest at most$whole; then the same ${same} of ${want.len()} tokens out${if ok { "" } else { "  <-- DIFFERS" }}\n")?
+        n += 1
+    }
+    let took = std.perf.now_ns() - started
+    say("$n cases, $bad with a difference. $pushes tokens through the model in ${round1(ms(took))} ms: ${round1(per_second(pushes, took))} a second by the clock, ${round1(per_second(pushes, e.gpu_ns))} a second of GPU time\n")?
+    e.close(g)
+    if bad == 0 { 0 } else { 1 }
+}
+
+/// `profile MODEL [TOKENS]`: what each kind of pass costs once TOKENS tokens are in.
+priv fn profile(dir: str, tokens: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fails { std.sys.IoError, llm.Error, metal.Error } {
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let e = llm_metal.Engine.open(g, dir, tokens + 1)?
+    for i in 0..tokens { e.push(g, (1000 + i * 37 % 5000).to_u32(), false)? }
+    let t0 = std.perf.now_ns()
+    let before = e.gpu_ns
+    let rounds: u64 = 20
+    for i in 0..rounds {
+        e.rewind(tokens - 1)
+        e.push(g, 1234, true)?
+    }
+    let whole = (e.gpu_ns - before) / rounds
+    say("a token with $tokens in: ${round1(ms(whole) * 1000.0)} us on the GPU, ${round1(ms(std.perf.now_ns() - t0) * 1000.0 / rounds.to_f64())} by the clock\n")?
+    let sum: u64 = 0
+    for t in e.timings(g, rounds)? {
+        sum += t.ns
+        say("  ${t.kind}: ${t.passes} passes, ${round1(ms(t.ns) * 1000.0)} us, ${round1(ms(t.ns) * 1000.0 / t.passes.to_f64())} each\n")?
+    }
+    say("  all kinds, each on its own: ${round1(ms(sum) * 1000.0)} us\n")?
+    e.close(g)
+    0
+}
+
+priv struct Ask { dir: str, prompt: str, most: u64 = 256, room: u64 = 4096, how: llm.Sampling = llm.Sampling {}, think: bool = false, raw: bool = false }
+
+/// `run MODEL PROMPT`: answers a prompt, writing the text as it comes.
+priv fn run(a: Ask) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fails { std.sys.IoError, llm.Error, metal.Error } {
+    let t0 = std.perf.now_ns()
+    let tok = llm.Tokenizer.from_json(std.sys.Fs.read(std.path.join(a.dir, "tokenizer.json"))?)?
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let e = llm_metal.Engine.open(g, a.dir, a.room)?
+    let ready = std.perf.now_ns()
+    let turns: Vec<llm.Turn> = [llm.Turn { role: "user", text: a.prompt.clone() }]
+    let ids = tok.encode(if a.raw { a.prompt.clone() } else { llm.chatml(turns, a.think) })
+    if ids.len() == 0 { return 2 }
+    let stop: Vec<u32> = e.settings.stop.clone()
+    for name in ["<|im_end|>", "<|endoftext|>"] { if tok.mark(name) is .Some(id) && !stop.contains(id) { stop.push(id) } }
+    for i in 0..ids.len() { e.push(g, ids[i], i + 1 == ids.len())? }
+    let read = std.perf.now_ns()
+    let sampler = llm.Sampler.new(a.how)
+    let stream = llm.Stream.new()
+    let made: u64 = 0
+    let first: u64 = 0
+    while made < a.most {
+        let next = sampler.pick(e.scores(g)?)
+        if made == 0 { first = std.perf.now_ns() }
+        if stop.contains(next) { break }
+        made += 1
+        say(tok.feed(mut stream, next))?
+        if made < a.most { e.push(g, next, true)? }
+    }
+    say(stream.finish())?
+    let done = std.perf.now_ns()
+    std.sys.Stdio.eprintln("\n[ready in ${round1(ms(ready - t0))} ms; ${ids.len()} tokens read at ${round1(per_second(ids.len(), read - ready))} a second; first token after ${round1(ms(first - ready))} ms; $made tokens written at ${round1(per_second(std.num.max(made, 1) - 1, done - first))} a second]")
+    e.close(g)
+    0
+}
+
+priv fn asked(args: Vec<str>) -> Option<Ask> fails { std.Malformed, std.Overflow } {
+    if args.len() < 3 { return .None }
+    let a = Ask { dir: args[1].clone(), prompt: "" }
+    let i: u64 = 2
+    while i < args.len() {
+        let x = args[i]
+        let value = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        i += 2
+        if x == "--max" { a.most = std.num.parse_u64(value)? } else if x == "--room" { a.room = std.num.parse_u64(value)? } else if x == "--temp" { a.how.temperature = std.num.parse_f64(value)? } else if x == "--top-p" { a.how.top_p = std.num.parse_f64(value)? } else if x == "--top-k" { a.how.top_k = std.num.parse_u64(value)? } else if x == "--seed" { a.how.seed = std.num.parse_u64(value)? } else {
+            i -= 1
+            if x == "--think" { a.think = true } else if x == "--raw" { a.raw = true } else if x.starts_with("--") { return .None } else {
+                if a.prompt.len() > 0 { a.prompt.push(" ") }
+                a.prompt.push(x)
+            }
+        }
+    }
+    if a.prompt.len() == 0 { return .None }
+    .Some(a)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    try {
+        provide { metal.Driver } {
+            if args.len() == 3 && args[0] == "check-tokens" { check_tokens(args[1], args[2])? } else if args.len() == 3 && args[0] == "check" { check(args[1], args[2])? } else if args.len() >= 2 && args[0] == "profile" { profile(args[1], if args.len() > 2 { std.num.parse_u64(args[2])? } else { 100 })? } else if args.len() >= 3 && args[0] == "run" && asked(args)? is .Some(a) { run(a)? } else {
+                std.sys.Stdio.eprintln(USAGE)
+                2
+            }
+        }
+    } catch {
+        llm.Error.BadWeights { why } => { std.sys.Stdio.eprintln("llm-run: the weights are not usable: $why"); 1 },
+        llm.Error.BadSettings { why } => { std.sys.Stdio.eprintln("llm-run: the settings are not usable: $why"); 1 },
+        llm.Error.BadVocabulary { why } => { std.sys.Stdio.eprintln("llm-run: the vocabulary is not usable: $why"); 1 },
+        llm.Error.TooLong { most } => { std.sys.Stdio.eprintln("llm-run: more than the $most tokens there is room for; raise --room"); 1 },
+        llm.Error.NoSuchToken { id } => { std.sys.Stdio.eprintln("llm-run: the model has no token $id"); 1 },
+        metal.Error.Compile { why } => { std.sys.Stdio.eprintln("llm-run: a kernel didn't compile: $why"); 1 },
+        metal.Error.Failed { why } => { std.sys.Stdio.eprintln("llm-run: the GPU stopped: $why"); 1 },
+        metal.Error.NoGpu => { std.sys.Stdio.eprintln("llm-run: this machine has no GPU that Metal can use"); 1 },
+        metal.Error.OutOfMemory => { std.sys.Stdio.eprintln("llm-run: the GPU is out of memory"); 1 },
+        metal.Error.BadBuffer => { std.sys.Stdio.eprintln("llm-run: a read or write fell outside its GPU buffer"); 1 },
+        metal.Error.NoSuchKernel { name } => { std.sys.Stdio.eprintln("llm-run: no kernel called $name"); 1 },
+        std.json.Bad { at, expected, .. } => { std.sys.Stdio.eprintln("llm-run: bad JSON at byte $at: it needed $expected"); 1 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("llm-run: can't read $path"); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln(USAGE); 2 },
+        std.Overflow { .. } => { std.sys.Stdio.eprintln(USAGE); 2 },
+    }
+}

@@ -14,6 +14,7 @@ provide { metal.Driver } {
 
 - **Your own shaders:** `Gpu.compile`, then `Gpu.kernel`. Buffers bind from index 0, `Pass.values` at 29, and `uint2(round, rounds)` at 30. Math follows IEEE rules unless you use `compile_relaxed_math`.
 - **Plans:** a `Plan` lists passes, copies and fills, and can repeat many times in one call. `Plan.together` lets passes overlap, with `barrier` between them.
+- **Files as buffers:** `Gpu.map_file` hands the GPU a whole file without copying it, read-only. A pass can start any buffer at a byte offset (`Pass.offsets`), so one mapped file can serve many kernels.
 - **Jobs:** `Gpu.run` waits; `Gpu.start` returns a `Job` to wait for later. Both report the GPU's time.
 - **`Kit`:** sums, minimum, maximum, dot products, running totals, a stable sort, sparse and dense matrix products, and random numbers.
 
@@ -21,4 +22,4 @@ Sparse products cut very long rows into pieces, because one thread adds up one r
 
 Metal has no 64-bit floating point. `metal.join` finishes sums in 64 bits on the processor.
 
-Limits: use a `Gpu` from one thread at a time. `add_matmul` is simple, not tuned. Buffers over 4 GiB can be made, but offsets and fills only reach the first 4 GiB.
+Limits: use a `Gpu` from one thread at a time. `add_matmul` is simple, not tuned. Buffers over 4 GiB can be made and a pass can start anywhere in one, but copies and fills only reach the first 4 GiB.

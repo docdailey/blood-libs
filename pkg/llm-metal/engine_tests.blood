@@ -1,0 +1,277 @@
+namespace llm_metal.tests
+
+// A made-up model, small enough to work out by hand: its numbers come from the functions below, which write
+// the file and also drive `Toy.answer`, the same arithmetic done plainly on the processor.
+const VOCAB: u64 = 80
+const WIDTH: u64 = 64
+const LAYERS: u64 = 2
+const HEADS: u64 = 4
+const SHARED: u64 = 2
+const HEAD: u64 = 32
+const INNER: u64 = 96
+const GROUP: u64 = 32
+const BASE: f64 = 10000.0
+const FLOOR: f64 = 0.000001
+
+/// Matrix `m`'s packed weight at row `r`, column `c`.
+fn packed(m: u64, r: u64, c: u64, bits: u64) -> u64 { (((m * 1_000_003 + r * 10_007 + c * 101 + 12_345) * 2_654_435_761) >> 13) % (1 << bits) }
+/// 1 or 2: how large the weights of one group are.
+fn size(m: u64, r: u64, g: u64) -> f64 { (1 + (m + r + g) % 2).to_f64() }
+fn scale(m: u64, r: u64, g: u64, bits: u64) -> f64 { size(m, r, g) / (if bits == 4 { 64.0 } else { 1024.0 }) }
+fn offset(m: u64, r: u64, g: u64, bits: u64) -> f64 { -size(m, r, g) * (if bits == 4 { 15.0 / 128.0 } else { 255.0 / 2048.0 }) }
+fn weight(m: u64, r: u64, c: u64, bits: u64) -> f64 { scale(m, r, c / GROUP, bits) * packed(m, r, c, bits).to_f64() + offset(m, r, c / GROUP, bits) }
+/// Norm `n`'s weight for number `i`.
+fn norm_weight(n: u64, i: u64) -> f64 { 0.5 + ((n * 7 + i * 3) % 8).to_f64() / 16.0 }
+
+/// Layer 0 packs 4 bits a weight and layer 1 packs 8, so both kinds of kernel run.
+fn bits_of(layer: u64) -> u64 { if layer == 0 { 4 } else { 8 } }
+/// The matrices are numbered: 0 the token table, then seven a layer.
+fn matrix(layer: u64, which: u64) -> u64 { 1 + layer * 7 + which }
+/// The norms are numbered: four a layer, then the last one.
+fn norm_id(layer: u64, which: u64) -> u64 { layer * 4 + which }
+
+struct File { header: str, data: std.bytes.Bytes, small: llm.Kind }
+
+/// A number as the file stores small numbers. These all fit exactly.
+fn File.small_number(mut f: File, x: f64) {
+    let bits = x.to_f32().to_bits()
+    match f.small {
+        .F32 => f.data.push_u32_le(bits),
+        .BF16 => {
+            assert bits & 0xFFFF == 0
+            f.data.push_u16_le((bits >> 16).to_u16())
+        },
+        _ => {
+            assert bits & 0x1FFF == 0
+            let exponent = (bits >> 23 & 0xFF) + 15 - 127
+            f.data.push_u16_le((bits >> 31 << 15 | exponent << 10 | bits >> 13 & 0x3FF).to_u16())
+        },
+    }
+}
+
+fn File.entry(mut f: File, name: str, kind: str, shape: str, from: u64) {
+    if f.header.len() > 1 { f.header.push(",") }
+    f.header.push("\"$name\":{\"dtype\":\"$kind\",\"shape\":[$shape],\"data_offsets\":[$from,${f.data.len()}]}")
+}
+
+fn File.matrix(mut f: File, name: str, m: u64, rows: u64, cols: u64, bits: u64) {
+    let from = f.data.len()
+    for r in 0..rows {
+        for w in 0..cols * bits / 32 {
+            let word: u64 = 0
+            for j in 0..32 / bits { word = word | packed(m, r, w * (32 / bits) + j, bits) << (j * bits) }
+            f.data.push_u32_le(word.to_u32())
+        }
+    }
+    f.entry("$name.weight", "U32", "$rows,${cols * bits / 32}", from)
+    let small = f.small.name()
+    let scales = f.data.len()
+    for r in 0..rows { for g in 0..cols / GROUP { f.small_number(scale(m, r, g, bits)) } }
+    f.entry("$name.scales", small, "$rows,${cols / GROUP}", scales)
+    let offsets = f.data.len()
+    for r in 0..rows { for g in 0..cols / GROUP { f.small_number(offset(m, r, g, bits)) } }
+    f.entry("$name.biases", small, "$rows,${cols / GROUP}", offsets)
+}
+
+fn File.norm(mut f: File, name: str, n: u64, count: u64) {
+    let from = f.data.len()
+    for i in 0..count { f.small_number(norm_weight(n, i)) }
+    f.entry("$name.weight", f.small.name(), "$count", from)
+}
+
+/// Writes the model into `dir`. `shifted`: every tensor starts 2 bytes off a multiple of 4.
+fn write_model(dir: str, small: llm.Kind, shifted: bool, family: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, "config.json"), "{\"model_type\":\"$family\",\"vocab_size\":$VOCAB,\"hidden_size\":$WIDTH,\"num_hidden_layers\":$LAYERS,\"num_attention_heads\":$HEADS,\"num_key_value_heads\":$SHARED,\"head_dim\":$HEAD,\"intermediate_size\":$INNER,\"rms_norm_eps\":1e-06,\"rope_theta\":10000,\"tie_word_embeddings\":true,\"eos_token_id\":3}")?
+    let f = File { header: "{", data: std.bytes.Bytes.new(), small }
+    if shifted {
+        f.data.push_u16_le(0)
+        f.entry("padding", "U8", "2", 0)
+    }
+    f.matrix("model.embed_tokens", 0, VOCAB, WIDTH, 4)
+    for l in 0..LAYERS {
+        let at = "model.layers.$l"
+        let bits = bits_of(l)
+        f.norm("$at.input_layernorm", norm_id(l, 0), WIDTH)
+        f.matrix("$at.self_attn.q_proj", matrix(l, 0), HEADS * HEAD, WIDTH, bits)
+        f.matrix("$at.self_attn.k_proj", matrix(l, 1), SHARED * HEAD, WIDTH, bits)
+        f.matrix("$at.self_attn.v_proj", matrix(l, 2), SHARED * HEAD, WIDTH, bits)
+        f.matrix("$at.self_attn.o_proj", matrix(l, 3), WIDTH, HEADS * HEAD, bits)
+        f.norm("$at.self_attn.q_norm", norm_id(l, 1), HEAD)
+        f.norm("$at.self_attn.k_norm", norm_id(l, 2), HEAD)
+        f.norm("$at.post_attention_layernorm", norm_id(l, 3), WIDTH)
+        f.matrix("$at.mlp.gate_proj", matrix(l, 4), INNER, WIDTH, bits)
+        f.matrix("$at.mlp.up_proj", matrix(l, 5), INNER, WIDTH, bits)
+        f.matrix("$at.mlp.down_proj", matrix(l, 6), WIDTH, INNER, bits)
+    }
+    f.norm("model.norm", norm_id(LAYERS, 0), WIDTH)
+    f.header.push("}")
+    while (8 + f.header.len()) % 8 != 0 { f.header.push(" ") }
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(f.header.len())
+    out.push_str(f.header)
+    out.push_bytes(f.data.view_of())
+    std.sys.Fs.write(std.path.join(dir, "model.safetensors"), std.bytes.Bytes.into_vec(move out))?
+}
+
+/// The same model worked out plainly: the keys and values of the tokens so far, by layer and then position.
+struct Toy { keys: Vec<Vec<Vec<f64>>>, vals: Vec<Vec<Vec<f64>>> }
+
+fn times(m: u64, rows: u64, cols: u64, bits: u64, x: Vec<f64>) -> Vec<f64> {
+    let y: Vec<f64> = []
+    for r in 0..rows {
+        let sum = 0.0
+        for c in 0..cols { sum += weight(m, r, c, bits) * x[c] }
+        y.push(sum)
+    }
+    y
+}
+
+/// `x[from..from + n]` scaled to a mean square of 1, times norm `id`'s weights.
+fn normed(x: Vec<f64>, from: u64, n: u64, id: u64) -> Vec<f64> {
+    let sum = 0.0
+    for i in 0..n { sum += x[from + i] * x[from + i] }
+    let by = 1.0 / std.f64.sqrt(sum / n.to_f64() + FLOOR)
+    let y: Vec<f64> = []
+    for i in 0..n { y.push(x[from + i] * by * norm_weight(id, i)) }
+    y
+}
+
+/// Each head of `x` normed, then turned by position `at`.
+fn turned(x: Vec<f64>, heads: u64, id: u64, at: u64) -> Vec<f64> {
+    let y: Vec<f64> = []
+    for h in 0..heads {
+        let v = normed(x, h * HEAD, HEAD, id)
+        let out: Vec<f64> = Vec.filled(HEAD, 0.0)
+        for i in 0..HEAD / 2 {
+            let angle = at.to_f64() * std.f64.exp(-i.to_f64() * std.f64.ln(BASE) / (HEAD / 2).to_f64())
+            out[i] = v[i] * std.f64.cos(angle) - v[i + HEAD / 2] * std.f64.sin(angle)
+            out[i + HEAD / 2] = v[i] * std.f64.sin(angle) + v[i + HEAD / 2] * std.f64.cos(angle)
+        }
+        for o in out { y.push(o) }
+    }
+    y
+}
+
+/// Puts `token` in at position `at`, dropping anything held from there on, and returns a score for every token.
+fn Toy.answer(mut t: Toy, token: u64, at: u64) -> Vec<f64> {
+    let x: Vec<f64> = []
+    for c in 0..WIDTH { x.push(weight(0, token, c, 4)) }
+    for l in 0..LAYERS {
+        let bits = bits_of(l)
+        let xn = normed(x, 0, WIDTH, norm_id(l, 0))
+        let q = turned(times(matrix(l, 0), HEADS * HEAD, WIDTH, bits, xn), HEADS, norm_id(l, 1), at)
+        t.keys[l].truncate(at)
+        t.vals[l].truncate(at)
+        t.keys[l].push(turned(times(matrix(l, 1), SHARED * HEAD, WIDTH, bits, xn), SHARED, norm_id(l, 2), at))
+        t.vals[l].push(times(matrix(l, 2), SHARED * HEAD, WIDTH, bits, xn))
+        let drawn: Vec<f64> = []
+        for h in 0..HEADS {
+            let from = h / (HEADS / SHARED) * HEAD
+            let share: Vec<f64> = []
+            let top = -std.f64.INFINITY
+            for p in 0..=at {
+                let s = 0.0
+                for i in 0..HEAD { s += q[h * HEAD + i] * t.keys[l][p][from + i] }
+                share.push(s / std.f64.sqrt(HEAD.to_f64()))
+                top = std.num.max(top, share[p])
+            }
+            let total = 0.0
+            for p in 0..=at {
+                share[p] = std.f64.exp(share[p] - top)
+                total += share[p]
+            }
+            for i in 0..HEAD {
+                let sum = 0.0
+                for p in 0..=at { sum += share[p] * t.vals[l][p][from + i] }
+                drawn.push(sum / total)
+            }
+        }
+        let back = times(matrix(l, 3), WIDTH, HEADS * HEAD, bits, drawn)
+        for i in 0..WIDTH { x[i] += back[i] }
+        let xm = normed(x, 0, WIDTH, norm_id(l, 3))
+        let gate = times(matrix(l, 4), INNER, WIDTH, bits, xm)
+        let up = times(matrix(l, 5), INNER, WIDTH, bits, xm)
+        let inner: Vec<f64> = []
+        for i in 0..INNER { inner.push(gate[i] / (1.0 + std.f64.exp(-gate[i])) * up[i]) }
+        let down = times(matrix(l, 6), WIDTH, INNER, bits, inner)
+        for i in 0..WIDTH { x[i] += down[i] }
+    }
+    times(0, VOCAB, WIDTH, 4, normed(x, 0, WIDTH, norm_id(LAYERS, 0)))
+}
+
+/// How far the engine's scores are from the plain ones, at worst.
+fn apart(got: Vec<f32>, want: Vec<f64>) -> f64 {
+    assert got.len() == want.len()
+    let most = 0.0
+    for i in 0..want.len() { most = std.num.max(most, (got[i].to_f64() - want[i]).abs() / (1.0 + want[i].abs())) }
+    most
+}
+
+fn matches(small: llm.Kind, shifted: bool) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("llm-metal")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    write_model(dir.path(), small, shifted, "qwen3")?
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let e = llm_metal.Engine.open(g, dir.path(), 12)?
+    assert e.settings.layers == LAYERS && e.room == 12 && e.filled == 0
+    let toy = Toy { keys: Vec.filled(LAYERS, []), vals: Vec.filled(LAYERS, []) }
+    // Twelve tokens, checked after every one; some go in without scores being asked for.
+    for at in 0..12u64 {
+        let token = (at * 29 + 5) % VOCAB
+        let want = toy.answer(token, at)
+        let ask = at % 3 != 1
+        e.push(g, token.to_u32(), ask)?
+        if ask { assert apart(e.scores(g)?, want) < 0.0005 }
+    }
+    assert e.filled == 12
+    // No room for a thirteenth, and no token 80.
+    let full = try { e.push(g, 1, true)?; false } catch { llm.Error.TooLong { most } => most == 12, _ => ? }
+    assert full
+    e.rewind(11)
+    let unknown = try { e.push(g, VOCAB.to_u32(), true)?; false } catch { llm.Error.NoSuchToken { id } => id.to_u64() == VOCAB, _ => ? }
+    assert unknown
+    // Back to the first five, then on with other tokens.
+    e.rewind(5)
+    assert e.filled == 5
+    for at in 5..9u64 {
+        let token = (at * 13 + 40) % VOCAB
+        let want = toy.answer(token, at)
+        e.push(g, token.to_u32(), true)?
+        assert apart(e.scores(g)?, want) < 0.0005
+    }
+    let times = e.timings(g, 1)?
+    assert times.len() > 8 && e.filled == 0
+    e.close(g)
+}
+
+test "a made-up model gives the scores worked out by hand" {
+    provide { metal.Driver, std.sys.Host } { matches(.BF16, false)? }
+}
+
+test "small numbers stored as halves or floats, and tensors at odd places" {
+    provide { metal.Driver, std.sys.Host } {
+        matches(.F16, true)?
+        matches(.F32, false)?
+    }
+}
+
+test "models this engine doesn't know are refused" {
+    provide { metal.Driver, std.sys.Host } {
+        let g = metal.Gpu.open()?
+        defer metal.Gpu.close(move g)
+        let dir = std.r#test.TempDir.with_prefix("llm-metal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // No weights yet.
+        std.sys.write_text(std.path.join(dir.path(), "config.json"), "{\"model_type\":\"qwen3\",\"vocab_size\":80,\"hidden_size\":64,\"num_hidden_layers\":2,\"num_attention_heads\":4,\"head_dim\":32,\"intermediate_size\":96}")?
+        let empty = try { let _ = llm_metal.Engine.open(g, dir.path(), 8)?; false } catch { llm.Error.BadWeights { .. } => true, _ => ? }
+        assert empty
+        // Another family of model.
+        write_model(dir.path(), .BF16, false, "other")?
+        let other = try { let _ = llm_metal.Engine.open(g, dir.path(), 8)?; false } catch { llm.Error.BadSettings { .. } => true, _ => ? }
+        assert other
+        // No folder at all.
+        let nowhere = try { let _ = llm_metal.Engine.open(g, std.path.join(dir.path(), "none"), 8)?; false } catch { std.sys.IoError { .. } => true, _ => ? }
+        assert nowhere
+    }
+}

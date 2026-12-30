@@ -1,1 +1,1 @@
-{ "affine": ["cuda.tests.Rng", "metal.tests.Rng", "milp.tests.Rng", "routing.tests.Rng"] }
+{ "affine": ["cuda.tests.Rng", "llm.Sampler", "metal.tests.Rng", "milp.tests.Rng", "routing.tests.Rng"] }
