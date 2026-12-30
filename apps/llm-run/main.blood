@@ -89,7 +89,11 @@ priv fn check(dir: str, cases: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, met
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
     let from = std.perf.now_ns()
-    let e = llm_metal.Engine.open_with(g, dir, 1024, llm_metal.Options { together: 0 })?
+    // Room for the longest case and what follows it.
+    let room: u64 = 1024
+    let sizes = std.json.Cursor.new(data).field("cases")?
+    while sizes.next_elem()? is .Some(c) { room = std.num.max(room, numbers(c.field("ids")?)?.len() + numbers(c.field("exact")?.field("greedy")?)?.len() + 1) }
+    let e = llm_metal.Engine.open_with(g, dir, room, llm_metal.Options { together: 0 })?
     say("${g.info().name}: ${e.settings.layers} layers, ${e.weight_bytes / 1_000_000} MB of weights, ready in ${round1(ms(std.perf.now_ns() - from))} ms\n")?
     let bad: u64 = 0
     let n: u64 = 0

@@ -95,6 +95,9 @@ int64_t blood_metal_compile(uint64_t h, const uint8_t *source, size_t len, uint3
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         o.fastMathEnabled = fast != 0;
 #pragma clang diagnostic pop
+        // Left alone, the language version follows the SDK the running program was linked with, and an old one lacks
+        // the tensor operations. As a number, so that older SDKs can build this too.
+        if (@available(macOS 26.0, *)) o.languageVersion = (MTLLanguageVersion)(4 << 16);
         NSError *e = nil;
         id<MTLLibrary> l = [m.device newLibraryWithSource:str(source, len) options:o error:&e];
         if (!l) { m.why = e.localizedDescription ?: @"the shader didn't compile"; return -1; }

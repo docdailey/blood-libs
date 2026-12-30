@@ -17,6 +17,26 @@ const FLOOR: f64 = 0.000001
 const KEYS: u64 = 2
 const REACH: u64 = 3
 const TURNED: u64 = 8
+// The models with streams have the same two layers, with every token in 3 versions, and attention that sees 4 blocks of 4
+// positions besides the last few. One of them also has experts and n-gram tables.
+const STREAMS: u64 = 3
+const MIXER: u64 = 64
+const ASKING: u64 = 2
+const BLOCK: u64 = 4
+const SEEN: u64 = 4
+const EXPERTS: u64 = 6
+const PICKED: u64 = 2
+const EXPERT: u64 = 32
+const TABLES: u64 = 4
+const GRAMS: u64 = 128
+const ECHOES: u64 = 4
+const LONGEST: u64 = 3
+const END: u64 = 3
+
+@derive(Copy, Eq) enum Made { Plain, Hybrid, Streams, Experts }
+/// Whether its first layer keeps a running memory and its attention has gates, and whether it has streams.
+fn Made.runs(m: Made) -> bool { m != .Plain }
+fn Made.streams(m: Made) -> bool { m == .Streams || m == .Experts }
 
 /// Matrix `m`'s packed weight at row `r`, column `c`.
 fn packed(m: u64, r: u64, c: u64, bits: u64) -> u64 { (((m * 1_000_003 + r * 10_007 + c * 101 + 12_345) * 2_654_435_761) >> 13) % (1 << bits) }
@@ -42,6 +62,28 @@ const JOIN: u64 = 105
 const JOIN_TOKEN: u64 = 30
 const JOIN_MADE: u64 = 31
 const JOIN_LAST: u64 = 32
+// The matrices and norms only the models with streams have. The mixers are numbered: two a layer, also for the draft head's
+// layer, then the last one and the draft head's last one.
+fn mixer(layer: u64, which: u64) -> u64 { 2 * layer + which }
+const LAST_MIXER: u64 = 10
+const HEAD_MIXER: u64 = 11
+fn mix_in(m: u64) -> u64 { 200 + 2 * m }
+fn mix_out(m: u64) -> u64 { 201 + 2 * m }
+fn mix_norm(m: u64) -> u64 { 40 + m }
+const INDEX: u64 = 240
+const INDEX_ASKS: u64 = 60
+const INDEX_KEYS: u64 = 70
+const EXPERT_GATE: u64 = 250
+const EXPERT_UP: u64 = 260
+const EXPERT_DOWN: u64 = 270
+const SHARED_GATE: u64 = 280
+const JOIN_STREAM: u64 = 290
+const TABLE: u64 = 300
+const GRAM_KEY: u64 = 310
+const GRAM_VALUE: u64 = 311
+const GRAM_NORM: u64 = 80
+/// How much number `c` counts for expert `e` of layer `l`.
+fn door(l: u64, e: u64, c: u64) -> f64 { (((l * 3 + e * 37 + c * (2 * e + 5)) % 16).to_f64() * 2.0 - 15.0) / 32.0 }
 /// How much the position `REACH - 1 - j` back counts in blended number `c`.
 fn blend(c: u64, j: u64) -> f64 { (((c * 5 + j * 3) % 8).to_f64() * 2.0 - 7.0) / 8.0 }
 fn rate(h: u64) -> f64 { (1 + h % 4).to_f64() / 4.0 - 1.5 }
@@ -73,7 +115,10 @@ fn File.entry(mut f: File, name: str, kind: str, shape: str, from: u64) {
     f.header.push("\"$name\":{\"dtype\":\"$kind\",\"shape\":[$shape],\"data_offsets\":[$from,${f.data.len()}]}")
 }
 
-fn File.matrix(mut f: File, name: str, m: u64, rows: u64, cols: u64, bits: u64) {
+fn File.matrix(mut f: File, name: str, m: u64, rows: u64, cols: u64, bits: u64) { f.matrices(name, m, "", rows, cols, bits) }
+/// `count`: how many matrices these rows are, for the shape, or nothing.
+fn File.matrices(mut f: File, name: str, m: u64, count: str, rows: u64, cols: u64, bits: u64) {
+    let shape = if count == "" { "$rows" } else { "$count,${rows / EXPERTS}" }
     let from = f.data.len()
     for r in 0..rows {
         for w in 0..cols * bits / 32 {
@@ -82,14 +127,14 @@ fn File.matrix(mut f: File, name: str, m: u64, rows: u64, cols: u64, bits: u64) 
             f.data.push_u32_le(word.to_u32())
         }
     }
-    f.entry("$name.weight", "U32", "$rows,${cols * bits / 32}", from)
+    f.entry("$name.weight", "U32", "$shape,${cols * bits / 32}", from)
     let small = f.small.name()
     let scales = f.data.len()
     for r in 0..rows { for g in 0..cols / GROUP { f.small_number(scale(m, r, g, bits)) } }
-    f.entry("$name.scales", small, "$rows,${cols / GROUP}", scales)
+    f.entry("$name.scales", small, "$shape,${cols / GROUP}", scales)
     let offsets = f.data.len()
     for r in 0..rows { for g in 0..cols / GROUP { f.small_number(offset(m, r, g, bits)) } }
-    f.entry("$name.biases", small, "$rows,${cols / GROUP}", offsets)
+    f.entry("$name.biases", small, "$shape,${cols / GROUP}", offsets)
 }
 
 fn File.norm(mut f: File, name: str, n: u64, count: u64) {
@@ -124,6 +169,61 @@ fn File.feed_forward(mut f: File, at: str, l: u64) {
     f.matrix("$at.mlp.down_proj", matrix(l, 6), WIDTH, INNER, bits)
 }
 
+/// The running layer, which is layer 0.
+fn File.running(mut f: File, at: str) {
+    let bits = bits_of(0)
+    let all = (2 * KEYS + HEADS) * HEAD
+    f.matrix("$at.linear_attn.in_proj_qkv", BLEND_IN, all, WIDTH, bits)
+    f.matrix("$at.linear_attn.in_proj_z", GATE, HEADS * HEAD, WIDTH, bits)
+    f.matrix("$at.linear_attn.in_proj_a", FADE, HEADS, WIDTH, bits)
+    f.matrix("$at.linear_attn.in_proj_b", TAKE, HEADS, WIDTH, bits)
+    f.matrix("$at.linear_attn.out_proj", matrix(0, 3), WIDTH, HEADS * HEAD, bits)
+    f.norm("$at.linear_attn.norm", norm_id(0, 1), HEAD)
+    let blends: Vec<f64> = []
+    for c in 0..all { for j in 0..REACH { blends.push(blend(c, j)) } }
+    f.plain("$at.linear_attn.conv1d.weight", "$all,$REACH,1", blends)
+    let rates: Vec<f64> = []
+    let leans: Vec<f64> = []
+    for h in 0..HEADS {
+        rates.push(rate(h))
+        leans.push(lean(h))
+    }
+    f.plain("$at.linear_attn.A_log", "$HEADS", rates)
+    f.plain("$at.linear_attn.dt_bias", "$HEADS", leans)
+}
+
+/// The mixer numbered `m`. `ends`: nothing comes back to the streams.
+fn File.mixer(mut f: File, at: str, m: u64, bits: u64, ends: bool) {
+    f.norm("$at.hc_norm", mix_norm(m), STREAMS * WIDTH)
+    f.matrix("$at.input_mix_weight_down", mix_in(m), if ends { MIXER } else { MIXER + STREAMS }, STREAMS * WIDTH, bits)
+    f.matrix("$at.input_mix_weight_up", mix_out(m), STREAMS * WIDTH, MIXER, bits)
+}
+
+/// Layer `l` of a model with streams.
+fn File.layer(mut f: File, at: str, l: u64, made: Made) {
+    let bits = bits_of(l)
+    f.mixer("$at.attn_hyper_connection", mixer(l, 0), bits, false)
+    f.mixer("$at.mlp_hyper_connection", mixer(l, 1), bits, false)
+    if l == 0 { f.running(at) } else {
+        f.attention(at, l, 2 * HEADS * HEAD)
+        f.matrix("$at.self_attn.indexer.index_qk_proj", INDEX + l, (ASKING + 1) * HEAD, WIDTH, bits)
+        f.norm("$at.self_attn.indexer.q_layernorm", INDEX_ASKS + l, HEAD)
+        f.norm("$at.self_attn.indexer.k_layernorm", INDEX_KEYS + l, HEAD)
+    }
+    let shared = if made == .Experts { "$at.mlp.shared_expert" } else { "$at.mlp" }
+    f.matrix("$shared.gate_proj", matrix(l, 4), INNER, WIDTH, bits)
+    f.matrix("$shared.up_proj", matrix(l, 5), INNER, WIDTH, bits)
+    f.matrix("$shared.down_proj", matrix(l, 6), WIDTH, INNER, bits)
+    if made != .Experts { return }
+    f.matrices("$at.mlp.switch_mlp.gate_proj", EXPERT_GATE + l, "$EXPERTS", EXPERTS * EXPERT, WIDTH, bits)
+    f.matrices("$at.mlp.switch_mlp.up_proj", EXPERT_UP + l, "$EXPERTS", EXPERTS * EXPERT, WIDTH, bits)
+    f.matrices("$at.mlp.switch_mlp.down_proj", EXPERT_DOWN + l, "$EXPERTS", EXPERTS * WIDTH, EXPERT, bits)
+    f.matrix("$at.mlp.shared_expert_gate", SHARED_GATE + l, 1, WIDTH, bits)
+    let doors: Vec<f64> = []
+    for e in 0..EXPERTS { for c in 0..WIDTH { doors.push(door(l, e, c)) } }
+    f.plain("$at.mlp.gate.weight", "$EXPERTS,$WIDTH", doors)
+}
+
 /// Writes the header and the data into `dir`. `odd`: the data as a whole starts at an odd byte.
 fn File.save(mut f: File, dir: str, odd: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     f.header.push("}")
@@ -142,27 +242,9 @@ fn write_hybrid(dir: str, small: llm.Kind, odd: bool) needs { std.sys.Fs } fails
     f.matrix("language_model.model.embed_tokens", 0, VOCAB, WIDTH, 4)
     for l in 0..LAYERS {
         let at = "language_model.model.layers.$l"
-        let bits = bits_of(l)
         f.norm("$at.input_layernorm", norm_id(l, 0), WIDTH)
         if l == 0 {
-            let all = (2 * KEYS + HEADS) * HEAD
-            f.matrix("$at.linear_attn.in_proj_qkv", BLEND_IN, all, WIDTH, bits)
-            f.matrix("$at.linear_attn.in_proj_z", GATE, HEADS * HEAD, WIDTH, bits)
-            f.matrix("$at.linear_attn.in_proj_a", FADE, HEADS, WIDTH, bits)
-            f.matrix("$at.linear_attn.in_proj_b", TAKE, HEADS, WIDTH, bits)
-            f.matrix("$at.linear_attn.out_proj", matrix(l, 3), WIDTH, HEADS * HEAD, bits)
-            f.norm("$at.linear_attn.norm", norm_id(l, 1), HEAD)
-            let blends: Vec<f64> = []
-            for c in 0..all { for j in 0..REACH { blends.push(blend(c, j)) } }
-            f.plain("$at.linear_attn.conv1d.weight", "$all,$REACH,1", blends)
-            let rates: Vec<f64> = []
-            let leans: Vec<f64> = []
-            for h in 0..HEADS {
-                rates.push(rate(h))
-                leans.push(lean(h))
-            }
-            f.plain("$at.linear_attn.A_log", "$HEADS", rates)
-            f.plain("$at.linear_attn.dt_bias", "$HEADS", leans)
+            f.running(at)
         } else {
             f.attention(at, l, 2 * HEADS * HEAD)
         }
@@ -171,6 +253,41 @@ fn write_hybrid(dir: str, small: llm.Kind, odd: bool) needs { std.sys.Fs } fails
     f.norm("language_model.model.norm", norm_id(LAYERS, 0), WIDTH)
     f.matrix("language_model.lm_head", LAST, VOCAB, WIDTH, 4)
     f.save(dir, odd)?
+}
+
+/// The n-gram tables of the made-up model, whose rows [[llm.Grams.find]] tells. That is checked in `pkg/llm`.
+fn tables() -> llm.Grams { llm.Grams.sized(0, TABLES / 2, GRAMS, LONGEST, ECHOES, 50, 1234, VOCAB, END.to_u32()) }
+
+/// Writes a model with streams.
+fn write_streams(dir: str, small: llm.Kind, odd: bool, made: Made) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rich = made == .Experts
+    let own = if rich { "\"num_experts\":$EXPERTS,\"num_experts_per_tok\":$PICKED,\"moe_intermediate_size\":$EXPERT,\"shared_expert_intermediate_size\":$INNER,\"output_gate_type\":\"sigmoid\",\"ple_layer_ids\":[1],\"ple_embed_dim\":$GRAMS,\"ple_conv_kernel_size\":$ECHOES,\"ngram_size\":$LONGEST,\"heads_per_ngram\":${TABLES / 2},\"ngram_vocab_size_base\":50" } else { "\"intermediate_size\":$INNER,\"output_gate_type\":\"swish\"" }
+    std.sys.write_text(std.path.join(dir, "config.json"), "{\"model_type\":\"${if rich { "qwen4_moe" } else { "qwen4" }}\",\"text_config\":{\"eos_token_id\":$END,\"vocab_size\":$VOCAB,\"hidden_size\":$WIDTH,\"num_hidden_layers\":$LAYERS,\"num_attention_heads\":$HEADS,\"num_key_value_heads\":$SHARED,\"head_dim\":$HEAD,\"rms_norm_eps\":1e-06,\"layer_types\":[\"linear_attention\",\"${if rich { "indexed_attention" } else { "full_attention" }}\"],\"linear_conv_kernel_dim\":$REACH,\"linear_key_head_dim\":$HEAD,\"linear_value_head_dim\":$HEAD,\"linear_num_key_heads\":$KEYS,\"linear_num_value_heads\":$HEADS,\"hc_count\":$STREAMS,\"hc_lowrank\":$MIXER,\"indexer_n_heads\":$ASKING,\"indexer_head_dim\":$HEAD,\"indexer_budget\":${SEEN * BLOCK},\"indexer_compress_ratio\":$BLOCK,\"rope_parameters\":{\"rope_theta\":10000,\"partial_rotary_factor\":0.25},$own}}")?
+    let f = File { header: "{", data: std.bytes.Bytes.new(), small }
+    f.matrix("model.embed_tokens", 0, VOCAB, WIDTH, 4)
+    for l in 0..LAYERS { f.layer("model.layers.$l", l, made) }
+    if rich {
+        let at = "model.layers.0.ple"
+        let rows = tables().rows
+        for i in 0..TABLES { f.matrix("$at.ple_embedding.ngram_embedding.$i", TABLE + i, rows[i], GRAMS / TABLES, if i == 1 { 8 } else { 4 }) }
+        f.matrix("$at.key_proj", GRAM_KEY, STREAMS * WIDTH, GRAMS, 4)
+        f.matrix("$at.value_proj", GRAM_VALUE, WIDTH, GRAMS, 4)
+        for (i, name) in [(0u64, "key"), (1, "query"), (2, "conv")] { f.norm("$at.norm_$name", GRAM_NORM + i, STREAMS * WIDTH) }
+        let blends: Vec<f64> = []
+        for c in 0..STREAMS * WIDTH { for j in 0..ECHOES { blends.push(blend(c, j)) } }
+        f.plain("$at.conv1d.weight", "${STREAMS * WIDTH},$ECHOES,1", blends)
+    }
+    f.mixer("model.hyper_connection_mixer", LAST_MIXER, 4, true)
+    f.matrix("lm_head", LAST, VOCAB, WIDTH, 4)
+    f.save(dir, odd)?
+}
+
+fn write(dir: str, small: llm.Kind, odd: bool, made: Made) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match made {
+        .Plain => write_model(dir, small, odd, "qwen3")?,
+        .Hybrid => write_hybrid(dir, small, odd)?,
+        _ => write_streams(dir, small, odd, made)?,
+    }
 }
 
 /// Writes the model into `dir`. `shifted`: every tensor starts 2 bytes off a multiple of 4.
@@ -194,11 +311,14 @@ fn write_model(dir: str, small: llm.Kind, shifted: bool, family: str) needs { st
 
 /// The same model worked out plainly: the keys and values of the tokens so far, by layer and then position.
 /// For the hybrid model also what went into the blend at each position, and the running memory. `made`: what the last
-/// layer made of each position. `told`: the tokens.
-struct Toy { hybrid: bool, keys: Vec<Vec<Vec<f64>>>, vals: Vec<Vec<Vec<f64>>>, past: Vec<Vec<f64>>, memory: Vec<f64>, made: Vec<Vec<f64>>, told: Vec<u64> }
-fn Toy.new(hybrid: bool) -> Toy { Toy { hybrid, keys: Vec.filled(LAYERS + 1, []), vals: Vec.filled(LAYERS + 1, []), past: [], memory: Vec.filled(HEADS * HEAD * HEAD, 0.0), made: [], told: [] } }
+/// layer made of each position, all streams of it. `told`: the tokens. `raw`: each position's key for the index, by layer. `heard`:
+/// what the n-gram tables said at each position. `close`: positions where the last block to be seen matched hardly better than the
+/// next, so that rounding may choose either.
+struct Toy { close: Vec<u64>, made_as: Made, raw: Vec<Vec<Vec<f64>>>, heard: Vec<Vec<f64>>, keys: Vec<Vec<Vec<f64>>>, vals: Vec<Vec<Vec<f64>>>, past: Vec<Vec<f64>>, memory: Vec<f64>, made: Vec<Vec<f64>>, told: Vec<u64> }
+fn Toy.new(made: Made) -> Toy { Toy { close: [], made_as: made, raw: Vec.filled(LAYERS + 1, []), heard: [], keys: Vec.filled(LAYERS + 1, []), vals: Vec.filled(LAYERS + 1, []), past: [], memory: Vec.filled(HEADS * HEAD * HEAD, 0.0), made: [], told: [] } }
 
 fn silu(x: f64) -> f64 { x / (1.0 + std.f64.exp(-x)) }
+fn sigmoid(x: f64) -> f64 { 1.0 / (1.0 + std.f64.exp(-x)) }
 
 /// The running layer: what this position adds to `x`, from the normed `xn`.
 fn Toy.recall(mut t: Toy, xn: Vec<f64>, bits: u64) -> Vec<f64> {
@@ -214,7 +334,7 @@ fn Toy.recall(mut t: Toy, xn: Vec<f64>, bits: u64) -> Vec<f64> {
     for block in 0..2 * KEYS {
         let sum = 0.0
         for i in 0..HEAD { sum += told[block * HEAD + i] * told[block * HEAD + i] }
-        let by = 1.0 / std.f64.sqrt(sum / HEAD.to_f64() + 0.000001) / (if block < KEYS { HEAD.to_f64() } else { std.f64.sqrt(HEAD.to_f64()) })
+        let by = 1.0 / std.f64.sqrt(sum + 0.000001) / (if block < KEYS { std.f64.sqrt(HEAD.to_f64()) } else { 1.0 })
         for i in 0..HEAD { told[block * HEAD + i] *= by }
     }
     let gate = times(GATE, HEADS * HEAD, WIDTH, bits, xn)
@@ -240,7 +360,7 @@ fn Toy.recall(mut t: Toy, xn: Vec<f64>, bits: u64) -> Vec<f64> {
     }
     let drawn: Vec<f64> = []
     for h in 0..HEADS { for v in normed(said, h * HEAD, HEAD, norm_id(0, 1)) { drawn.push(v) } }
-    for i in 0..HEADS * HEAD { drawn[i] *= silu(gate[i]) }
+    for i in 0..HEADS * HEAD { drawn[i] *= if t.made_as == .Experts { sigmoid(gate[i]) } else { silu(gate[i]) } }
     times(matrix(0, 3), WIDTH, HEADS * HEAD, bits, drawn)
 }
 
@@ -281,38 +401,180 @@ fn turned(x: Vec<f64>, heads: u64, id: u64, at: u64, n: u64, skip: u64) -> Vec<f
     y
 }
 
+/// The positions attention at `at` sees: the blocks that match best and those after the last full one.
+fn Toy.seen(mut t: Toy, xn: Vec<f64>, l: u64, at: u64) -> Vec<u64> {
+    let asked = times(INDEX + l, (ASKING + 1) * HEAD, WIDTH, bits_of(l), xn)
+    t.raw[l].truncate(at)
+    t.raw[l].push(asked.slice(ASKING * HEAD, (ASKING + 1) * HEAD))
+    let full = (at + 1) / BLOCK
+    let q = turned(asked, ASKING, INDEX_ASKS + l, at, TURNED, HEAD)
+    let scores: Vec<f64> = []
+    for b in 0..full {
+        let mean: Vec<f64> = []
+        for i in 0..HEAD {
+            let sum = 0.0
+            for j in 0..BLOCK { sum += t.raw[l][b * BLOCK + j][i] }
+            mean.push(sum / BLOCK.to_f64())
+        }
+        let k = turned(mean, 1, INDEX_KEYS + l, b * BLOCK, TURNED, HEAD)
+        let all = 0.0
+        for h in 0..ASKING {
+            let s = 0.0
+            for i in 0..HEAD { s += q[h * HEAD + i] * k[i] }
+            all += std.num.max(s, 0.0)
+        }
+        scores.push(all)
+    }
+    let picked = best(scores, SEEN + 1)
+    if picked.len() > SEEN && scores[picked[SEEN]] > 0.0 && scores[picked[SEEN - 1]] - scores[picked[SEEN]] < 0.003 { t.close.push(at) }
+    picked.truncate(SEEN)
+    picked.sort()
+    let out: Vec<u64> = []
+    for b in picked { for j in 0..BLOCK { out.push(b * BLOCK + j) } }
+    for p in full * BLOCK..=at { out.push(p) }
+    out
+}
+
+/// Where the `n` highest of `scores` are, best first, and the first ones where several are equal.
+fn best(scores: Vec<f64>, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    while out.len() < std.num.min(n, scores.len()) {
+        let found = scores.len()
+        for i in 0..scores.len() { if !out.contains(i) && (found == scores.len() || scores[i] > scores[found]) { found = i } }
+        out.push(found)
+    }
+    out
+}
+
+/// Each stream of `x` normed on its own.
+fn each(x: Vec<f64>, id: u64) -> Vec<f64> {
+    let y: Vec<f64> = []
+    for s in 0..STREAMS {
+        let v = normed(x, s * WIDTH, WIDTH, 0)
+        // The weights go on from one stream to the next.
+        for i in 0..WIDTH { y.push(v[i] / norm_weight(0, i) * norm_weight(id, s * WIDTH + i)) }
+    }
+    y
+}
+
+/// What a step draws from the streams, and what the mixer made of them, for [[spread]].
+fn draw(m: u64, x: Vec<f64>, bits: u64, ends: bool) -> (Vec<f64>, Vec<f64>) {
+    let n = each(x, mix_norm(m))
+    let low = times(mix_in(m), if ends { MIXER } else { MIXER + STREAMS }, STREAMS * WIDTH, bits, n)
+    let thin = [silu(low[i] / STREAMS.to_f64()) for i in 0..MIXER]
+    let open = times(mix_out(m), STREAMS * WIDTH, MIXER, bits, thin)
+    let y: Vec<f64> = []
+    for i in 0..WIDTH {
+        let sum = 0.0
+        for s in 0..STREAMS { sum += n[s * WIDTH + i] * sigmoid(open[s * WIDTH + i]) }
+        y.push(sum / STREAMS.to_f64())
+    }
+    (y, low)
+}
+fn spread(mut x: Vec<f64>, back: Vec<f64>, low: Vec<f64>) { for s in 0..STREAMS { for i in 0..WIDTH { x[s * WIDTH + i] += 2.0 * sigmoid(low[MIXER + s] / STREAMS.to_f64()) * back[i] } } }
+
+/// What the last tokens together add to the streams.
+fn Toy.grams(mut t: Toy, mut x: Vec<f64>, at: u64) {
+    let last: Vec<u32> = []
+    for i in 0..std.num.min(at + 1, LONGEST) { last.push(t.told[at - i].to_u32()) }
+    let rows = tables().find(last)
+    let found: Vec<f64> = []
+    for i in 0..TABLES { for c in 0..GRAMS / TABLES { found.push(weight(TABLE + i, rows[i], c, if i == 1 { 8 } else { 4 })) } }
+    let key = each(times(GRAM_KEY, STREAMS * WIDTH, GRAMS, 4, found), GRAM_NORM)
+    let value = times(GRAM_VALUE, WIDTH, GRAMS, 4, found)
+    let query = each(x, GRAM_NORM + 1)
+    let let_in: Vec<f64> = []
+    for s in 0..STREAMS {
+        let sum = 0.0
+        for i in 0..WIDTH { sum += key[s * WIDTH + i] * query[s * WIDTH + i] }
+        sum = sum / std.f64.sqrt(WIDTH.to_f64())
+        let root = std.f64.sqrt(std.num.max(sum.abs(), 0.000001)) * (if sum < 0.0 { -1.0 } else { 1.0 })
+        for i in 0..WIDTH { let_in.push(sigmoid(root) * value[i]) }
+    }
+    t.heard.push(each(let_in, GRAM_NORM + 2))
+    for c in 0..STREAMS * WIDTH {
+        let sum = 0.0
+        for j in 0..ECHOES {
+            let age = (ECHOES - 1 - j) * LONGEST
+            if at >= age { sum += blend(c, j) * t.heard[at - age][c] }
+        }
+        x[c] += let_in[c] + silu(sum)
+    }
+}
+
+/// `down(silu(gate) * up)`, for the matrices so numbered, of which this is one of several: the one numbered `e`.
+fn through(gate: u64, up: u64, down: u64, e: u64, inner: u64, bits: u64, x: Vec<f64>) -> Vec<f64> {
+    let mid: Vec<f64> = []
+    for r in 0..inner {
+        let a = 0.0
+        let b = 0.0
+        for c in 0..WIDTH {
+            a += weight(gate, e * inner + r, c, bits) * x[c]
+            b += weight(up, e * inner + r, c, bits) * x[c]
+        }
+        mid.push(silu(a) * b)
+    }
+    let y: Vec<f64> = []
+    for r in 0..WIDTH {
+        let sum = 0.0
+        for c in 0..inner { sum += weight(down, e * WIDTH + r, c, bits) * mid[c] }
+        y.push(sum)
+    }
+    y
+}
+
+fn experts(l: u64, bits: u64, x: Vec<f64>) -> Vec<f64> {
+    let scores: Vec<f64> = []
+    for e in 0..EXPERTS {
+        let sum = 0.0
+        for c in 0..WIDTH { sum += door(l, e, c) * x[c] }
+        scores.push(sum)
+    }
+    let picked = best(scores, PICKED)
+    let total = 0.0
+    for e in picked { total += std.f64.exp(scores[e]) }
+    let common = sigmoid(times(SHARED_GATE + l, 1, WIDTH, bits, x)[0])
+    let y = [v * common for v in through(matrix(l, 4), matrix(l, 5), matrix(l, 6), 0, INNER, bits, x)]
+    for e in picked {
+        let own = through(EXPERT_GATE + l, EXPERT_UP + l, EXPERT_DOWN + l, e, EXPERT, bits, x)
+        for i in 0..WIDTH { y[i] += std.f64.exp(scores[e]) / total * own[i] }
+    }
+    y
+}
+
 /// The attention layer: what position `at` adds to `x`, from the normed `xn`.
 fn Toy.attend(mut t: Toy, xn: Vec<f64>, l: u64, at: u64) -> Vec<f64> {
     let bits = bits_of(l)
     // With gates, each head's follow its query.
-    let skip = if t.hybrid { 2 * HEAD } else { HEAD }
-    let n = if t.hybrid { TURNED } else { HEAD }
+    let skip = if t.made_as.runs() { 2 * HEAD } else { HEAD }
+    let n = if t.made_as.runs() { TURNED } else { HEAD }
     let asked = times(matrix(l, 0), HEADS * skip, WIDTH, bits, xn)
     let q = turned(asked, HEADS, norm_id(l, 1), at, n, skip)
     t.keys[l].truncate(at)
     t.vals[l].truncate(at)
     t.keys[l].push(turned(times(matrix(l, 1), SHARED * HEAD, WIDTH, bits, xn), SHARED, norm_id(l, 2), at, n, HEAD))
     t.vals[l].push(times(matrix(l, 2), SHARED * HEAD, WIDTH, bits, xn))
+    let seen = if t.made_as.streams() { t.seen(xn, l, at) } else { [p for p in 0..=at] }
     let drawn: Vec<f64> = []
     for h in 0..HEADS {
         let from = h / (HEADS / SHARED) * HEAD
         let share: Vec<f64> = []
         let top = -std.f64.INFINITY
-        for p in 0..=at {
+        for p in seen {
             let s = 0.0
             for i in 0..HEAD { s += q[h * HEAD + i] * t.keys[l][p][from + i] }
             share.push(s / std.f64.sqrt(HEAD.to_f64()))
-            top = std.num.max(top, share[p])
+            top = std.num.max(top, share[share.len() - 1])
         }
         let total = 0.0
-        for p in 0..=at {
-            share[p] = std.f64.exp(share[p] - top)
-            total += share[p]
+        for j in 0..seen.len() {
+            share[j] = std.f64.exp(share[j] - top)
+            total += share[j]
         }
         for i in 0..HEAD {
             let sum = 0.0
-            for p in 0..=at { sum += share[p] * t.vals[l][p][from + i] }
-            drawn.push(sum / total * (if t.hybrid { 1.0 / (1.0 + std.f64.exp(-asked[h * skip + HEAD + i])) } else { 1.0 }))
+            for j in 0..seen.len() { sum += share[j] * t.vals[l][seen[j]][from + i] }
+            drawn.push(sum / total * (if t.made_as.runs() { 1.0 / (1.0 + std.f64.exp(-asked[h * skip + HEAD + i])) } else { 1.0 }))
         }
     }
     times(matrix(l, 3), WIDTH, HEADS * HEAD, bits, drawn)
@@ -321,8 +583,16 @@ fn Toy.attend(mut t: Toy, xn: Vec<f64>, l: u64, at: u64) -> Vec<f64> {
 /// Layer `l` at position `at`.
 fn Toy.layer(mut t: Toy, mut x: Vec<f64>, l: u64, at: u64) {
     let bits = bits_of(l)
+    if t.made_as.streams() {
+        if t.made_as == .Experts && l == 0 { t.grams(mut x, at) }
+        let (xn, low) = draw(mixer(l, 0), x, bits, false)
+        spread(mut x, if l == 0 { t.recall(xn, bits) } else { t.attend(xn, l, at) }, low)
+        let (xm, low2) = draw(mixer(l, 1), x, bits, false)
+        spread(mut x, if t.made_as == .Experts { experts(l, bits, xm) } else { through(matrix(l, 4), matrix(l, 5), matrix(l, 6), 0, INNER, bits, xm) }, low2)
+        return
+    }
     let xn = normed(x, 0, WIDTH, norm_id(l, 0))
-    let back = if t.hybrid && l == 0 { t.recall(xn, bits) } else { t.attend(xn, l, at) }
+    let back = if t.made_as.runs() && l == 0 { t.recall(xn, bits) } else { t.attend(xn, l, at) }
     for i in 0..WIDTH { x[i] += back[i] }
     let xm = normed(x, 0, WIDTH, norm_id(l, 3))
     let gate = times(matrix(l, 4), INNER, WIDTH, bits, xm)
@@ -340,28 +610,42 @@ fn embedded(token: u64) -> Vec<f64> {
 }
 
 /// A score for every token, from a normed vector.
-fn Toy.scored(t: Toy, xn: Vec<f64>) -> Vec<f64> { times(if t.hybrid { LAST } else { 0 }, VOCAB, WIDTH, 4, xn) }
+fn Toy.scored(t: Toy, xn: Vec<f64>) -> Vec<f64> { times(if t.made_as.runs() { LAST } else { 0 }, VOCAB, WIDTH, 4, xn) }
 
 /// Puts `token` in at position `at`, dropping anything held from there on, and returns a score for every token.
 fn Toy.answer(mut t: Toy, token: u64, at: u64) -> Vec<f64> {
     let x = embedded(token)
-    for l in 0..LAYERS { t.layer(mut x, l, at) }
+    if t.made_as.streams() { for i in WIDTH..STREAMS * WIDTH { x.push(x[i - WIDTH]) } }
     t.told.truncate(at)
     t.told.push(token)
+    for l in 0..LAYERS { t.layer(mut x, l, at) }
     t.made.truncate(at)
     t.made.push(x.clone())
-    t.scored(normed(x, 0, WIDTH, norm_id(LAYERS, 0)))
+    t.scored(if t.made_as.streams() { draw(LAST_MIXER, x, 4, true).0 } else { normed(x, 0, WIDTH, norm_id(LAYERS, 0)) })
 }
 
-/// The draft head at position `at`: from what was made of that position and the token after it, a normed vector to
-/// score, which is also what the head makes of the position after.
+/// The draft head at position `at`: from what was made of that position and the token after it, what the head makes
+/// of the position after, which [[Toy.drafted]] scores.
 fn Toy.draft(mut t: Toy, made: Vec<f64>, next: u64, at: u64) -> Vec<f64> {
+    if t.made_as.streams() {
+        let token = times(JOIN, WIDTH, WIDTH, 4, normed(embedded(next), 0, WIDTH, JOIN_TOKEN))
+        let all = normed(made, 0, STREAMS * WIDTH, JOIN_MADE)
+        let x: Vec<f64> = []
+        for s in 0..STREAMS {
+            let own = times(JOIN_STREAM, WIDTH, WIDTH, 4, all.slice(s * WIDTH, (s + 1) * WIDTH))
+            for i in 0..WIDTH { x.push(token[i] + own[i]) }
+        }
+        t.layer(mut x, LAYERS, at)
+        return x
+    }
     let both = normed(embedded(next), 0, WIDTH, JOIN_TOKEN)
     for v in normed(made, 0, WIDTH, JOIN_MADE) { both.push(v) }
     let x = times(JOIN, WIDTH, 2 * WIDTH, 4, both)
     t.layer(mut x, LAYERS, at)
     normed(x, 0, WIDTH, JOIN_LAST)
 }
+
+fn Toy.drafted(t: Toy, made: Vec<f64>) -> Vec<f64> { t.scored(if t.made_as.streams() { draw(HEAD_MIXER, made, 4, true).0 } else { made }) }
 
 fn top(scores: Vec<f64>) -> u64 {
     let best: u64 = 0
@@ -385,7 +669,7 @@ fn matches(small: llm.Kind, shifted: bool) needs { metal.Driver, std.sys.Fs, std
     defer metal.Gpu.close(move g)
     let e = llm_metal.Engine.open(g, dir.path(), 12)?
     assert e.settings.layers == LAYERS && e.room == 12 && e.filled() == 0
-    let toy = Toy.new(false)
+    let toy = Toy.new(.Plain)
     // Twelve tokens, checked after every one; some go in without scores being asked for.
     for at in 0..12u64 {
         let token = (at * 29 + 5) % VOCAB
@@ -428,16 +712,16 @@ test "small numbers stored as halves or floats, and tensors at odd places" {
     }
 }
 
-/// The hybrid model, and then its first tokens again: going back to the start must forget the running memory.
-fn hybrid_matches(small: llm.Kind, odd: bool) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+/// A model with a running layer, and then its first tokens again: going back to the start must forget the running memory.
+fn hybrid_matches(small: llm.Kind, odd: bool, made: Made) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("llm-metal")?
     defer std.r#test.TempDir.close_quiet(move dir)
-    write_hybrid(dir.path(), small, odd)?
+    write(dir.path(), small, odd, made)?
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
     let e = llm_metal.Engine.open(g, dir.path(), 16)?
     for round in 0..2u64 {
-        let toy = Toy.new(true)
+        let toy = Toy.new(made)
         for at in 0..12u64 {
             let token = (at * 29 + 5 + round) % VOCAB
             let want = toy.answer(token, at)
@@ -453,30 +737,41 @@ fn hybrid_matches(small: llm.Kind, odd: bool) needs { metal.Driver, std.sys.Fs, 
 
 test "a model with running layers and gates gives the scores worked out by hand" {
     provide { metal.Driver, std.sys.Host } {
-        hybrid_matches(.BF16, false)?
+        hybrid_matches(.BF16, false, .Hybrid)?
         // A file whose data starts at an odd byte, as some tools write them.
-        hybrid_matches(.F16, true)?
+        hybrid_matches(.F16, true, .Hybrid)?
+    }
+}
+
+test "models with streams, an index, experts and n-gram tables give the scores worked out by hand" {
+    provide { metal.Driver, std.sys.Host } {
+        hybrid_matches(.BF16, false, .Streams)?
+        hybrid_matches(.F16, true, .Streams)?
+        hybrid_matches(.F32, false, .Experts)?
+        hybrid_matches(.BF16, true, .Experts)?
     }
 }
 
 /// Reads all but the last few of 262 tokens in lots, and checks the scores after each of those. Attention mixes 256
 /// positions at a time, so this crosses from one of its lots into the next.
-fn long_text(hybrid: bool, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+fn long_text(made: Made, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("llm-metal")?
     defer std.r#test.TempDir.close_quiet(move dir)
-    if hybrid { write_hybrid(dir.path(), small, false)? } else { write_model(dir.path(), small, false, "qwen3")? }
+    write(dir.path(), small, false, made)?
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
-    let toy = Toy.new(hybrid)
+    let toy = Toy.new(made)
     let text: Vec<u32> = []
     let want: Vec<Vec<f64>> = []
     for at in 0..1200u64 {
         text.push(((at * 31 + 7) % VOCAB).to_u32())
         want.push(toy.answer(text[at].to_u64(), at))
     }
+    assert toy.close.len() < 20
     let one = llm_metal.Engine.open(g, dir.path(), 1210)?
     for at in 0..1200u64 {
         one.push(g, text[at], true)?
+        if toy.close.contains(at) { continue }
         assert apart(one.scores(g)?, want[at]) < 0.0005 && one.best(g)? == llm.best(one.scores(g)?)
     }
     one.close(g)
@@ -488,7 +783,7 @@ fn long_text(hybrid: bool, small: llm.Kind) needs { metal.Driver, std.sys.Fs, st
         assert e.filled() == cut
         for at in cut..cut + 3 {
             e.push(g, text[at], true)?
-            assert apart(e.scores(g)?, want[at]) < 0.01
+            assert toy.close.contains(at) || apart(e.scores(g)?, want[at]) < 0.01
         }
     }
     // Two readings, one after the other.
@@ -502,20 +797,28 @@ fn long_text(hybrid: bool, small: llm.Kind) needs { metal.Driver, std.sys.Fs, st
 
 test "a longer text" {
     provide { metal.Driver, std.sys.Host } {
-        long_text(false, .BF16)?
-        long_text(true, .F16)?
-        long_text(true, .BF16)?
+        long_text(.Plain, .BF16)?
+        long_text(.Hybrid, .F16)?
+        long_text(.Hybrid, .BF16)?
     }
 }
 
+test "a longer text for a model with streams" {
+    provide { metal.Driver, std.sys.Host } { long_text(.Streams, .BF16)? }
+}
+
+test "a longer text for a model with experts" {
+    provide { metal.Driver, std.sys.Host } { long_text(.Experts, .F16)? }
+}
+
 /// Goes back to points in a text and on from there, and checks the scores against the same text worked out by hand.
-fn returns(hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+fn returns(made: Made) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("llm-metal")?
     defer std.r#test.TempDir.close_quiet(move dir)
-    if hybrid { write_hybrid(dir.path(), .BF16, false)? } else { write_model(dir.path(), .BF16, false, "qwen3")? }
+    write(dir.path(), .BF16, false, made)?
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
-    let toy = Toy.new(hybrid)
+    let toy = Toy.new(made)
     let text: Vec<u32> = []
     let want: Vec<Vec<f64>> = []
     for at in 0..200u64 {
@@ -537,7 +840,7 @@ fn returns(hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails {
     e.read(g, text[150..199])?
     for (keep, reached) in [(170u64, 150u64), (149, 61), (60, 60), (199, 60)] {
         let at = e.back_to(g, keep)?
-        assert at == (if hybrid { reached } else { std.num.min(keep, e.filled()) })
+        assert at == (if made.runs() { reached } else { std.num.min(keep, e.filled()) })
         // Something else in between, then back again.
         if at < 199 {
             let other: Vec<u32> = [text[3], text[1], text[4], text[1], text[5]]
@@ -554,7 +857,7 @@ fn returns(hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails {
     }
     // Nothing saved that early.
     let start = e.back_to(g, 20)?
-    assert start == (if hybrid { 0 } else { 20 })
+    assert start == (if made.runs() { 0 } else { 20 })
     e.read(g, text[start..100])?
     e.push(g, text[100], true)?
     assert apart(e.scores(g)?, want[100]) < 0.01
@@ -575,21 +878,23 @@ fn returns(hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails {
         e.read(g, text[60..90])?
         e.mark(g)?
         e.read(g, text[90..95])?
-        if start_over { e.rewind(0)? } else { assert e.back_to(g, 70)? == (if hybrid { 60 } else { 70 }) }
+        if start_over { e.rewind(0)? } else { assert e.back_to(g, 70)? == (if made.runs() { 60 } else { 70 }) }
         let from = e.filled()
         // The same tokens as before, but other ones in the places the forgotten points were at.
         let other = text.slice(100 - from, 200 - 2 * from)
         e.read(g, other.view_of())?
         let kept = e.back_to(g, 92)?
-        assert kept == (if !hybrid { 92 } else if start_over { 0 } else { 60 })
+        assert kept == (if !made.runs() { 92 } else if start_over { 0 } else { 60 })
     }
     e.close(g)
 }
 
 test "going back to an earlier point" {
     provide { metal.Driver, std.sys.Host } {
-        returns(false)?
-        returns(true)?
+        returns(.Plain)?
+        returns(.Hybrid)?
+        returns(.Streams)?
+        returns(.Experts)?
     }
 }
 
@@ -614,13 +919,22 @@ test "models this engine doesn't know are refused" {
 }
 
 /// Writes a draft head for the made-up models: one more layer, numbered after theirs.
-fn write_head(dir: str, small: llm.Kind, hybrid: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn write_head(dir: str, small: llm.Kind, made: Made) needs { std.sys.Fs } fails { std.sys.IoError } {
     let f = File { header: "{", data: std.bytes.Bytes.new(), small }
     f.norm("mtp.pre_fc_norm_embedding", JOIN_TOKEN, WIDTH)
+    if made.streams() {
+        f.norm("mtp.pre_fc_norm_hidden", JOIN_MADE, STREAMS * WIDTH)
+        f.matrix("mtp.fc_embedding", JOIN, WIDTH, WIDTH, 4)
+        f.matrix("mtp.fc_hidden", JOIN_STREAM, WIDTH, WIDTH, 4)
+        f.layer("mtp.layers.0", LAYERS, made)
+        f.mixer("mtp.hyper_connection_mixer", HEAD_MIXER, 4, true)
+        f.save(dir, false)?
+        return
+    }
     f.norm("mtp.pre_fc_norm_hidden", JOIN_MADE, WIDTH)
     f.matrix("mtp.fc", JOIN, WIDTH, 2 * WIDTH, 4)
     f.norm("mtp.layers.0.input_layernorm", norm_id(LAYERS, 0), WIDTH)
-    f.attention("mtp.layers.0", LAYERS, if hybrid { 2 * HEADS * HEAD } else { HEADS * HEAD })
+    f.attention("mtp.layers.0", LAYERS, if made.runs() { 2 * HEADS * HEAD } else { HEADS * HEAD })
     f.feed_forward("mtp.layers.0", LAYERS)
     f.norm("mtp.norm", JOIN_LAST, WIDTH)
     f.save(dir, false)?
@@ -635,14 +949,14 @@ fn Dice.below(mut d: Dice, n: u64) -> u64 {
 
 /// Writes text by checking guesses, some right and some made up, and compares it with the text worked out by hand.
 /// Whatever is guessed and however many at once, the text must be the same.
-fn same_text(seed: u64, hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+fn same_text(seed: u64, made: Made) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("llm-metal")?
     defer std.r#test.TempDir.close_quiet(move dir)
-    if hybrid { write_hybrid(dir.path(), .BF16, false)? } else { write_model(dir.path(), .BF16, false, "qwen3")? }
+    write(dir.path(), .BF16, false, made)?
     let dice = Dice { at: seed * 7919 + 17 }
     let start: u64 = 13
     let long: u64 = 60
-    let toy = Toy.new(hybrid)
+    let toy = Toy.new(made)
     let text: Vec<u32> = []
     for at in 0..long {
         if at < start { text.push(dice.below(VOCAB).to_u32()) }
@@ -683,27 +997,35 @@ fn same_text(seed: u64, hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.
 }
 
 test "guesses never change the text" (seed: u64) {
-    provide { metal.Driver, std.sys.Host } { same_text(seed, false)? }
+    provide { metal.Driver, std.sys.Host } { same_text(seed, .Plain)? }
 }
 
 test "guesses never change the text of a model with running layers" (seed: u64) {
-    provide { metal.Driver, std.sys.Host } { same_text(seed, true)? }
+    provide { metal.Driver, std.sys.Host } { same_text(seed, .Hybrid)? }
+}
+
+test "guesses never change the text of a model with streams" (seed: u64) {
+    provide { metal.Driver, std.sys.Host } { same_text(seed, .Streams)? }
+}
+
+test "guesses never change the text of a model with experts" (seed: u64) {
+    provide { metal.Driver, std.sys.Host } { same_text(seed, .Experts)? }
 }
 
 /// Reads and writes with a draft head, whose guesses must be the ones worked out by hand.
-fn drafts(hybrid: bool, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+fn drafts(made: Made, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("llm-metal")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let head = std.r#test.TempDir.with_prefix("llm-metal-head")?
     defer std.r#test.TempDir.close_quiet(move head)
-    if hybrid { write_hybrid(dir.path(), small, false)? } else { write_model(dir.path(), small, false, "qwen3")? }
-    write_head(head.path(), small, hybrid)?
+    write(dir.path(), small, false, made)?
+    write_head(head.path(), small, made)?
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
     let e = llm_metal.Engine.open_with(g, dir.path(), 40, llm_metal.Options { together: 4, draft: head.path().clone() })?
     // However unlikely, so that every guess is made.
     e.worth = 0.0
-    let toy = Toy.new(hybrid)
+    let toy = Toy.new(made)
     // Four go in and then two, so the first guess follows the second row of a pass.
     let start: Vec<u32> = [7, 70, 12, 33, 5, 61, 18]
     e.read(g, start[0..4])?
@@ -717,14 +1039,14 @@ fn drafts(hybrid: bool, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.s
         let guesses = e.guess(g, next, 3)?
         assert guesses.len() == 3
         // The head pairs each position with the token after it; the last pair makes the first guess.
-        let made: Vec<f64> = []
+        let from: Vec<f64> = []
         let known = toy.told.clone()
-        for p in done..at { made = toy.draft(toy.made[p], if p + 1 == at { next.to_u64() } else { known[p + 1] }, p) }
+        for p in done..at { from = toy.draft(toy.made[p], if p + 1 == at { next.to_u64() } else { known[p + 1] }, p) }
         done = at
         for i in 0..3u64 {
-            let guess = top(toy.scored(made))
+            let guess = top(toy.drafted(from))
             assert guesses[i].to_u64() == guess
-            made = toy.draft(made, guess, at + i)
+            from = toy.draft(from, guess, at + i)
         }
         let got = e.verify(g, next, guesses.view_of())?
         // One plain token now and then, which the head must hear of too.
@@ -746,8 +1068,10 @@ fn drafts(hybrid: bool, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.s
 
 test "a draft head makes the guesses worked out by hand" {
     provide { metal.Driver, std.sys.Host } {
-        drafts(true, .BF16)?
-        drafts(false, .F16)?
+        drafts(.Hybrid, .BF16)?
+        drafts(.Plain, .F16)?
+        drafts(.Streams, .F16)?
+        drafts(.Experts, .BF16)?
     }
 }
 
@@ -756,13 +1080,13 @@ struct Round { guesses: Vec<u32>, got: Vec<u32> }
 
 /// Several conversations take turns at random, sharing passes, each with a text, guesses and steps back of its own.
 /// Each must go exactly as it does with an engine to itself.
-fn side_by_side(seed: u64, hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+fn side_by_side(seed: u64, made: Made) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("llm-metal")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let head = std.r#test.TempDir.with_prefix("llm-metal-head")?
     defer std.r#test.TempDir.close_quiet(move head)
-    if hybrid { write_hybrid(dir.path(), .BF16, false)? } else { write_model(dir.path(), .BF16, false, "qwen3")? }
-    write_head(head.path(), .BF16, hybrid)?
+    write(dir.path(), .BF16, false, made)?
+    write_head(head.path(), .BF16, made)?
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
     let dice = Dice { at: seed * 7919 + 17 }
@@ -868,7 +1192,7 @@ fn side_by_side(seed: u64, hybrid: bool) needs { metal.Driver, std.sys.Fs, std.s
     assert seen > 5 && odd * 5 <= seen
     // The points others went back to are no use to this one.
     e.choose(4)
-    assert e.back_to(g, 50)? == (if hybrid { 0 } else { 50 })
+    assert e.back_to(g, 50)? == (if made.runs() { 0 } else { 50 })
     // Pages come back when conversations are forgotten, and there are no more than there are.
     for t in 0..count {
         e.choose(t)
@@ -884,20 +1208,28 @@ fn side_by_side(seed: u64, hybrid: bool) needs { metal.Driver, std.sys.Fs, std.s
 }
 
 test "conversations side by side go as they do alone" (seed: u64) {
-    provide { metal.Driver, std.sys.Host } { side_by_side(seed, false)? }
+    provide { metal.Driver, std.sys.Host } { side_by_side(seed, .Plain)? }
 }
 
 test "conversations side by side with running layers go as they do alone" (seed: u64) {
-    provide { metal.Driver, std.sys.Host } { side_by_side(seed, true)? }
+    provide { metal.Driver, std.sys.Host } { side_by_side(seed, .Hybrid)? }
+}
+
+test "conversations side by side with streams go as they do alone" (seed: u64) {
+    provide { metal.Driver, std.sys.Host } { side_by_side(seed, .Streams)? }
+}
+
+test "conversations side by side with experts go as they do alone" (seed: u64) {
+    provide { metal.Driver, std.sys.Host } { side_by_side(seed, .Experts)? }
 }
 
 fn close(got: Vec<f32>, want: Vec<f32>) { for i in 0..got.len() { assert (got[i] - want[i]).abs() < 0.01f32 } }
 
 /// Conversations that start with the same text take it over from one another, and then go their own ways.
-fn sharing(seed: u64, hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+fn sharing(seed: u64, made: Made) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("llm-metal")?
     defer std.r#test.TempDir.close_quiet(move dir)
-    if hybrid { write_hybrid(dir.path(), .BF16, false)? } else { write_model(dir.path(), .BF16, false, "qwen3")? }
+    write(dir.path(), .BF16, false, made)?
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
     let dice = Dice { at: seed * 7919 + 17 }
@@ -949,7 +1281,7 @@ fn sharing(seed: u64, hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.En
     assert e.share(g, 1, common)? == 0 && e.share(g, 2, common)? == 0
     // Something else it had is forgotten.
     e.read(g, texts[1][common..common + 9])?
-    assert e.share(g, 0, common + 5)? == (if hybrid { common } else { common + 5 })
+    assert e.share(g, 0, common + 5)? == (if made.runs() { common } else { common + 5 })
     assert e.back_to(g, common)? == common
     assert before - e.free() <= 1024
     // The third has it from the second.
@@ -997,9 +1329,17 @@ fn sharing(seed: u64, hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.En
 }
 
 test "conversations share how they start" (seed: u64) {
-    provide { metal.Driver, std.sys.Host } { sharing(seed, false)? }
+    provide { metal.Driver, std.sys.Host } { sharing(seed, .Plain)? }
 }
 
 test "conversations with running layers share how they start" (seed: u64) {
-    provide { metal.Driver, std.sys.Host } { sharing(seed, true)? }
+    provide { metal.Driver, std.sys.Host } { sharing(seed, .Hybrid)? }
+}
+
+test "conversations with streams share how they start" (seed: u64) {
+    provide { metal.Driver, std.sys.Host } { sharing(seed, .Streams)? }
+}
+
+test "conversations with experts share how they start" (seed: u64) {
+    provide { metal.Driver, std.sys.Host } { sharing(seed, .Experts)? }
 }

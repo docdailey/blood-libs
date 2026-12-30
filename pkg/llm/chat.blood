@@ -7,18 +7,22 @@ pub struct Turn {
     pub text: str
     /// What the assistant thought before its reply, if known.
     pub thoughts: str = ""
-    /// The tools the assistant called.
+    /// The tools the assistant called, and a name for each call, if they have any.
     pub calls: Vec<Call> = []
+    pub ids: Vec<str> = []
+    /// The name of the call whose result this is, if known.
+    pub id: str = ""
 }
 
 /// A call of a tool. Each input's `value` is as the model writes it: a text as it is, anything else as JSON.
 @derive(Eq, Show) pub struct Call { pub name: str, pub inputs: Vec<Input> }
 @derive(Eq, Show) pub struct Input { pub name: str, pub value: str }
 
-/// How to write out a conversation. `effort`: how hard to think, `low`, `medium` or `xhigh`. `tools`: what the model
+/// How to write out a conversation. `effort`: how hard to think, `low`, `medium`, `high` or
+/// `xhigh`, or "" for what the model does by itself. Models that know fewer of these take the nearest. `tools`: what the model
 /// can call, each described in JSON, as [[plain_json]] writes it. `answer`: the reply is to be JSON that follows this
 /// schema, or any object for "".
-pub struct Script { pub think: bool = false, pub effort: str = "xhigh", pub tools: Vec<str> = [], pub answer: Option<str> = .None }
+pub struct Script { pub think: bool = false, pub effort: str = "", pub tools: Vec<str> = [], pub answer: Option<str> = .None }
 
 /// What a model's own chat template does that others don't.
 pub struct Style {
@@ -29,18 +33,23 @@ pub struct Style {
     pub keeps: bool
     /// It was trained to call tools the way [[Style.prompt]] writes them.
     pub calls: bool
+    /// It is of the fourth generation, which has a way of its own for all this.
+    priv fourth: bool
 }
 
 /// The style of a model of this `family` with this chat template, in the Jinja language, or "" if it isn't known.
 pub fn Style.of(family: str, template: str) -> Style {
-    Style { family: family.clone(), efforts: template.contains("reasoning_effort"), keeps: template.contains("preserve_thinking"), calls: template.contains("<function=") && template.contains("<tool_response>") }
+    let fourth = family.starts_with("qwen4")
+    Style { family: family.clone(), efforts: template.contains("reasoning_effort"), keeps: template.contains("preserve_thinking"), calls: template.contains("<function=") && (fourth || template.contains("<tool_response>")), fourth }
 }
 
 /// What a model is given of its reply: a place to think first, or a sign that it is to answer directly.
-pub fn Style.opening(s: Style, think: bool) -> str { if !think { "<think>\n\n</think>\n\n" } else if s.family == "qwen3" { "" } else { "<think>\n" } }
+pub fn Style.opening(s: Style, think: bool) -> str { if s.fourth { if think { "<think>" } else { "<think></think>" } } else if !think { "<think>\n\n</think>\n\n" } else if s.family == "qwen3" { "" } else { "<think>\n" } }
 
 priv const HARD: str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
 priv const EASY: str = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
+priv const ABOUT_TOOLS: str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+priv const FORM_OF_CALL: str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
 /// What follows the list of tools. Models were trained on these very words.
 priv const HOW_TO_CALL: str = """
 If you choose to call a function ONLY reply in the following format with NO suffix:
@@ -87,7 +96,30 @@ pub fn Written.theirs(mut w: Written, text: str) {
 pub fn Style.preface(s: Style, turns: [Turn], how: Script) -> Written {
     let out = Written {}
     let next = "<|im_start|>system\n"
-    if s.efforts && how.think && (how.effort == "xhigh" || how.effort == "low") {
+    let told = turns.len() > 0 && turns[0].role == "system"
+    if s.fourth {
+        let effort = if !how.think { "off" } else if how.effort == "low" || how.effort == "xhigh" { how.effort.clone() } else { "high" }
+        out.ours("${next}Reasoning effort is set to $effort.")
+        if how.tools.len() > 0 {
+            out.ours("\n\n$ABOUT_TOOLS")
+            for tool in how.tools {
+                out.theirs(tool)
+                out.ours("\n")
+            }
+            out.ours(FORM_OF_CALL)
+        }
+        out.ours("<|im_end|>\n")
+        // The system message is one of its own.
+        if told {
+            out.ours(next)
+            out.theirs(turns[0].text)
+            next = "\n\n"
+        }
+        out.answer(how, next)
+        if told || how.answer.is_some() { out.ours("<|im_end|>\n") }
+        return out
+    }
+    if s.efforts && how.think && how.effort != "medium" {
         out.ours("$next${if how.effort == "low" { EASY } else { HARD }}")
         next = "\n\n"
     }
@@ -100,24 +132,96 @@ pub fn Style.preface(s: Style, turns: [Turn], how: Script) -> Written {
         out.ours("\n</tools>\n\n${HOW_TO_CALL.trim()}")
         next = "\n\n"
     }
-    if turns.len() > 0 && turns[0].role == "system" && !turns[0].text.trim().is_empty() {
+    if told && !turns[0].text.trim().is_empty() {
         out.ours(next)
         out.theirs(turns[0].text.trim())
         next = "\n\n"
     }
-    if how.answer is .Some(schema) {
-        if schema.is_empty() { out.ours("${next}Answer with one JSON object and nothing else.") } else {
-            out.ours("${next}Answer with JSON that follows this JSON Schema, and nothing else:\n")
-            out.theirs(schema)
-        }
-    }
+    out.answer(how, next)
     if !out.text.is_empty() { out.ours("<|im_end|>\n") }
+    out
+}
+
+/// What kind of JSON the reply has to be, if any, after `next`.
+priv fn Written.answer(mut w: Written, how: Script, next: str) {
+    let .Some(schema) = how.answer else { return }
+    if schema.is_empty() { w.ours("${next}Answer with one JSON object and nothing else.") } else {
+        w.ours("${next}Answer with JSON that follows this JSON Schema, and nothing else:\n")
+        w.theirs(schema)
+    }
+}
+
+/// The marks of a call and what is in it.
+priv fn Written.call(mut w: Written, call: Call) {
+    w.ours("<tool_call>\n<function=")
+    w.theirs(call.name)
+    w.ours(">\n")
+    for x in call.inputs {
+        w.ours("<parameter=")
+        w.theirs(x.name)
+        w.ours(">\n")
+        w.theirs(x.value)
+        w.ours("\n</parameter>\n")
+    }
+    w.ours("</function>\n</tool_call>")
+}
+
+/// The messages in the order the fourth generation reads them: results of tools come in the order of the calls, if it is
+/// known for all in a row which call each belongs to.
+priv fn in_order(turns: [Turn]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let ids: Vec<str> = []
+    let i: u64 = 0
+    while i < turns.len() {
+        if turns[i].role != "tool" {
+            if turns[i].role == "assistant" { ids = turns[i].ids.clone() }
+            out.push(i)
+            i += 1
+            continue
+        }
+        let end = i
+        let known = true
+        while end < turns.len() && turns[end].role == "tool" {
+            if turns[end].id.is_empty() || !ids.contains(turns[end].id) { known = false }
+            end += 1
+        }
+        if known {
+            let named: Vec<str> = []
+            for id in ids {
+                if named.contains(id) { continue }
+                named.push(id.clone())
+                for j in i..end { if turns[j].id == id { out.push(j) } }
+            }
+        } else { for j in i..end { out.push(j) } }
+        i = end
+    }
+    out
+}
+
+/// [[Style.prompt]] for the fourth generation.
+priv fn Style.fourth_prompt(s: Style, turns: [Turn], how: Script) -> Written {
+    let out = s.preface(turns, how)
+    for i in in_order(turns) {
+        let t = turns[i]
+        if t.role == "system" { continue }
+        out.ours("<|im_start|>${t.role}\n")
+        if t.role == "assistant" {
+            out.ours("<think>")
+            out.theirs(t.thoughts.trim())
+            out.ours("</think>")
+            out.theirs(t.text.trim())
+            for call in t.calls { out.call(call) }
+        } else { out.theirs(t.text) }
+        out.ours(if t.role == "tool" { "\n<|im_end|>\n" } else { "<|im_end|>\n" })
+    }
+    out.ours("<|im_start|>assistant\n")
     out
 }
 
 /// The conversation in ChatML, as Qwen's models read it, up to where the assistant's next reply starts. That then begins
 /// with [[Style.opening]].
 pub fn Style.prompt(s: Style, turns: [Turn], how: Script) -> Written {
+    if s.fourth { return s.fourth_prompt(turns, how) }
     let out = s.preface(turns, how)
     // Replies since the last question are one piece of work, whose thoughts every model gets to see.
     let asked: u64 = 0
@@ -144,17 +248,7 @@ pub fn Style.prompt(s: Style, turns: [Turn], how: Script) -> Written {
         out.theirs(text)
         for j in 0..t.calls.len() {
             if j > 0 { out.ours("\n") } else if !text.is_empty() { out.ours("\n\n") }
-            out.ours("<tool_call>\n<function=")
-            out.theirs(t.calls[j].name)
-            out.ours(">\n")
-            for x in t.calls[j].inputs {
-                out.ours("<parameter=")
-                out.theirs(x.name)
-                out.ours(">\n")
-                out.theirs(x.value)
-                out.ours("\n</parameter>\n")
-            }
-            out.ours("</function>\n</tool_call>")
+            out.call(t.calls[j])
         }
         out.ours("<|im_end|>\n")
     }

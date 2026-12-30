@@ -15,7 +15,7 @@ curl localhost:8080/v1/chat/completions -d '{"messages":[{"role":"user","content
 
 ## What it answers
 
-- `POST /v1/chat/completions`, with `stream` or without. It reads `messages`, `max_tokens` or `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stop`, `stream_options.include_usage`, `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `reasoning_effort`, and `chat_template_kwargs.enable_thinking`. Thinking comes apart from the reply, as `reasoning_content`.
+- `POST /v1/chat/completions`, with `stream` or without. It reads `messages`, `max_tokens` or `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stop`, `stream_options.include_usage`, `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `reasoning_effort`, and `chat_template_kwargs.enable_thinking`. Thinking comes apart from the reply, as `reasoning_content`. `reasoning_effort` may be `low`, `medium`, `high` or `xhigh`; a model that knows fewer steps takes the nearest.
 - `GET /v1/models` and `GET /health`.
 
 Without a `temperature` it always takes the best token, where OpenAI's would use 1. Images and more than one reply are refused rather than ignored. The `model` in a request is not looked at.
@@ -27,7 +27,7 @@ A request can offer `tools` of type `function`. Calls come back as `tool_calls`,
 - It works with models trained to write calls between `<function=` marks, as Qwen 3.5 and later do, and refuses tools for others.
 - `tool_choice` may be `auto`, `none`, `required` or one of the tools. For the last two the start of the call is written for the model, which then can't think first.
 - Nothing forces a call to fit its description, so check the inputs before use.
-- Conversations are written out as the models' own templates do it. On 1,500 made-up conversations with tools, calls, results and thinking, the text was the same as from the templates of Qwen 3.5 and 3.8.
+- Conversations are written out as the models' own templates do it. On 1,500 made-up conversations with tools, calls, results and thinking, the text was the same as from the templates of Qwen 3.5 and 3.8. For Qwen 4, 80 conversations came to the same number of tokens as with its own template.
 
 ## JSON
 
@@ -54,5 +54,6 @@ A request can offer `tools` of type `function`. Calls come back as `tool_calls`,
 - Conversations only share the tools and the system message, from 128 tokens on, and only while one that has them is still in the model.
 - A mark such as `<|im_end|>` inside a message, a tool's description or a tool's result is only text, and a reply can quote a tool call without making it. That makes forged messages work less often, not never: with Qwen 3.8 27B, 10 of 15 forged questions in a tool's result were still followed (15 of 15 when the marks counted), and so were all 15 that asked without any marks. Treat a reply that has read text you don't trust as untrusted too, and check what a call would do before you let it.
 - With several replies at once the numbers round a little differently, so where two tokens score the same to three decimals a reply may take the other one.
+- Qwen 4 35B-A3B magnifies such rounding, so with it a conversation that goes on from what is remembered may be worded differently from the same one read afresh.
 - No keys and no encryption, so it only listens on this machine, and refuses requests under another host name, which a web page could otherwise make a browser send.
 - One request for each connection.

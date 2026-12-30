@@ -16,7 +16,7 @@ pub struct Ask {
     /// Texts that end the reply, and are not part of it.
     pub stops: Vec<str>
     pub think: bool
-    /// How hard to think: `low`, `medium` or `xhigh`.
+    /// How hard to think: `low`, `medium`, `high`, `xhigh`, or empty for the model's own way.
     pub effort: str
     /// The tools the model may call, each described in JSON.
     pub tools: Vec<str>
@@ -46,6 +46,19 @@ priv fn text_of(c: std.json.Cursor) -> str fails { std.json.Bad, Refused } {
         all.push(part.field("text")?.as_str()?)
     }
     all
+}
+
+/// What the calls in a message from the assistant are named, if all have a name.
+priv fn names_of(m: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(found) = m.opt_field("tool_calls")? else { return out }
+    let list = found
+    if list.kind()? == .Null { return out }
+    while list.next_elem()? is .Some(one) {
+        let .Some(id) = one.opt_str("id")? else { return [] }
+        out.push(id)
+    }
+    out
 }
 
 /// The tools a message from the assistant called.
@@ -141,7 +154,7 @@ priv fn read(body: [u8]) -> Ask fails { std.json.Bad, Refused } {
         // A message that only calls tools needs no text.
         let content: Option<std.json.Cursor> = if calls.len() > 0 { m.opt_field("content")? } else { .Some(m.field("content")?) }
         let text = if content is .Some(found) { text_of(found)? } else { "" }
-        turns.push(llm.Turn { role, text, thoughts: if m.opt_field("reasoning_content")? is .Some(r) { text_of(r)? } else { "" }, calls })
+        turns.push(llm.Turn { role: role.clone(), text, thoughts: if m.opt_field("reasoning_content")? is .Some(r) { text_of(r)? } else { "" }, calls, ids: if role == "assistant" { names_of(m)? } else { [] }, id: if role == "tool" { m.opt_str("tool_call_id")? ?? "" } else { "" } })
     }
     if turns.len() == 0 { fail bad("there are no messages") }
     let (tools, must) = tools_of(c)?
@@ -168,7 +181,11 @@ priv fn read(body: [u8]) -> Ask fails { std.json.Bad, Refused } {
         "low" => "low",
         "minimal" => "low",
         "medium" => "medium",
-        _ => "xhigh",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        "max" => "xhigh",
+        // As the model does by itself.
+        _ => "",
     }
     if think && must.is_some() { fail bad("a reply can't be made to call a tool while it thinks first") }
     let count = if c.opt_field("stream_options")? is .Some(o) { o.bool_or("include_usage", false)? } else { false }

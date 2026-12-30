@@ -4,7 +4,11 @@ Runs a language model on an Apple GPU from Blood, through [`metal`](../metal), s
 
 The kernels read the packed 4-bit or 8-bit weights as they lie in the files. A weights file is mapped into GPU memory without copying it where its layout allows (a small model is then ready in about a tenth of a second), and read in where its numbers don't start at a multiple of 4 bytes, as in many large models' files (16 GB takes one to two seconds once the system has the file in memory). One token, or a few, go through the whole model in one job on the GPU.
 
-It knows two families of model: Qwen3, where every layer does attention, and Qwen3.5 and later (`qwen3_5`, which includes Qwen 3.8), where three layers in four keep a running memory of fixed size instead of every position's keys and values.
+It knows three families of model:
+
+- **Qwen3**, where every layer does attention.
+- **Qwen3.5 to 3.8** (`qwen3_5`), where three layers in four keep a running memory of fixed size instead of every position's keys and values.
+- **Qwen 4** (`qwen4` and `qwen4_moe`), which adds to that four streams of numbers between layers instead of one, attention that first picks which blocks of earlier positions to look at, tables looked up by the last few tokens, and in `qwen4_moe` 256 small feed-forward steps ("experts") of which each token goes through 8.
 
 ```sh
 blood pkg add github:docdailey/blood-libs@v0.5.0 --path pkg/llm --name llm
@@ -48,7 +52,7 @@ A pass over several tokens reads the weights once, so it costs little more than 
 - **Undoing a wrong guess:** keys and values are simply written over. The memory of a running layer can't be, so it only ever takes in tokens that are certain. The layer keeps what it was told for its last 32 positions, and each pass first repeats the few that have been confirmed since.
 - **When to stop guessing:** when the chance that all guesses so far are right falls below `Engine.worth`. Anything from 0.1 to 0.45 was within 3%.
 
-`apps/llm-run/tools/draft_head.py` makes the head from the original weights, since MLX's builds leave it out.
+`apps/llm-run/tools/draft_head.py` makes the head from the original weights, since MLX's builds leave it out. Qwen 4 35B-A3B has one too.
 
 ## Reading a prompt
 
@@ -63,7 +67,7 @@ When the model's two best tokens are nearly tied, a shift that small can choose 
 
 ## Is it right
 
-The tests build small made-up models of both families and compare the engine with the same arithmetic done plainly on the processor, for 4-bit and 8-bit weights and for each way the small numbers can be stored.
+The tests build small made-up models of all three families and compare the engine with the same arithmetic done plainly on the processor, for 4-bit and 8-bit weights and for each way the small numbers can be stored.
 
 Guessing is tested by writing random texts with random guesses, right and wrong, any number at a time, and comparing with the text worked out by hand. The draft head's guesses are compared with the same arithmetic too. With the real 27B model, `llm-run race` wrote seven texts of up to 256 tokens with and without guesses on both machines, one after a prompt of 4,024 tokens: all came out the same. Both sides read the prompt in the same way.
 
@@ -78,7 +82,18 @@ Against MLX itself (`llm-run check`), on 8 prompts each, after every token in:
 
 With the 27B prompts read in lots instead, the 64 tokens that follow were also the same for all 8, on both machines.
 
+These were measured before a correction to the running layers: the constant that keeps a division from being by zero now follows Transformers rather than MLX. It moved the 27B's scores by 0.12 at most on two of the prompts, with the same tokens written.
+
 Scores run from about -20 to 30. The comparison is with MLX computing in 32-bit floats. MLX's default, 16-bit floats for the small numbers, disagrees with its own 32-bit run more than this engine does: it parts ways within 64 tokens on 4 of the 8 prompts with the small model and 3 of the 8 with the large one.
+
+### Qwen 4
+
+The reference here is Transformers' own code in 32-bit floats (`apps/llm-run/tools/qwen4_reference.py`).
+
+- **Tiny models** with random weights, one of each kind, 5 to 700 tokens: scores within 0.0003 up to 90 tokens and within 0.08 at 700. The best token differs only where two are nearly tied, at most 2 of the 700 positions.
+- **Qwen 4 35B-A3B, 4-bit:** within 0.003 on texts of 5, 15 and 25 tokens, and within 1.5 on others up to 156, with the same best token after every one.
+- **That model magnifies rounding.** After 3,674 tokens the best token was the same at 3,208 positions, on both machines, and scores differed by up to 19. Transformers differs from itself just as much, at 489 positions, when its input is nudged by one part in ten thousand. Which experts a token goes to can flip on a tiny difference, which is the likely reason.
+- **So the way a text is cut into lots can change the reply's wording.** The same request gives the same reply, but a conversation that goes on from what the engine remembers can read differently from one read afresh. Going back to a remembered point is itself exact: 24 trials at 5,056 tokens gave the very same scores as never having left.
 
 ## How fast
 
@@ -113,6 +128,20 @@ With guesses from the draft head, on the same seven texts (1,834 tokens written)
 | correcting given code | 30.2 | 108.5 | 6.6 |
 | **M3 Ultra** | 37.3 | **54.8** | 2.2 to 4.0 |
 
+Qwen 4 35B-A3B at 4 bits is larger, but a token only goes through a small part of it:
+
+| Qwen4-35B-A3B, 4-bit, tokens a second | M3 Ultra | M5 Max |
+|---|---|---|
+| one at a time | 109 | 132 |
+| **with guesses** (3 at most, `worth` 0.25) | **147** | **176** |
+| a story | 110 | 136 |
+| code | 164 | 196 |
+| after 4,024 tokens | 141 | 173 |
+| 32 tokens in one pass | 589 | 776 |
+| reading 8,192 tokens | 1,646 | 2,626 |
+
+All seven texts came out the same with guesses and without, on both.
+
 Reading a prompt with the 27B, 512 tokens a pass:
 
 | tokens a second | after 100 tokens | after 4,000 | after 16,000 | 4,024 tokens, start to end | 8,000 tokens, start to end |
@@ -133,8 +162,9 @@ The M5 Max slows by up to a tenth as it warms up, which is why its one-at-a-time
 - **Prompts** on an M5 are read at about three quarters of the best speed MLX reaches there. Most of the time goes to the large multiplies.
 - **Lots of 128 far into a text are slow on GPUs before the M5.** After 14,000 tokens an M3 Ultra reads 237 tokens a second that way, since attention gives its many cores too little to do side by side. Lots of 512 read about 340.
 - **Guessing right after a long read:** the draft head has nothing to go on until one more token is through, so the first token after a prompt is never guessed.
-- **Models:** the two families above, text only, in MLX's standard packing at 4 or 8 bits. Files that mix widths within a layer's feed-forward step, other families and unpacked weights are refused with a reason.
+- **Models:** the three families above, text only, in MLX's standard packing at 4 or 8 bits. Files that mix widths within a layer's feed-forward step, other families and unpacked weights are refused with a reason.
 - **Guessing** with `advance` and `verify` only works with always taking the best token. With a temperature, use `offer` and `accept`, as `llm-serve` does.
 - **Choosing by chance** (a temperature above 0) happens on the processor and costs about 2 ms a token. Always taking the best costs nothing extra.
+- **Qwen 4's experts** are read from memory for each token apart, so several tokens at once gain less than with the 27B.
 - **Memory:** keys and values are kept as 16-bit floats: 115 KB a token for Qwen3-0.6B, 66 KB for the 27B, plus about 280 MB for its running layers.
 - New, so expect the API to change.

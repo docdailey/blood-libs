@@ -24,6 +24,34 @@ test "tools, calls and what came of them, written out" {
     assert s.preface(turns.view_of(), llm.Script { think: true, effort: "low" }).text.contains("set to low") && s.preface(turns[1..2], llm.Script {}).text == ""
 }
 
+/// As the template that comes with a model of the fourth generation writes it.
+test "the fourth generation's way" {
+    let s = llm.Style.of("qwen4_moe", "preserve_thinking reasoning_effort <function=")
+    assert s.calls && s.keeps && s.opening(true) == "<think>" && s.opening(false) == "<think></think>"
+    let tool = "{\"type\": \"function\", \"function\": {\"name\": \"add\"}}"
+    let calls: Vec<llm.Call> = [llm.Call { name: "add", inputs: [llm.Input { name: "a", value: "1" }, llm.Input { name: "b", value: "x\ny" }] }, llm.Call { name: "now", inputs: [] }]
+    let turns: Vec<llm.Turn> = [
+        llm.Turn { role: "system", text: " Be brief. " },
+        llm.Turn { role: "user", text: " go" },
+        llm.Turn { role: "assistant", text: " So: ", thoughts: " hm\n", calls, ids: ["x", "y"] },
+        llm.Turn { role: "tool", text: "noon", id: "y" },
+        llm.Turn { role: "tool", text: "3 ", id: "x" },
+    ]
+    let how = llm.Script { tools: [tool.clone()] }
+    let start = "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n$tool\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\n Be brief. <|im_end|>\n"
+    assert s.preface(turns.view_of(), how).text == start
+    let middle = "<|im_start|>user\n go<|im_end|>\n<|im_start|>assistant\n<think>hm</think>So:<tool_call>\n<function=add>\n<parameter=a>\n1\n</parameter>\n<parameter=b>\nx\ny\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=now>\n</function>\n</tool_call><|im_end|>\n"
+    // Results come in the order of the calls.
+    assert s.prompt(turns.view_of(), how).text == "$start$middle<|im_start|>tool\n3 \n<|im_end|>\n<|im_start|>tool\nnoon\n<|im_end|>\n<|im_start|>assistant\n"
+    // Unless it isn't known which call one belongs to.
+    turns[4].id = "z"
+    assert s.prompt(turns.view_of(), how).text == "$start$middle<|im_start|>tool\nnoon\n<|im_end|>\n<|im_start|>tool\n3 \n<|im_end|>\n<|im_start|>assistant\n"
+    for (asked, said) in [("", "high"), ("medium", "high"), ("high", "high"), ("low", "low"), ("xhigh", "xhigh")] {
+        assert s.prompt(turns[1..2], llm.Script { think: true, effort: asked.clone() }).text == "<|im_start|>system\nReasoning effort is set to $said.<|im_end|>\n<|im_start|>user\n go<|im_end|>\n<|im_start|>assistant\n"
+    }
+    assert s.preface(turns[1..2], llm.Script { answer: .Some("") }).text == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nAnswer with one JSON object and nothing else.<|im_end|>\n"
+}
+
 fn draw(mut at: u64, n: u64) -> u64 {
     at = (at * 1_103_515_245 + 12_345) % 2_147_483_648
     at / 65_536 % n

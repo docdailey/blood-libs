@@ -18,4 +18,6 @@ blood build llm_run.main --release -o llm-run
 
 The reference files for `check` and `check-tokens` come from MLX and the `tokenizers` library: `python3 tools/reference.py MODEL OUT` writes them. They are made from a downloaded model, so they are not kept in this repository. `tools/mlx_speed.py MODEL` times MLX itself for comparison.
 
-`tools/draft_head.py ORIGINAL.safetensors HEAD` makes a draft head from the original weights of a model that comes with one. For Qwen 3.8 27B that is the last of the files in [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B).
+For Qwen 4 the reference is Transformers: `python3 tools/qwen4_reference.py answers MODEL OUT` writes the same files, and `make OUT dense` or `make OUT experts` first makes a tiny model with random weights to try. A real model is unpacked in full for this, at 4 bytes a weight.
+
+`tools/draft_head.py ORIGINAL.safetensors... HEAD` makes a draft head from the original weights of a model that comes with one. For Qwen 3.8 27B that is the last of the files in [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B), and for Qwen 4 35B-A3B the last three.

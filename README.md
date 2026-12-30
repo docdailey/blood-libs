@@ -10,7 +10,7 @@ Libraries written in [Blood](https://blood-lang.org/). `milp`, `routing` and `ll
 | [`cuda`](pkg/cuda) | The same for NVIDIA GPUs |
 | [`milp-metal`](pkg/milp-metal), [`milp-cuda`](pkg/milp-cuda) | Run the relaxation of large `milp` models on a GPU |
 | [`llm`](pkg/llm) | Reads language-model files, turns text into tokens and back, writes out conversations with tools, and holds replies to a JSON Schema |
-| [`llm-metal`](pkg/llm-metal) | Runs a language model on an Apple GPU straight from its files: Qwen3, and Qwen 3.5 and later, several conversations at once |
+| [`llm-metal`](pkg/llm-metal) | Runs a language model on an Apple GPU straight from its files: Qwen3, Qwen 3.5 to 3.8 and Qwen 4, several conversations at once |
 
 [Benchmarks](BENCHMARKS.md) compare five GPUs, cuOpt and HiGHS.
 

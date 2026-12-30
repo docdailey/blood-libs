@@ -1,0 +1,72 @@
+/// Which rows of a model's n-gram tables a token brings in.
+namespace llm
+
+/// Tables looked up by the last few tokens together, which some layers of Qwen 4's mixture models start with. The
+/// first half of the tables go by the last two tokens, the next by the last three, and so on up to `longest`.
+pub struct Grams {
+    /// The layer that uses them, counting from 0.
+    pub layer: u64
+    /// How many tables for each length, and numbers in all the rows of one token together.
+    pub each: u64
+    pub width: u64
+    pub longest: u64
+    /// How many of a layer's inputs are blended afterwards, `longest` positions apart.
+    pub reach: u64
+    /// Rows in each table.
+    pub rows: Vec<u64>
+    /// What each token's number is multiplied by, the newest first.
+    pub by: Vec<u64>
+    /// The token that ends a text. Nothing before one counts, and it stands in for what is missing.
+    pub blank: u32
+}
+
+@overflow(wrap)
+priv fn stirred(seed: u64) -> u64 {
+    let x = seed
+    x = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9
+    x = (x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB
+    x ^ (x >> 31)
+}
+
+@overflow(wrap)
+priv fn step(seed: u64, i: u64) -> u64 { seed + 0x9E37_79B9_7F4A_7C15 * i }
+
+priv fn is_prime(n: u64) -> bool {
+    if n < 4 { return n > 1 }
+    if n % 2 == 0 { return false }
+    let d: u64 = 3
+    while d * d <= n {
+        if n % d == 0 { return false }
+        d += 2
+    }
+    true
+}
+
+/// Tables for a model of `vocabulary` tokens. Their sizes are the first primes from `base` up, and the multipliers come from `seed`.
+pub fn Grams.sized(layer: u64, each: u64, width: u64, longest: u64, reach: u64, base: u64, seed: u64, vocabulary: u64, blank: u32) -> Grams {
+    let rows: Vec<u64> = []
+    let n = base
+    while rows.len() < each * (longest - 1) {
+        if is_prime(n) { rows.push(n) }
+        n += 1
+    }
+    let half = std.num.max(std.i64.MAX.to_u64() / vocabulary / 2, 1)
+    // `stirred` adds the step once more in the original; here it is part of the seed.
+    let by = [2 * (stirred(step(seed, i + 2)) % half) + 1 for i in 0..longest]
+    Grams { layer, each, width, longest, reach, rows, by, blank }
+}
+
+/// The row in each table for a token, given `last`: the token itself, then the ones before it, the nearest first.
+/// There may be fewer than `longest` at the start of a text.
+pub fn Grams.find(g: Grams, last: [u32]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let mixed: u64 = 0
+    let ended = false
+    for i in 0..g.longest {
+        // Past the end of an earlier text, or before the start.
+        if i > 0 && (i >= last.len() || last[i] == g.blank) { ended = true }
+        mixed = mixed ^ (if ended { g.blank } else { last[i] }).to_u64() * g.by[i]
+        if i > 0 { for t in 0..g.each { out.push(mixed % g.rows[(i - 1) * g.each + t]) } }
+    }
+    out
+}
