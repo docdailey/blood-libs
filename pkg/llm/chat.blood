@@ -4,12 +4,15 @@ namespace llm
 /// One message. `role` is `system`, `user` or `assistant`.
 pub struct Turn { pub role: str, pub text: str }
 
+/// What a model of this `family` expects at the start of its reply, to think first or to answer directly.
+pub fn opening(family: str, think: bool) -> str { if !think { "<think>\n\n</think>\n\n" } else if family == "qwen3" { "" } else { "<think>\n" } }
+
 /// The conversation in ChatML, as Qwen and others read it, ending where the assistant's next reply starts.
-/// With `think` off, the reply opens with an empty thinking block, which is how Qwen 3 is told to answer directly.
-pub fn chatml(turns: [Turn], think: bool) -> str {
+/// The reply then begins with `opening`, from [[opening]].
+pub fn chatml(turns: [Turn], opening: str) -> str {
     let s = ""
     for t in turns { s.push("<|im_start|>${t.role}\n${t.text}<|im_end|>\n") }
     s.push("<|im_start|>assistant\n")
-    if !think { s.push("<think>\n\n</think>\n\n") }
+    s.push(opening)
     s
 }

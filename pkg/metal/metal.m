@@ -18,6 +18,7 @@
 @property NSMutableArray *buffers; // NSNull once freed
 @property NSMutableIndexSet *spare;
 @property NSMutableIndexSet *mapped; // buffers that are files: read-only
+@property NSMutableArray *ready; // jobs written out but not started; NSNull once they are
 @property NSString *why;
 @end
 @implementation BloodMetal
@@ -61,7 +62,7 @@ uint64_t blood_metal_open(void) {
         if (!d) return 0;
         BloodMetal *m = [BloodMetal new];
         m.device = d; m.queue = [d newCommandQueue];
-        m.libraries = [NSMutableArray new]; m.kernels = [NSMutableArray new]; m.buffers = [NSMutableArray new];
+        m.libraries = [NSMutableArray new]; m.kernels = [NSMutableArray new]; m.buffers = [NSMutableArray new]; m.ready = [NSMutableArray new];
         m.spare = [NSMutableIndexSet new]; m.mapped = [NSMutableIndexSet new]; m.why = @"";
         return (uint64_t)CFBridgingRetain(m);
     }
@@ -158,6 +159,36 @@ int64_t blood_metal_map(uint64_t h, const uint8_t *path, size_t len, uint64_t *s
         return k;
     }
 }
+// Reads a file from byte `skip` on into a new buffer, several parts at a time. `size` gets how many bytes that was.
+int64_t blood_metal_load(uint64_t h, const uint8_t *path, size_t len, uint64_t skip, uint64_t *size, size_t room) {
+    @autoreleasepool {
+        ME;
+        if (!room) return -1;
+        int fd = open(str(path, len).fileSystemRepresentation, O_RDONLY);
+        if (fd < 0) { m.why = [NSString stringWithFormat:@"%s: %s", str(path, len).UTF8String, strerror(errno)]; return -1; }
+        struct stat st;
+        if (fstat(fd, &st) || st.st_size <= 0 || skip >= (uint64_t)st.st_size) { close(fd); m.why = @"not a file with something in it there"; return -1; }
+        uint64_t bytes = (uint64_t)st.st_size - skip;
+        if (bytes > m.device.maxBufferLength) { close(fd); m.why = @"the file is larger than one buffer can be"; return -1; }
+        id<MTLBuffer> b = [m.device newBufferWithLength:MAX(bytes, 16) options:MTLResourceStorageModeShared];
+        if (!b) { close(fd); m.why = @"out of memory"; return -1; }
+        uint8_t *to = b.contents;
+        const uint64_t part = 16 << 20;
+        __block _Atomic int bad = 0;
+        dispatch_apply((size_t)((bytes + part - 1) / part), DISPATCH_APPLY_AUTO, ^(size_t i) {
+            uint64_t at = i * part, end = MIN(at + part, bytes);
+            while (at < end && !bad) {
+                ssize_t n = pread(fd, to + at, end - at, (off_t)(skip + at));
+                if (n > 0) at += (uint64_t)n;
+                else if (n == 0 || errno != EINTR) bad = 1;
+            }
+        });
+        close(fd);
+        if (bad) { m.why = @"the file couldn't be read to its end"; return -1; }
+        size[0] = bytes;
+        return keep(m, b);
+    }
+}
 // Work already under way keeps the memory alive until it finishes.
 void blood_metal_free(uint64_t h, uint64_t b) { ME; if (buf(m, b)) { m.buffers[b] = NSNull.null; [m.spare addIndex:b]; [m.mapped removeIndex:b]; } }
 
@@ -211,12 +242,12 @@ static size_t check(BloodMetal *m, const uint32_t *p, size_t left) {
 }
 
 // Starts `plan`, run `rounds` times over. Shaders see {round, rounds} at index 30 and a pass's own values at 29.
-uint64_t blood_metal_start(uint64_t h, const uint32_t *plan, size_t len, uint32_t rounds, uint32_t together) {
+// Writes a plan out for the GPU. Everything is on its way but the last part, which the caller commits.
+static BloodJob *encode(BloodMetal *m, const uint32_t *plan, size_t len, uint32_t rounds, uint32_t together) {
     @autoreleasepool {
-        ME;
         for (size_t i = 0; i < len;) {
             size_t n = check(m, plan + i, len - i);
-            if (!n) { m.why = @"a pass names a missing kernel or buffer, or asks for too much"; return 0; }
+            if (!n) { m.why = @"a pass names a missing kernel or buffer, or asks for too much"; return nil; }
             i += n;
         }
         BloodJob *job = [BloodJob new];
@@ -231,7 +262,7 @@ uint64_t blood_metal_start(uint64_t h, const uint32_t *plan, size_t len, uint32_
                 [e endEncoding]; [blit endEncoding]; e = nil; blit = nil;
                 [c commit];
                 c = [m.queue commandBuffer];
-                if (!c) { m.why = @"no command buffer"; return 0; }
+                if (!c) { m.why = @"no command buffer"; return nil; }
                 [job.parts addObject:c];
                 passes = 0;
             }
@@ -267,9 +298,34 @@ uint64_t blood_metal_start(uint64_t h, const uint32_t *plan, size_t len, uint32_
             }
         }
         [e endEncoding]; [blit endEncoding];
-        [c commit];
-        return (uint64_t)CFBridgingRetain(job);
+        return job;
     }
+}
+uint64_t blood_metal_start(uint64_t h, const uint32_t *plan, size_t len, uint32_t rounds, uint32_t together) {
+    ME;
+    BloodJob *job = encode(m, plan, len, rounds, together);
+    if (!job) return 0;
+    [job.parts.lastObject commit];
+    return (uint64_t)CFBridgingRetain(job);
+}
+// The same in two steps: written out now, started later. Returns a number for `go`, or -1.
+int64_t blood_metal_ready(uint64_t h, const uint32_t *plan, size_t len, uint32_t together) {
+    ME;
+    BloodJob *job = encode(m, plan, len, 1, together);
+    if (!job) return -1;
+    NSUInteger at = [m.ready indexOfObjectIdenticalTo:NSNull.null];
+    if (at == NSNotFound) { [m.ready addObject:job]; return (int64_t)m.ready.count - 1; }
+    m.ready[at] = job;
+    return (int64_t)at;
+}
+void blood_metal_drop(uint64_t h, uint64_t r) { ME; if (r < m.ready.count) m.ready[r] = NSNull.null; }
+uint64_t blood_metal_go(uint64_t h, uint64_t r) {
+    ME;
+    if (r >= m.ready.count || m.ready[r] == NSNull.null) { m.why = @"that job was started already"; return 0; }
+    BloodJob *job = m.ready[r];
+    m.ready[r] = NSNull.null;
+    [job.parts.lastObject commit];
+    return (uint64_t)CFBridgingRetain(job);
 }
 
 // Waits, releases the job, and returns the GPU's time in nanoseconds, or -1.

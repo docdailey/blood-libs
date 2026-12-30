@@ -1,24 +1,15 @@
-"""How fast MLX itself runs a model, one token at a time.
+"""How fast MLX itself writes, with mlx-lm's own generator, which prepares each token while the one before it runs.
 
-usage: python3 mlx_speed.py MODEL_DIR     (needs mlx-lm)
+usage: python3 mlx_speed.py MODEL_DIR [TOKENS_IN ...]     (needs mlx-lm)
 """
-import sys, time
-import mlx.core as mx
-from mlx_lm import load
-from mlx_lm.models.cache import make_prompt_cache
+import sys
+from mlx_lm import load, stream_generate
 model, tok = load(sys.argv[1])
 hf = tok._tokenizer
-ids = hf.encode(hf.apply_chat_template([{"role": "user", "content": "Write a long story about a lighthouse keeper."}], tokenize=False, add_generation_prompt=True, enable_thinking=False), add_special_tokens=False)
-for label in ("default precision", "float32"):
-    if label == "float32": model.set_dtype(mx.float32)
+text = " ".join("Lamp %d was lit at dusk and the keeper wrote its number in the book." % i for i in range(20000))
+every = hf.encode(text, add_special_tokens=False)
+for n in [int(x) for x in sys.argv[2:]] or [100]:
     for rep in range(3):
-        cache = make_prompt_cache(model)
-        logits = model(mx.array([ids]), cache=cache)[0, -1]
-        mx.eval(logits)
-        t0 = time.perf_counter(); n = 300
-        for _ in range(n):
-            t = int(mx.argmax(logits).item())
-            logits = model(mx.array([[t]]), cache=cache)[0, -1]
-        mx.eval(logits)
-        dt = time.perf_counter() - t0
-        print("%s: %d tokens, %.1f a second (%.2f ms each)" % (label, n, n / dt, dt / n * 1000))
+        last = None
+        for last in stream_generate(model, tok, every[:n], max_tokens=200): pass
+        print("%d in: read at %.1f a second, %d written at %.1f a second (%.2f ms each), peak %.1f GB" % (n, last.prompt_tps, last.generation_tokens, last.generation_tps, 1000 / last.generation_tps, last.peak_memory), flush=True)

@@ -12,6 +12,11 @@ const INNER: u64 = 96
 const GROUP: u64 = 32
 const BASE: f64 = 10000.0
 const FLOOR: f64 = 0.000001
+// The hybrid model's first layer keeps a running memory: 4 heads of 32 by 32, with 2 heads making keys, after
+// blending 3 positions. Its second does attention with gates, and turns 8 numbers of each head.
+const KEYS: u64 = 2
+const REACH: u64 = 3
+const TURNED: u64 = 8
 
 /// Matrix `m`'s packed weight at row `r`, column `c`.
 fn packed(m: u64, r: u64, c: u64, bits: u64) -> u64 { (((m * 1_000_003 + r * 10_007 + c * 101 + 12_345) * 2_654_435_761) >> 13) % (1 << bits) }
@@ -25,8 +30,17 @@ fn norm_weight(n: u64, i: u64) -> f64 { 0.5 + ((n * 7 + i * 3) % 8).to_f64() / 1
 
 /// Layer 0 packs 4 bits a weight and layer 1 packs 8, so both kinds of kernel run.
 fn bits_of(layer: u64) -> u64 { if layer == 0 { 4 } else { 8 } }
-/// The matrices are numbered: 0 the token table, then seven a layer.
+/// The matrices are numbered: 0 the token table, then seven a layer, then the hybrid model's own.
 fn matrix(layer: u64, which: u64) -> u64 { 1 + layer * 7 + which }
+const LAST: u64 = 100
+const BLEND_IN: u64 = 101
+const GATE: u64 = 102
+const FADE: u64 = 103
+const TAKE: u64 = 104
+/// How much the position `REACH - 1 - j` back counts in blended number `c`.
+fn blend(c: u64, j: u64) -> f64 { (((c * 5 + j * 3) % 8).to_f64() * 2.0 - 7.0) / 8.0 }
+fn rate(h: u64) -> f64 { (1 + h % 4).to_f64() / 4.0 - 1.5 }
+fn lean(h: u64) -> f64 { -(1 + h % 3).to_f64() / 4.0 }
 /// The norms are numbered: four a layer, then the last one.
 fn norm_id(layer: u64, which: u64) -> u64 { layer * 4 + which }
 
@@ -79,6 +93,70 @@ fn File.norm(mut f: File, name: str, n: u64, count: u64) {
     f.entry("$name.weight", f.small.name(), "$count", from)
 }
 
+/// `count` small numbers from `f`.
+fn File.plain(mut f: File, name: str, shape: str, numbers: Vec<f64>) {
+    let from = f.data.len()
+    for x in numbers { f.small_number(x) }
+    f.entry(name, f.small.name(), shape, from)
+}
+
+/// Writes the header and the data into `dir`. `odd`: the data as a whole starts at an odd byte.
+fn File.save(mut f: File, dir: str, odd: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    f.header.push("}")
+    while (8 + f.header.len()) % 8 != (if odd { 5 } else { 0 }) { f.header.push(" ") }
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(f.header.len())
+    out.push_str(f.header)
+    out.push_bytes(f.data.view_of())
+    std.sys.Fs.write(std.path.join(dir, "model.safetensors"), std.bytes.Bytes.into_vec(move out))?
+}
+
+/// Writes the hybrid model, laid out as the language half of a larger one.
+fn write_hybrid(dir: str, small: llm.Kind, odd: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, "config.json"), "{\"model_type\":\"qwen3_5\",\"eos_token_id\":3,\"text_config\":{\"vocab_size\":$VOCAB,\"hidden_size\":$WIDTH,\"num_hidden_layers\":$LAYERS,\"num_attention_heads\":$HEADS,\"num_key_value_heads\":$SHARED,\"head_dim\":$HEAD,\"intermediate_size\":$INNER,\"rms_norm_eps\":1e-06,\"attn_output_gate\":true,\"layer_types\":[\"linear_attention\",\"full_attention\"],\"linear_conv_kernel_dim\":$REACH,\"linear_key_head_dim\":$HEAD,\"linear_value_head_dim\":$HEAD,\"linear_num_key_heads\":$KEYS,\"linear_num_value_heads\":$HEADS,\"rope_parameters\":{\"rope_theta\":10000,\"partial_rotary_factor\":0.25}}}")?
+    let f = File { header: "{", data: std.bytes.Bytes.new(), small }
+    f.matrix("language_model.model.embed_tokens", 0, VOCAB, WIDTH, 4)
+    for l in 0..LAYERS {
+        let at = "language_model.model.layers.$l"
+        let bits = bits_of(l)
+        f.norm("$at.input_layernorm", norm_id(l, 0), WIDTH)
+        if l == 0 {
+            let all = (2 * KEYS + HEADS) * HEAD
+            f.matrix("$at.linear_attn.in_proj_qkv", BLEND_IN, all, WIDTH, bits)
+            f.matrix("$at.linear_attn.in_proj_z", GATE, HEADS * HEAD, WIDTH, bits)
+            f.matrix("$at.linear_attn.in_proj_a", FADE, HEADS, WIDTH, bits)
+            f.matrix("$at.linear_attn.in_proj_b", TAKE, HEADS, WIDTH, bits)
+            f.matrix("$at.linear_attn.out_proj", matrix(l, 3), WIDTH, HEADS * HEAD, bits)
+            f.norm("$at.linear_attn.norm", norm_id(l, 1), HEAD)
+            let blends: Vec<f64> = []
+            for c in 0..all { for j in 0..REACH { blends.push(blend(c, j)) } }
+            f.plain("$at.linear_attn.conv1d.weight", "$all,$REACH,1", blends)
+            let rates: Vec<f64> = []
+            let leans: Vec<f64> = []
+            for h in 0..HEADS {
+                rates.push(rate(h))
+                leans.push(lean(h))
+            }
+            f.plain("$at.linear_attn.A_log", "$HEADS", rates)
+            f.plain("$at.linear_attn.dt_bias", "$HEADS", leans)
+        } else {
+            f.matrix("$at.self_attn.q_proj", matrix(l, 0), 2 * HEADS * HEAD, WIDTH, bits)
+            f.matrix("$at.self_attn.k_proj", matrix(l, 1), SHARED * HEAD, WIDTH, bits)
+            f.matrix("$at.self_attn.v_proj", matrix(l, 2), SHARED * HEAD, WIDTH, bits)
+            f.matrix("$at.self_attn.o_proj", matrix(l, 3), WIDTH, HEADS * HEAD, bits)
+            f.norm("$at.self_attn.q_norm", norm_id(l, 1), HEAD)
+            f.norm("$at.self_attn.k_norm", norm_id(l, 2), HEAD)
+        }
+        f.norm("$at.post_attention_layernorm", norm_id(l, 3), WIDTH)
+        f.matrix("$at.mlp.gate_proj", matrix(l, 4), INNER, WIDTH, bits)
+        f.matrix("$at.mlp.up_proj", matrix(l, 5), INNER, WIDTH, bits)
+        f.matrix("$at.mlp.down_proj", matrix(l, 6), WIDTH, INNER, bits)
+    }
+    f.norm("language_model.model.norm", norm_id(LAYERS, 0), WIDTH)
+    f.matrix("language_model.lm_head", LAST, VOCAB, WIDTH, 4)
+    f.save(dir, odd)?
+}
+
 /// Writes the model into `dir`. `shifted`: every tensor starts 2 bytes off a multiple of 4.
 fn write_model(dir: str, small: llm.Kind, shifted: bool, family: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text(std.path.join(dir, "config.json"), "{\"model_type\":\"$family\",\"vocab_size\":$VOCAB,\"hidden_size\":$WIDTH,\"num_hidden_layers\":$LAYERS,\"num_attention_heads\":$HEADS,\"num_key_value_heads\":$SHARED,\"head_dim\":$HEAD,\"intermediate_size\":$INNER,\"rms_norm_eps\":1e-06,\"rope_theta\":10000,\"tie_word_embeddings\":true,\"eos_token_id\":3}")?
@@ -104,17 +182,59 @@ fn write_model(dir: str, small: llm.Kind, shifted: bool, family: str) needs { st
         f.matrix("$at.mlp.down_proj", matrix(l, 6), WIDTH, INNER, bits)
     }
     f.norm("model.norm", norm_id(LAYERS, 0), WIDTH)
-    f.header.push("}")
-    while (8 + f.header.len()) % 8 != 0 { f.header.push(" ") }
-    let out = std.bytes.Bytes.new()
-    out.push_u64_le(f.header.len())
-    out.push_str(f.header)
-    out.push_bytes(f.data.view_of())
-    std.sys.Fs.write(std.path.join(dir, "model.safetensors"), std.bytes.Bytes.into_vec(move out))?
+    f.save(dir, false)?
 }
 
 /// The same model worked out plainly: the keys and values of the tokens so far, by layer and then position.
-struct Toy { keys: Vec<Vec<Vec<f64>>>, vals: Vec<Vec<Vec<f64>>> }
+/// For the hybrid model also what went into the blend at each position, and the running memory.
+struct Toy { hybrid: bool, keys: Vec<Vec<Vec<f64>>>, vals: Vec<Vec<Vec<f64>>>, past: Vec<Vec<f64>>, memory: Vec<f64> }
+fn Toy.new(hybrid: bool) -> Toy { Toy { hybrid, keys: Vec.filled(LAYERS, []), vals: Vec.filled(LAYERS, []), past: [], memory: Vec.filled(HEADS * HEAD * HEAD, 0.0) } }
+
+fn silu(x: f64) -> f64 { x / (1.0 + std.f64.exp(-x)) }
+
+/// The running layer: what this position adds to `x`, from the normed `xn`.
+fn Toy.recall(mut t: Toy, xn: Vec<f64>, bits: u64) -> Vec<f64> {
+    let all = (2 * KEYS + HEADS) * HEAD
+    t.past.push(times(BLEND_IN, all, WIDTH, bits, xn))
+    let told: Vec<f64> = []
+    for c in 0..all {
+        let sum = 0.0
+        for j in 0..REACH { if t.past.len() + j >= REACH { sum += blend(c, j) * t.past[t.past.len() + j - REACH][c] } }
+        told.push(silu(sum))
+    }
+    // Queries to length 1 / sqrt(width), keys to length 1.
+    for block in 0..2 * KEYS {
+        let sum = 0.0
+        for i in 0..HEAD { sum += told[block * HEAD + i] * told[block * HEAD + i] }
+        let by = 1.0 / std.f64.sqrt(sum / HEAD.to_f64() + 0.000001) / (if block < KEYS { HEAD.to_f64() } else { std.f64.sqrt(HEAD.to_f64()) })
+        for i in 0..HEAD { told[block * HEAD + i] *= by }
+    }
+    let gate = times(GATE, HEADS * HEAD, WIDTH, bits, xn)
+    let fade = times(FADE, HEADS, WIDTH, bits, xn)
+    let take = times(TAKE, HEADS, WIDTH, bits, xn)
+    let said: Vec<f64> = []
+    for h in 0..HEADS {
+        let q = h / (HEADS / KEYS) * HEAD
+        let k = q + KEYS * HEAD
+        let keep = std.f64.exp(-std.f64.exp(rate(h)) * std.f64.ln(1.0 + std.f64.exp(fade[h] + lean(h))))
+        for r in 0..HEAD {
+            let row = (h * HEAD + r) * HEAD
+            let known = 0.0
+            for i in 0..HEAD { known += t.memory[row + i] * keep * told[k + i] }
+            let missing = (told[2 * KEYS * HEAD + h * HEAD + r] - known) / (1.0 + std.f64.exp(-take[h]))
+            let out = 0.0
+            for i in 0..HEAD {
+                t.memory[row + i] = t.memory[row + i] * keep + told[k + i] * missing
+                out += t.memory[row + i] * told[q + i]
+            }
+            said.push(out)
+        }
+    }
+    let drawn: Vec<f64> = []
+    for h in 0..HEADS { for v in normed(said, h * HEAD, HEAD, norm_id(0, 1)) { drawn.push(v) } }
+    for i in 0..HEADS * HEAD { drawn[i] *= silu(gate[i]) }
+    times(matrix(0, 3), WIDTH, HEADS * HEAD, bits, drawn)
+}
 
 fn times(m: u64, rows: u64, cols: u64, bits: u64, x: Vec<f64>) -> Vec<f64> {
     let y: Vec<f64> = []
@@ -137,19 +257,57 @@ fn normed(x: Vec<f64>, from: u64, n: u64, id: u64) -> Vec<f64> {
 }
 
 /// Each head of `x` normed, then turned by position `at`.
-fn turned(x: Vec<f64>, heads: u64, id: u64, at: u64) -> Vec<f64> {
+/// Only the first `n` numbers of each head turn. Heads start `skip` numbers apart in `x`.
+fn turned(x: Vec<f64>, heads: u64, id: u64, at: u64, n: u64, skip: u64) -> Vec<f64> {
     let y: Vec<f64> = []
     for h in 0..heads {
-        let v = normed(x, h * HEAD, HEAD, id)
-        let out: Vec<f64> = Vec.filled(HEAD, 0.0)
-        for i in 0..HEAD / 2 {
-            let angle = at.to_f64() * std.f64.exp(-i.to_f64() * std.f64.ln(BASE) / (HEAD / 2).to_f64())
-            out[i] = v[i] * std.f64.cos(angle) - v[i + HEAD / 2] * std.f64.sin(angle)
-            out[i + HEAD / 2] = v[i] * std.f64.sin(angle) + v[i + HEAD / 2] * std.f64.cos(angle)
+        let v = normed(x, h * skip, HEAD, id)
+        let out = v.clone()
+        for i in 0..n / 2 {
+            let angle = at.to_f64() * std.f64.exp(-i.to_f64() * std.f64.ln(BASE) / (n / 2).to_f64())
+            out[i] = v[i] * std.f64.cos(angle) - v[i + n / 2] * std.f64.sin(angle)
+            out[i + n / 2] = v[i] * std.f64.sin(angle) + v[i + n / 2] * std.f64.cos(angle)
         }
         for o in out { y.push(o) }
     }
     y
+}
+
+/// The attention layer: what position `at` adds to `x`, from the normed `xn`.
+fn Toy.attend(mut t: Toy, xn: Vec<f64>, l: u64, at: u64) -> Vec<f64> {
+    let bits = bits_of(l)
+    // With gates, each head's follow its query.
+    let skip = if t.hybrid { 2 * HEAD } else { HEAD }
+    let n = if t.hybrid { TURNED } else { HEAD }
+    let asked = times(matrix(l, 0), HEADS * skip, WIDTH, bits, xn)
+    let q = turned(asked, HEADS, norm_id(l, 1), at, n, skip)
+    t.keys[l].truncate(at)
+    t.vals[l].truncate(at)
+    t.keys[l].push(turned(times(matrix(l, 1), SHARED * HEAD, WIDTH, bits, xn), SHARED, norm_id(l, 2), at, n, HEAD))
+    t.vals[l].push(times(matrix(l, 2), SHARED * HEAD, WIDTH, bits, xn))
+    let drawn: Vec<f64> = []
+    for h in 0..HEADS {
+        let from = h / (HEADS / SHARED) * HEAD
+        let share: Vec<f64> = []
+        let top = -std.f64.INFINITY
+        for p in 0..=at {
+            let s = 0.0
+            for i in 0..HEAD { s += q[h * HEAD + i] * t.keys[l][p][from + i] }
+            share.push(s / std.f64.sqrt(HEAD.to_f64()))
+            top = std.num.max(top, share[p])
+        }
+        let total = 0.0
+        for p in 0..=at {
+            share[p] = std.f64.exp(share[p] - top)
+            total += share[p]
+        }
+        for i in 0..HEAD {
+            let sum = 0.0
+            for p in 0..=at { sum += share[p] * t.vals[l][p][from + i] }
+            drawn.push(sum / total * (if t.hybrid { 1.0 / (1.0 + std.f64.exp(-asked[h * skip + HEAD + i])) } else { 1.0 }))
+        }
+    }
+    times(matrix(l, 3), WIDTH, HEADS * HEAD, bits, drawn)
 }
 
 /// Puts `token` in at position `at`, dropping anything held from there on, and returns a score for every token.
@@ -159,44 +317,17 @@ fn Toy.answer(mut t: Toy, token: u64, at: u64) -> Vec<f64> {
     for l in 0..LAYERS {
         let bits = bits_of(l)
         let xn = normed(x, 0, WIDTH, norm_id(l, 0))
-        let q = turned(times(matrix(l, 0), HEADS * HEAD, WIDTH, bits, xn), HEADS, norm_id(l, 1), at)
-        t.keys[l].truncate(at)
-        t.vals[l].truncate(at)
-        t.keys[l].push(turned(times(matrix(l, 1), SHARED * HEAD, WIDTH, bits, xn), SHARED, norm_id(l, 2), at))
-        t.vals[l].push(times(matrix(l, 2), SHARED * HEAD, WIDTH, bits, xn))
-        let drawn: Vec<f64> = []
-        for h in 0..HEADS {
-            let from = h / (HEADS / SHARED) * HEAD
-            let share: Vec<f64> = []
-            let top = -std.f64.INFINITY
-            for p in 0..=at {
-                let s = 0.0
-                for i in 0..HEAD { s += q[h * HEAD + i] * t.keys[l][p][from + i] }
-                share.push(s / std.f64.sqrt(HEAD.to_f64()))
-                top = std.num.max(top, share[p])
-            }
-            let total = 0.0
-            for p in 0..=at {
-                share[p] = std.f64.exp(share[p] - top)
-                total += share[p]
-            }
-            for i in 0..HEAD {
-                let sum = 0.0
-                for p in 0..=at { sum += share[p] * t.vals[l][p][from + i] }
-                drawn.push(sum / total)
-            }
-        }
-        let back = times(matrix(l, 3), WIDTH, HEADS * HEAD, bits, drawn)
+        let back = if t.hybrid && l == 0 { t.recall(xn, bits) } else { t.attend(xn, l, at) }
         for i in 0..WIDTH { x[i] += back[i] }
         let xm = normed(x, 0, WIDTH, norm_id(l, 3))
         let gate = times(matrix(l, 4), INNER, WIDTH, bits, xm)
         let up = times(matrix(l, 5), INNER, WIDTH, bits, xm)
         let inner: Vec<f64> = []
-        for i in 0..INNER { inner.push(gate[i] / (1.0 + std.f64.exp(-gate[i])) * up[i]) }
+        for i in 0..INNER { inner.push(silu(gate[i]) * up[i]) }
         let down = times(matrix(l, 6), WIDTH, INNER, bits, inner)
         for i in 0..WIDTH { x[i] += down[i] }
     }
-    times(0, VOCAB, WIDTH, 4, normed(x, 0, WIDTH, norm_id(LAYERS, 0)))
+    times(if t.hybrid { LAST } else { 0 }, VOCAB, WIDTH, 4, normed(x, 0, WIDTH, norm_id(LAYERS, 0)))
 }
 
 /// How far the engine's scores are from the plain ones, at worst.
@@ -215,33 +346,35 @@ fn matches(small: llm.Kind, shifted: bool) needs { metal.Driver, std.sys.Fs, std
     defer metal.Gpu.close(move g)
     let e = llm_metal.Engine.open(g, dir.path(), 12)?
     assert e.settings.layers == LAYERS && e.room == 12 && e.filled == 0
-    let toy = Toy { keys: Vec.filled(LAYERS, []), vals: Vec.filled(LAYERS, []) }
+    let toy = Toy.new(false)
     // Twelve tokens, checked after every one; some go in without scores being asked for.
     for at in 0..12u64 {
         let token = (at * 29 + 5) % VOCAB
         let want = toy.answer(token, at)
         let ask = at % 3 != 1
         e.push(g, token.to_u32(), ask)?
-        if ask { assert apart(e.scores(g)?, want) < 0.0005 }
+        if ask { assert apart(e.scores(g)?, want) < 0.0005 && e.best(g)? == llm.best(e.scores(g)?) }
     }
     assert e.filled == 12
     // No room for a thirteenth, and no token 80.
     let full = try { e.push(g, 1, true)?; false } catch { llm.Error.TooLong { most } => most == 12, _ => ? }
     assert full
-    e.rewind(11)
+    e.rewind(11)?
     let unknown = try { e.push(g, VOCAB.to_u32(), true)?; false } catch { llm.Error.NoSuchToken { id } => id.to_u64() == VOCAB, _ => ? }
     assert unknown
     // Back to the first five, then on with other tokens.
-    e.rewind(5)
+    e.rewind(5)?
     assert e.filled == 5
     for at in 5..9u64 {
         let token = (at * 13 + 40) % VOCAB
         let want = toy.answer(token, at)
         e.push(g, token.to_u32(), true)?
-        assert apart(e.scores(g)?, want) < 0.0005
+        assert apart(e.scores(g)?, want) < 0.0005 && e.best(g)? == llm.best(e.scores(g)?)
     }
-    let times = e.timings(g, 1)?
+    let times = e.timings(g, 11, 1)?
     assert times.len() > 8 && e.filled == 0
+    let (gpu, clock) = e.pace(g, 4, 2)?
+    assert gpu > 0 && clock > 0 && e.filled == 0
     e.close(g)
 }
 
@@ -253,6 +386,57 @@ test "small numbers stored as halves or floats, and tensors at odd places" {
     provide { metal.Driver, std.sys.Host } {
         matches(.F16, true)?
         matches(.F32, false)?
+    }
+}
+
+/// The hybrid model, and then its first tokens again: going back to the start must forget the running memory.
+fn hybrid_matches(small: llm.Kind, odd: bool) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("llm-metal")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    write_hybrid(dir.path(), small, odd)?
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let e = llm_metal.Engine.open(g, dir.path(), 16)?
+    for round in 0..2u64 {
+        let toy = Toy.new(true)
+        for at in 0..12u64 {
+            let token = (at * 29 + 5 + round) % VOCAB
+            let want = toy.answer(token, at)
+            e.push(g, token.to_u32(), true)?
+            assert apart(e.scores(g)?, want) < 0.0005 && e.best(g)? == llm.best(e.scores(g)?)
+        }
+        let stuck = try { e.rewind(5)?; false } catch { llm.Error.Blended { kept } => kept == 5, _ => ? }
+        assert stuck && e.filled == 12
+        e.rewind(0)?
+    }
+    e.close(g)
+}
+
+test "a model with running layers and gates gives the scores worked out by hand" {
+    provide { metal.Driver, std.sys.Host } {
+        hybrid_matches(.BF16, false)?
+        // A file whose data starts at an odd byte, as some tools write them.
+        hybrid_matches(.F16, true)?
+    }
+}
+
+// Attention mixes 256 positions at a time, so this crosses from one lot into the next.
+test "a longer text" {
+    provide { metal.Driver, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("llm-metal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_model(dir.path(), .BF16, false, "qwen3")?
+        let g = metal.Gpu.open()?
+        defer metal.Gpu.close(move g)
+        let e = llm_metal.Engine.open(g, dir.path(), 300)?
+        let toy = Toy.new(false)
+        for at in 0..262u64 {
+            let token = (at * 31 + 7) % VOCAB
+            let want = toy.answer(token, at)
+            e.push(g, token.to_u32(), true)?
+            assert apart(e.scores(g)?, want) < 0.0005 && e.best(g)? == llm.best(e.scores(g)?)
+        }
+        e.close(g)
     }
 }
 

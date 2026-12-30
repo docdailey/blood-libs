@@ -1,5 +1,5 @@
 """Writes pkg/llm/unicode.blood from Python's copy of the Unicode character database: which code points are
-letters, numbers and white space, and how characters compose (NFC).
+letters, numbers, marks and white space, and how characters compose (NFC).
 
 usage: python3 tools/unicode_tables.py unicode.blood
 """
@@ -16,6 +16,7 @@ def ranges(pred):
 WS = {9, 10, 11, 12, 13, 32, 0x85, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000} | set(range(0x2000, 0x200B))
 L = ranges(lambda c: unicodedata.category(chr(c))[0] == "L")
 N = ranges(lambda c: unicodedata.category(chr(c))[0] == "N")
+M = ranges(lambda c: unicodedata.category(chr(c))[0] == "M")
 W = ranges(lambda c: c in WS)
 HANGUL = range(0xAC00, 0xD7A4)
 apart, pairs, classes = [], [], []
@@ -45,10 +46,11 @@ def table(name, doc, rs):
     flat = [x for r in rs for x in r]
     lines = ["    " + ", ".join("0x%X" % x for x in flat[i:i + 16]) + "," for i in range(0, len(flat), 16)]
     return "/// %s Pairs of first and last code point, in order.\npriv const %s: [u32; %d] = [\n%s\n]\n" % (doc, name, len(flat), "\n".join(lines))
-src = '''/// Which code points are letters, numbers and white space, and how characters compose, as Unicode %s defines
+src = '''/// Which code points are letters, numbers, marks and white space, and how characters compose, as Unicode %s defines
 /// them. `tools/unicode_tables.py` writes this file from the Unicode character database: don't edit it by hand.
 namespace llm
 
+%s
 %s
 %s
 %s
@@ -78,6 +80,9 @@ pub fn is_number(c: u32) -> bool {
     if c < 128 { return c >= '0' && c <= '9' }
     within(NUMBERS, c)
 }
+
+/// Whether `c` is a mark that joins the character before it, such as a separate accent (general category M).
+pub fn is_mark(c: u32) -> bool { c >= 0x300 && within(MARKS, c) }
 
 /// Whether `c` is white space (the White_Space property).
 pub fn is_space(c: u32) -> bool {
@@ -175,7 +180,7 @@ pub fn composed(chars: [u32]) -> Vec<u32> {
     }
     out
 }
-''' % (unicodedata.unidata_version, table("LETTERS", "Letters.", L), table("NUMBERS", "Numbers.", N), table("SPACES", "White space.", W),
+''' % (unicodedata.unidata_version, table("LETTERS", "Letters.", L), table("NUMBERS", "Numbers.", N), table("MARKS", "Marks that join the character before them.", M), table("SPACES", "White space.", W),
        rows("APART", "Characters that come apart: each row is the character, then up to four characters it becomes, padded with 0.", 5, apart),
        rows("PAIRS", "Rows of two characters and the one they compose into, in order.", 3, pairs),
        rows("CLASSES", "Rows of first and last code point and the combining class of everything between, in order.", 3, C),

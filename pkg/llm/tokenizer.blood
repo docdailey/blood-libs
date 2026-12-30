@@ -5,8 +5,10 @@
 /// A vocabulary that asks for composed text (Unicode NFC) gets it.
 namespace llm
 
-/// The rule Qwen and other recent vocabularies cut text by before merging. `piece_end` follows it by hand.
+/// The rules Qwen's and other recent vocabularies cut text by before merging. `piece_end` follows them by hand.
+/// They differ in one thing: whether a combining mark counts as a letter.
 priv const SPLIT: str = r#"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+priv const SPLIT_MARKS: str = r#"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
 
 /// A mark the vocabulary adds beside its merged pieces: matched whole, wherever it appears in text.
 priv struct Mark { text: Vec<u8>, id: u32, special: bool }
@@ -26,6 +28,8 @@ pub struct Tokenizer {
     priv starts: Vec<bool>
     /// Whether text is put in Unicode's composed form first.
     priv compose: bool
+    /// Whether a combining mark is cut as a letter is.
+    priv join: bool
 }
 
 /// Vocabulary files write each byte as one character. Which byte `c` stands for.
@@ -49,17 +53,18 @@ priv fn id_in(ids: Map<Vec<u8>, u32>, bytes: [u8]) -> u32 fails { Error } {
     ids.values_view()[i]
 }
 
-/// Whether the file cuts text the way `piece_end` does.
-priv fn known_split(root: std.json.Cursor) -> bool fails { std.json.Bad } {
-    let .Some(pre) = root.opt_field("pre_tokenizer")? else { return false }
-    if !(pre.kind()? is .Object) || pre.str_or("type", "")? != "Sequence" { return false }
+/// Whether combining marks count as letters where the file cuts text, or nothing if it cuts some way `piece_end` doesn't.
+priv fn known_split(root: std.json.Cursor) -> Option<bool> fails { std.json.Bad } {
+    let .Some(pre) = root.opt_field("pre_tokenizer")? else { return .None }
+    if !(pre.kind()? is .Object) || pre.str_or("type", "")? != "Sequence" { return .None }
     let steps = pre.field("pretokenizers")?
-    let .Some(cut) = steps.next_elem()? else { return false }
-    let .Some(bytes) = steps.next_elem()? else { return false }
-    if steps.next_elem()? is .Some(_) { return false }
-    if cut.str_or("type", "")? != "Split" || cut.str_or("behavior", "")? != "Isolated" || cut.bool_or("invert", false)? { return false }
-    let .Some(rule) = cut.field("pattern")?.opt_str("Regex")? else { return false }
-    rule == SPLIT && bytes.str_or("type", "")? == "ByteLevel" && !bytes.bool_or("add_prefix_space", false)? && !bytes.bool_or("use_regex", false)?
+    let .Some(cut) = steps.next_elem()? else { return .None }
+    let .Some(bytes) = steps.next_elem()? else { return .None }
+    if steps.next_elem()? is .Some(_) { return .None }
+    if cut.str_or("type", "")? != "Split" || cut.str_or("behavior", "")? != "Isolated" || cut.bool_or("invert", false)? { return .None }
+    let .Some(rule) = cut.field("pattern")?.opt_str("Regex")? else { return .None }
+    if bytes.str_or("type", "")? != "ByteLevel" || bytes.bool_or("add_prefix_space", false)? || bytes.bool_or("use_regex", false)? { return .None }
+    if rule == SPLIT { .Some(false) } else if rule == SPLIT_MARKS { .Some(true) } else { .None }
 }
 
 /// Makes `pieces` at least `need` long, with empty ones.
@@ -74,7 +79,7 @@ priv fn parsed(json: [u8]) -> Tokenizer fails { Error, std.json.Bad } {
     let root = std.json.Cursor.new(json)
     let model = root.field("model")?
     if model.str_or("type", "")? != "BPE" { fail .BadVocabulary { why: "only BPE vocabularies are known" } }
-    if !known_split(root)? { fail .BadVocabulary { why: "it cuts text into pieces by a rule this library doesn't know" } }
+    let .Some(join) = known_split(root)? else { fail .BadVocabulary { why: "it cuts text into pieces by a rule this library doesn't know" } }
     let compose = false
     if root.opt_field("normalizer")? is .Some(n) && n.kind()? is .Object {
         if n.str_or("type", "")? != "NFC" { fail .BadVocabulary { why: "it rewrites text first by a rule this library doesn't know" } }
@@ -137,7 +142,7 @@ priv fn parsed(json: [u8]) -> Tokenizer fails { Error, std.json.Bad } {
         }
     }
     marks.sort_by { a, b => b.text.len().cmp(a.text.len()) }
-    Tokenizer { pieces, ids, merges, single, marks, starts, compose }
+    Tokenizer { pieces, ids, merges, single, marks, starts, compose, join }
 }
 
 /// Reads a `tokenizer.json`.
@@ -171,11 +176,13 @@ priv fn fold(c: u32) -> u32 {
     c
 }
 
-priv fn other(c: u32) -> bool { !is_space(c) && !is_letter(c) && !is_number(c) }
+/// Whether `c` is cut as a letter. `join`: marks are too.
+priv fn wordy(c: u32, join: bool) -> bool { is_letter(c) || (join && is_mark(c)) }
+priv fn other(c: u32, join: bool) -> bool { !is_space(c) && !wordy(c, join) && !is_number(c) }
 priv fn line_end(c: u32) -> bool { c == '\r' || c == '\n' }
 
-/// Where the piece that starts at `i` ends, following `SPLIT`: its alternatives in order, first match wins.
-priv fn piece_end(c: [u32], i: u64) -> u64 {
+/// Where the piece that starts at `i` ends, following `SPLIT`, or `SPLIT_MARKS` with `join`: the rule's alternatives in order, first match wins.
+priv fn piece_end(c: [u32], i: u64, join: bool) -> u64 {
     let n = c.len()
     let x = c[i]
     // 's 't 're 've 'm 'll 'd, in either case.
@@ -188,18 +195,18 @@ priv fn piece_end(c: [u32], i: u64) -> u64 {
         }
     }
     // Letters, with at most one character before them that is no letter, number or line end.
-    let word = if is_letter(x) { i } else if !line_end(x) && !is_number(x) && i + 1 < n && is_letter(c[i + 1]) { i + 1 } else { n }
+    let word = if wordy(x, join) { i } else if !line_end(x) && !is_number(x) && i + 1 < n && wordy(c[i + 1], join) { i + 1 } else { n }
     if word < n {
         let j = word
-        while j < n && is_letter(c[j]) { j += 1 }
+        while j < n && wordy(c[j], join) { j += 1 }
         return j
     }
     // One number character.
     if is_number(x) { return i + 1 }
     // Anything but letters, numbers and white space, with a space before it at most, and the line ends after it.
-    let j = if x == ' ' && i + 1 < n && other(c[i + 1]) { i + 1 } else { i }
-    if other(c[j]) {
-        while j < n && other(c[j]) { j += 1 }
+    let j = if x == ' ' && i + 1 < n && other(c[i + 1], join) { i + 1 } else { i }
+    if other(c[j], join) {
+        while j < n && other(c[j], join) { j += 1 }
         while j < n && line_end(c[j]) { j += 1 }
         return j
     }
@@ -258,7 +265,7 @@ priv fn Tokenizer.cut(t: Tokenizer, chars: [u32], b: [u8], mut out: Vec<u32>) {
     let at: u64 = 0
     let from: u64 = 0
     while at < chars.len() {
-        let to = piece_end(chars, at)
+        let to = piece_end(chars, at, t.join)
         let bytes: u64 = 0
         for k in at..to { bytes += utf8_len(chars[k]) }
         t.merge(b[from..from + bytes], mut out)

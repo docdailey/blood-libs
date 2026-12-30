@@ -259,8 +259,44 @@ test "a file mapped as a buffer" {
         fill.fill(file, 0)
         let stopped = try { let _ = g.run(fill, 1)?; false } catch { metal.Error.Failed { .. } => true, _ => ? }
         assert stopped
+        // Read in from byte 4 on, it is a buffer like any other.
+        let copy = g.load_file(path, 4)?
+        assert copy.bytes == 159_996 && g.read(copy, 0, 1)?[0] == 0.5 && g.read(copy, 39_998, 1)?[0] == 19_999.5
+        g.write(copy, 0, [7.0f32])?
+        assert g.read(copy, 0, 1)?[0] == 7.0 && g.read(file, 1, 1)?[0] == 0.5
+        let past = try { let _ = g.load_file(path, 160_000)?; false } catch { metal.Error.Failed { .. } => true, _ => ? }
+        assert past
         let missing = try { let _ = g.map_file(std.path.join(dir.path(), "nothing"))?; false } catch { metal.Error.Failed { .. } => true, _ => ? }
         assert missing
         g.free(file)
+    }
+}
+
+test "a job written out ahead and started later" {
+    provide { metal.Driver } {
+        let g = metal.Gpu.open()?
+        defer metal.Gpu.close(move g)
+        g.compile("${HEAD}kernel void more(device float *a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a[i] = 2.0f * a[i] + 1.0f; }")?
+        let a = g.buffer_from([1.0f32, 2.0, 3.0])?
+        let p = metal.Plan.new()
+        p.add(g.kernel("more")?, 3, [a])
+        let first = g.ready(p)?
+        let second = g.ready(p)?
+        // Nothing has run yet, and each sees what the buffer holds when it starts.
+        assert g.read(a, 0, 3)? == [1.0f32, 2.0, 3.0]
+        g.write(a, 0, [10.0f32])?
+        let job = g.go(second)?
+        let _ = g.wait(move job)?
+        assert g.read(a, 0, 3)? == [21.0f32, 5.0, 7.0]
+        let last = g.go(first)?
+        let _ = g.wait(move last)?
+        assert g.read(a, 0, 3)? == [43.0f32, 11.0, 15.0]
+        let again = try { let j = g.go(first)?; let _ = g.wait(move j)?; false } catch { metal.Error.Failed { .. } => true, _ => ? }
+        assert again
+        // One that is dropped can't be started.
+        let third = g.ready(p)?
+        g.drop(third)
+        let gone = try { let j = g.go(third)?; let _ = g.wait(move j)?; false } catch { metal.Error.Failed { .. } => true, _ => ? }
+        assert gone
     }
 }

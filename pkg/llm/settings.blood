@@ -1,6 +1,20 @@
 /// A model's shape, and how the next token is picked from its scores.
 namespace llm
 
+/// The shape of layers that keep a running memory of fixed size in place of every position's keys and values
+/// (gated delta networks, which Qwen's files call linear attention).
+@derive(Copy)
+pub struct Running {
+    /// Heads, each with its own memory of `value_width` by `key_width` numbers.
+    pub heads: u64
+    /// Heads making keys. Divides `heads`.
+    pub key_heads: u64
+    pub key_width: u64
+    pub value_width: u64
+    /// How many positions, this one included, are blended before the memory sees them.
+    pub reach: u64
+}
+
 /// A model's shape, from its `config.json`.
 pub struct Settings {
     /// The family of model, as the file names it, such as `qwen3`.
@@ -22,6 +36,14 @@ pub struct Settings {
     pub norm_floor: f64
     /// The base of the rotation that marks each token's position.
     pub turn_base: f64
+    /// How many of a head's numbers are turned to mark the position. The rest are left as they are.
+    pub turned: u64
+    /// Whether each number attention draws is scaled by a gate of its own.
+    pub gated: bool
+    /// The running layers' shape. Only means something if `runs` holds a `true`.
+    pub running: Running
+    /// For each layer, whether it keeps a running memory rather than doing attention.
+    pub runs: Vec<bool>
     /// The most tokens the model was trained to see at once.
     pub longest: u64
     /// Whether scoring the next token reuses the table that turns tokens into vectors.
@@ -34,12 +56,17 @@ pub struct Settings {
     pub stop: Vec<u32>
 }
 
-priv fn settings(json: [u8]) -> Settings fails { std.json.Bad } {
-    let c = std.json.Cursor.new(json)
+priv fn settings(json: [u8]) -> Settings fails { Error, std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    // A model that also sees pictures keeps the language half's settings in a part of their own.
+    let c = root
+    if root.opt_field("text_config")? is .Some(t) && t.kind()? is .Object { c = t }
     let heads = c.field("num_attention_heads")?.as_u64()?
     let width = c.field("hidden_size")?.as_u64()?
     let stop: Vec<u32> = []
-    if c.opt_field("eos_token_id")? is .Some(found) {
+    let ends = root.opt_field("eos_token_id")?
+    if ends is .None { ends = c.opt_field("eos_token_id")? }
+    if ends is .Some(found) {
         let e = found
         if e.kind()? is .Array {
             while e.next_elem()? is .Some(x) { stop.push(x.as_u64()?.to_u32()) }
@@ -49,21 +76,46 @@ priv fn settings(json: [u8]) -> Settings fails { std.json.Bad } {
     }
     let bits: u64 = 0
     let group: u64 = 64
-    if c.opt_field("quantization")? is .Some(q) && q.kind()? is .Object {
+    if root.opt_field("quantization")? is .Some(q) && q.kind()? is .Object {
         bits = q.u64_or("bits", 4)?
         group = q.u64_or("group_size", 64)?
     }
+    let layers = c.field("num_hidden_layers")?.as_u64()?
+    let head_width = c.u64_or("head_dim", width / std.num.max(heads, 1))?
+    // Newer files keep the rotation's settings together.
+    let turn_base = c.f64_or("rope_theta", 10000.0)?
+    let part = c.f64_or("partial_rotary_factor", 1.0)?
+    if c.opt_field("rope_parameters")? is .Some(r) && r.kind()? is .Object {
+        turn_base = r.f64_or("rope_theta", turn_base)?
+        part = r.f64_or("partial_rotary_factor", part)?
+    }
+    let runs: Vec<bool> = []
+    if c.opt_field("layer_types")? is .Some(found) && found.kind()? is .Array {
+        let list = found
+        while list.next_elem()? is .Some(x) {
+            let kind = x.as_str()?
+            if kind != "full_attention" && kind != "linear_attention" { fail .BadSettings { why: "layers of kind $kind aren't known" } }
+            runs.push(kind == "linear_attention")
+        }
+        if runs.len() != layers { fail .BadSettings { why: "it lists ${runs.len()} kinds of layer for $layers layers" } }
+    } else {
+        for _ in 0..layers { runs.push(false) }
+    }
     Settings {
-        family: c.str_or("model_type", "")?,
+        family: root.str_or("model_type", "")?,
         vocabulary: c.field("vocab_size")?.as_u64()?,
         width,
-        layers: c.field("num_hidden_layers")?.as_u64()?,
+        layers,
         heads,
         shared_heads: c.u64_or("num_key_value_heads", heads)?,
-        head_width: c.u64_or("head_dim", width / std.num.max(heads, 1))?,
+        head_width,
         inner: c.field("intermediate_size")?.as_u64()?,
         norm_floor: c.f64_or("rms_norm_eps", 0.000001)?,
-        turn_base: c.f64_or("rope_theta", 10000.0)?,
+        turn_base,
+        turned: (part * head_width.to_f64()).to_u64(),
+        gated: c.bool_or("attn_output_gate", false)?,
+        running: Running { heads: c.u64_or("linear_num_value_heads", 0)?, key_heads: c.u64_or("linear_num_key_heads", 0)?, key_width: c.u64_or("linear_key_head_dim", 0)?, value_width: c.u64_or("linear_value_head_dim", 0)?, reach: c.u64_or("linear_conv_kernel_dim", 4)? },
+        runs,
         longest: c.u64_or("max_position_embeddings", 4096)?,
         tied: c.bool_or("tie_word_embeddings", false)?,
         bits,
@@ -76,9 +128,12 @@ priv fn settings(json: [u8]) -> Settings fails { std.json.Bad } {
 pub fn Settings.from_json(json: [u8]) -> Settings fails { Error } {
     let s = try { settings(json)? } catch {
         std.json.Bad { at, expected, field, .. } => fail .BadSettings { why: "at byte $at it needed $expected${if field is .Some(f) { " for $f" } else { "" }}" },
+        _ => ?,
     }
-    let sane = s.vocabulary > 0 && s.width > 0 && s.layers > 0 && s.heads > 0 && s.shared_heads > 0 && s.heads % s.shared_heads == 0 && s.head_width > 0 && s.head_width % 2 == 0 && s.inner > 0 && s.group > 0
+    let sane = s.vocabulary > 0 && s.width > 0 && s.layers > 0 && s.heads > 0 && s.shared_heads > 0 && s.heads % s.shared_heads == 0 && s.head_width > 0 && s.head_width % 2 == 0 && s.inner > 0 && s.group > 0 && s.turned % 2 == 0 && s.turned <= s.head_width
     if !sane { fail .BadSettings { why: "a size is zero, or the heads don't divide evenly" } }
+    let r = s.running
+    if s.runs.contains(true) && (r.heads == 0 || r.key_heads == 0 || r.heads % r.key_heads != 0 || r.key_width == 0 || r.value_width == 0 || r.reach == 0) { fail .BadSettings { why: "its running layers have a size of zero, or heads that don't divide evenly" } }
     s
 }
 

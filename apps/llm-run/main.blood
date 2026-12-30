@@ -78,7 +78,7 @@ priv fn check(dir: str, cases: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, met
     defer metal.Gpu.close(move g)
     let from = std.perf.now_ns()
     let e = llm_metal.Engine.open(g, dir, 1024)?
-    say("${g.info().name}: ${e.settings.layers} layers, ${e.weight_bytes / 1_000_000} MB of weights mapped, ready in ${round1(ms(std.perf.now_ns() - from))} ms\n")?
+    say("${g.info().name}: ${e.settings.layers} layers, ${e.weight_bytes / 1_000_000} MB of weights, ready in ${round1(ms(std.perf.now_ns() - from))} ms\n")?
     let bad: u64 = 0
     let n: u64 = 0
     let pushes: u64 = 0
@@ -88,13 +88,14 @@ priv fn check(dir: str, cases: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, met
         let exact = c.field("exact")?
         let top_ids = exact.field("top_ids")?
         let top_vals = exact.field("top_vals")?
-        e.rewind(0)
+        e.rewind(0)?
         let other_choice: u64 = 0
         let furthest = 0.0
         let scores: Vec<f32> = []
         for i in 0..ids.len() {
             e.push(g, ids[i], true)?
             scores = e.scores(g)?
+            if e.best(g)? != llm.best(scores) { other_choice += 1 }
             let want = numbers(top_ids.index(i)?)?
             let vals = floats(top_vals.index(i)?)?
             if llm.best(scores) != want[0] {
@@ -137,23 +138,18 @@ priv fn check(dir: str, cases: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, met
     if bad == 0 { 0 } else { 1 }
 }
 
-/// `profile MODEL [TOKENS]`: what each kind of pass costs once TOKENS tokens are in.
+/// `profile MODEL [TOKENS]`: how long a token takes with TOKENS before it, and what each kind of pass costs.
 priv fn profile(dir: str, tokens: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fails { std.sys.IoError, llm.Error, metal.Error } {
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
-    let e = llm_metal.Engine.open(g, dir, tokens + 1)?
-    for i in 0..tokens { e.push(g, (1000 + i * 37 % 5000).to_u32(), false)? }
-    let t0 = std.perf.now_ns()
-    let before = e.gpu_ns
-    let rounds: u64 = 20
-    for i in 0..rounds {
-        e.rewind(tokens - 1)
-        e.push(g, 1234, true)?
-    }
-    let whole = (e.gpu_ns - before) / rounds
-    say("a token with $tokens in: ${round1(ms(whole) * 1000.0)} us on the GPU, ${round1(ms(std.perf.now_ns() - t0) * 1000.0 / rounds.to_f64())} by the clock\n")?
+    let rounds: u64 = 40
+    let e = llm_metal.Engine.open(g, dir, tokens + rounds)?
+    // The first few run slower, while the system brings the weights in.
+    let _ = e.pace(g, tokens, 10)?
+    let (gpu, clock) = e.pace(g, tokens, rounds)?
+    say("a token with $tokens before it: ${round1(ms(gpu) * 1000.0)} us on the GPU, ${round1(ms(clock) * 1000.0)} by the clock (${round1(per_second(1, clock))} a second)\n")?
     let sum: u64 = 0
-    for t in e.timings(g, rounds)? {
+    for t in e.timings(g, tokens, 10)? {
         sum += t.ns
         say("  ${t.kind}: ${t.passes} passes, ${round1(ms(t.ns) * 1000.0)} us, ${round1(ms(t.ns) * 1000.0 / t.passes.to_f64())} each\n")?
     }
@@ -173,7 +169,7 @@ priv fn run(a: Ask) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fail
     let e = llm_metal.Engine.open(g, a.dir, a.room)?
     let ready = std.perf.now_ns()
     let turns: Vec<llm.Turn> = [llm.Turn { role: "user", text: a.prompt.clone() }]
-    let ids = tok.encode(if a.raw { a.prompt.clone() } else { llm.chatml(turns, a.think) })
+    let ids = tok.encode(if a.raw { a.prompt.clone() } else { llm.chatml(turns, llm.opening(e.settings.family, a.think)) })
     if ids.len() == 0 { return 2 }
     let stop: Vec<u32> = e.settings.stop.clone()
     for name in ["<|im_end|>", "<|endoftext|>"] { if tok.mark(name) is .Some(id) && !stop.contains(id) { stop.push(id) } }
@@ -184,7 +180,7 @@ priv fn run(a: Ask) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fail
     let made: u64 = 0
     let first: u64 = 0
     while made < a.most {
-        let next = sampler.pick(e.scores(g)?)
+        let next = if a.how.temperature <= 0.0 { e.best(g)? } else { sampler.pick(e.scores(g)?) }
         if made == 0 { first = std.perf.now_ns() }
         if stop.contains(next) { break }
         made += 1
@@ -233,6 +229,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         llm.Error.BadVocabulary { why } => { std.sys.Stdio.eprintln("llm-run: the vocabulary is not usable: $why"); 1 },
         llm.Error.TooLong { most } => { std.sys.Stdio.eprintln("llm-run: more than the $most tokens there is room for; raise --room"); 1 },
         llm.Error.NoSuchToken { id } => { std.sys.Stdio.eprintln("llm-run: the model has no token $id"); 1 },
+        llm.Error.Blended { kept } => { std.sys.Stdio.eprintln("llm-run: this model can't go back to its first $kept tokens"); 1 },
         metal.Error.Compile { why } => { std.sys.Stdio.eprintln("llm-run: a kernel didn't compile: $why"); 1 },
         metal.Error.Failed { why } => { std.sys.Stdio.eprintln("llm-run: the GPU stopped: $why"); 1 },
         metal.Error.NoGpu => { std.sys.Stdio.eprintln("llm-run: this machine has no GPU that Metal can use"); 1 },

@@ -15,6 +15,7 @@ pub extern service Driver {
     fn kernel_info(h: u64, k: u64, what: u32) -> u64 = "blood_metal_kernel_info";
     fn buffer(h: u64, bytes: u64, hidden: u32) -> i64 = "blood_metal_buffer";
     fn map(h: u64, path: [u8], mut size: [u64]) -> i64 = "blood_metal_map";
+    fn load(h: u64, path: [u8], skip: u64, mut size: [u64]) -> i64 = "blood_metal_load";
     fn free(h: u64, b: u64) = "blood_metal_free";
     fn write_f32(h: u64, b: u64, at: u64, v: [f32]) -> i64 = "blood_metal_write_f32";
     fn write_u32(h: u64, b: u64, at: u64, v: [u32]) -> i64 = "blood_metal_write_u32";
@@ -27,6 +28,9 @@ pub extern service Driver {
     fn read_u8(h: u64, b: u64, at: u64, mut v: [u8]) -> i64 = "blood_metal_read_u8";
     fn read_u64(h: u64, b: u64, at: u64, mut v: [u64]) -> i64 = "blood_metal_read_u64";
     fn start(h: u64, plan: [u32], rounds: u32, together: u32) -> u64 = "blood_metal_start";
+    fn ready(h: u64, plan: [u32], together: u32) -> i64 = "blood_metal_ready";
+    fn drop(h: u64, r: u64) = "blood_metal_drop";
+    fn go(h: u64, r: u64) -> u64 = "blood_metal_go";
     fn wait(h: u64, job: u64) -> i64 = "blood_metal_wait";
     fn done(job: u64) -> u32 = "blood_metal_done";
 }
@@ -148,6 +152,15 @@ pub fn Gpu.map_file(g: Gpu, path: str) -> Buffer needs { Driver } fails { Error 
     Buffer { at: at.to_u32(), bytes: size[0] }
 }
 
+/// A copy of a file from byte `skip` on, read straight into a new buffer. For files whose numbers don't start at a
+/// multiple of 4, which a kernel can't reach through [[Gpu.map_file]]. An ordinary buffer: it can be written to.
+pub fn Gpu.load_file(g: Gpu, path: str, skip: u64) -> Buffer needs { Driver } fails { Error } {
+    let size: Vec<u64> = [0u64]
+    let at = Driver.load(g.handle, std.bytes.of_str(path).view_of(), skip, mut size.view_of_mut())
+    if at < 0 { fail .Failed { why: g.why() } }
+    Buffer { at: at.to_u32(), bytes: std.num.max(size[0], 16) }
+}
+
 /// Room for `count` 4-byte numbers that both the processor and the GPU reach quickly. Starts as zeros.
 pub fn Gpu.buffer(g: Gpu, count: u64) -> Buffer needs { Driver } fails { Error } { g.room(count * 4, 0)? }
 /// Room in bytes, for other sizes of number. Starts as zeros.
@@ -267,6 +280,28 @@ pub linear struct Job { priv handle: u64 }
 /// Shaders find `uint2(round, rounds)` at buffer index 30.
 pub fn Gpu.start(g: Gpu, p: Plan, rounds: u64) -> Job needs { Driver } fails { Error } {
     let handle = Driver.start(g.handle, p.words.view_of(), rounds.to_u32(), if p.together { 1u32 } else { 0u32 })
+    if handle == 0 { fail .Failed { why: g.why() } }
+    Job { handle }
+}
+
+/// A job written out for the GPU but not started, from [[Gpu.ready]].
+@derive(Copy, Eq) pub struct Ready { priv at: u64 }
+
+/// Writes a plan out for the GPU without starting it. Worth it for long plans: this can be done while another
+/// job runs, and [[Gpu.go]] then starts it at once. It sees what its buffers hold when it starts.
+/// Its buffers stay in memory until it has run or been dropped, even if freed.
+pub fn Gpu.ready(g: Gpu, p: Plan) -> Ready needs { Driver } fails { Error } {
+    let at = Driver.ready(g.handle, p.words.view_of(), if p.together { 1u32 } else { 0u32 })
+    if at < 0 { fail .Failed { why: g.why() } }
+    Ready { at: at.to_u64() }
+}
+
+/// Lets go of a job that will not be started after all.
+pub fn Gpu.drop(g: Gpu, r: Ready) needs { Driver } { Driver.drop(g.handle, r.at) }
+
+/// Starts a job written out earlier. Each can be started once.
+pub fn Gpu.go(g: Gpu, r: Ready) -> Job needs { Driver } fails { Error } {
+    let handle = Driver.go(g.handle, r.at)
     if handle == 0 { fail .Failed { why: g.why() } }
     Job { handle }
 }

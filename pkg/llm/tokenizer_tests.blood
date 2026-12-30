@@ -60,7 +60,7 @@ test "vocabularies this library doesn't know are refused" {
     assert not_json
 }
 
-priv fn test_pieces(text: str) -> Vec<str> {
+priv fn test_pieces(text: str, join: bool) -> Vec<str> {
     let chars: Vec<u32> = []
     for c in text.chars() {
         let x: u32 = c
@@ -69,7 +69,7 @@ priv fn test_pieces(text: str) -> Vec<str> {
     let out: Vec<str> = []
     let at: u64 = 0
     while at < chars.len() {
-        let to = piece_end(chars, at)
+        let to = piece_end(chars, at, join)
         let piece = ""
         for k in at..to { piece.push(std.text.from_scalar(chars[k])) }
         out.push(piece)
@@ -105,10 +105,18 @@ test "text is cut into pieces as the rule says" {
         ("a \n b", ["a", " \n", " b"]),
         ("\tindent", ["\tindent"]),
     ]
-    for c in cases { assert test_pieces(c.0) == c.1 }
+    for c in cases { assert test_pieces(c.0, false) == c.1 && test_pieces(c.0, true) == c.1 }
     // A no-break space and an em space are white space too.
     let wide = "a${std.text.from_scalar(0xA0)}b${std.text.from_scalar(0x2003)}c"
-    assert test_pieces(wide) == ["a", "${std.text.from_scalar(0xA0)}b", "${std.text.from_scalar(0x2003)}c"]
+    assert test_pieces(wide, false) == ["a", "${std.text.from_scalar(0xA0)}b", "${std.text.from_scalar(0x2003)}c"]
+    // Combining marks end a word under one rule and belong to it under the other.
+    let hindi = "नमस्ते दुनिया"
+    assert test_pieces(hindi, false) == ["नमस", "्त", "े", " द", "ुन", "िय", "ा"]
+    assert test_pieces(hindi, true) == ["नमस्ते", " दुनिया"]
+    let accent = std.text.from_scalar(0x301)
+    let loose = "a ${accent}b !${accent}? $accent x"
+    assert test_pieces(loose, false) == ["a", " $accent", "b", " !$accent?", " $accent", " x"]
+    assert test_pieces(loose, true) == ["a", " ${accent}b", " !", accent, "?", " $accent", " x"]
 }
 
 // What Unicode's own data says these compose into.

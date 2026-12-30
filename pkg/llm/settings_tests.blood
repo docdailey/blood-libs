@@ -4,9 +4,16 @@ test "a model's settings" {
     let s = llm.Settings.from_json(r#"{"model_type":"qwen3","vocab_size":1000,"hidden_size":64,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"intermediate_size":128,"rms_norm_eps":1e-06,"rope_theta":1000000,"max_position_embeddings":512,"tie_word_embeddings":true,"eos_token_id":7,"quantization":{"group_size":32,"bits":8}}"#)?
     assert s.family == "qwen3" && s.vocabulary == 1000 && s.width == 64 && s.layers == 2 && s.heads == 4 && s.shared_heads == 2 && s.head_width == 16 && s.inner == 128
     assert s.norm_floor == 0.000001 && s.turn_base == 1000000.0 && s.longest == 512 && s.tied && s.bits == 8 && s.group == 32 && s.stop == [7u32]
+    assert s.turned == 16 && !s.gated && s.runs == [false, false]
     // What a file may leave out, and several stop tokens.
     let d = llm.Settings.from_json(r#"{"vocab_size":10,"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":4,"intermediate_size":8,"eos_token_id":[3,4]}"#)?
     assert d.shared_heads == 4 && d.head_width == 16 && d.bits == 0 && d.group == 64 && !d.tied && d.stop == [3u32, 4]
+    // The language half of a larger model, with running layers and a head only partly turned.
+    let r = llm.Settings.from_json(r#"{"model_type":"qwen3_5","eos_token_id":[5,6],"quantization":{"bits":4,"group_size":64},"text_config":{"model_type":"qwen3_5_text","eos_token_id":6,"vocab_size":100,"hidden_size":64,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"intermediate_size":128,"attn_output_gate":true,"layer_types":["linear_attention","full_attention"],"linear_conv_kernel_dim":4,"linear_key_head_dim":32,"linear_num_key_heads":2,"linear_num_value_heads":6,"linear_value_head_dim":32,"rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25}}}"#)?
+    assert r.family == "qwen3_5" && r.stop == [5u32, 6] && r.bits == 4 && r.turned == 8 && r.turn_base == 10000000.0 && r.gated && r.runs == [true, false]
+    assert r.running.heads == 6 && r.running.key_heads == 2 && r.running.key_width == 32 && r.running.value_width == 32 && r.running.reach == 4
+    let unknown = try { let _ = llm.Settings.from_json(r#"{"vocab_size":10,"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":4,"intermediate_size":8,"layer_types":["sliding_attention"]}"#)?; false } catch { llm.Error.BadSettings { .. } => true, _ => ? }
+    assert unknown
     let missing = try { let _ = llm.Settings.from_json(r#"{"vocab_size":10}"#)?; false } catch { llm.Error.BadSettings { .. } => true, _ => ? }
     assert missing
     let uneven = try { let _ = llm.Settings.from_json(r#"{"vocab_size":10,"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":3,"intermediate_size":8}"#)?; false } catch { llm.Error.BadSettings { .. } => true, _ => ? }
@@ -44,7 +51,9 @@ test "picking the next token" {
 // What Qwen 3's own template writes for these.
 test "a conversation written out" {
     let ask: Vec<llm.Turn> = [llm.Turn { role: "user", text: "What is 2 + 2? Answer with one word." }]
-    assert llm.chatml(ask, false) == "<|im_start|>user\nWhat is 2 + 2? Answer with one word.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    assert llm.chatml(ask, llm.opening("qwen3", false)) == "<|im_start|>user\nWhat is 2 + 2? Answer with one word.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     let more: Vec<llm.Turn> = [llm.Turn { role: "system", text: "Be brief." }, llm.Turn { role: "user", text: "List three colors." }]
-    assert llm.chatml(more, true) == "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nList three colors.<|im_end|>\n<|im_start|>assistant\n"
+    assert llm.chatml(more, llm.opening("qwen3", true)) == "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nList three colors.<|im_end|>\n<|im_start|>assistant\n"
+    // Qwen 3.5 and later open the thinking block themselves.
+    assert llm.chatml(ask, llm.opening("qwen3_5", true)) == "<|im_start|>user\nWhat is 2 + 2? Answer with one word.<|im_end|>\n<|im_start|>assistant\n<think>\n"
 }
