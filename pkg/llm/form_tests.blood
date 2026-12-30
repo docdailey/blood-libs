@@ -1,0 +1,140 @@
+// In `llm` itself, to try bytes without a vocabulary.
+namespace llm
+
+priv fn form_of(schema: str) -> Form fails { FormError } {
+    let bytes = std.bytes.of_str(schema)
+    Form.from_schema(std.json.Cursor.new(bytes.view_of()))?
+}
+
+/// Whether all of `text` fits, and may end there.
+priv fn accepts(form: Form, text: str) -> bool {
+    let f = Filling.new(form, .None, .None)
+    f.take(text) && f.complete()
+}
+
+priv fn refusal(schema: str) -> str {
+    try { let _ = form_of(schema)?; "" } catch { FormError.Bad { why } => why }
+}
+
+test "any object" {
+    let form = Form.object()
+    for t in ["{}", "{ }", "{\"a\": 1}", "{\"a\":[1,-2.5e+3,0,0.10, true,false,null,\"x\\n\\u00e9é日🎉\"],\n  \"b\": {\"\": {}}}", "\n\n{}", "{\"a\":[]}", "{\"a\":\"\\ud7ff\"}"] { assert accepts(form, t) }
+    for t in ["", "[]", "1", "{", "{a:1}", "{\"a\"}", "{\"a\":1,}", "{\"a\":01}", "{\"a\":1.}", "{\"a\":.5}", "{\"a\":+1}", "{\"a\":[1,]}", "{\"a\":[,1]}", "{\"a\":1}}", "{} x", "{\"a\":tru}", "{\"a\":\"\n\"}", "{\"a\":\"\\x\"}", "{\"a\":\"\\ud83c\"}", "{\"a\":-}", "{\"a\":1e}", "{'a':1}"] { assert !accepts(form, t) }
+    // Bytes that make no character.
+    for bad in [[0xC0u8, 0x80], [0xE0u8, 0x80], [0xEDu8, 0xA0], [0xF4u8, 0x90], [0x80u8, 0x80], [0xC3u8, '"']] {
+        let f = Filling.new(form, .None, .None)
+        assert f.take("{\"") && !f.take(bad) && f.take("\":1}") && f.over()
+    }
+    // White space has to come to an end.
+    let gap = ""
+    for _ in 0..100u64 { gap.push(" ") }
+    assert !accepts(form, "{$gap}")
+}
+
+test "what a schema describes" {
+    let person = form_of("""
+{"type":"object","title":"Person","properties":{"name":{"type":"string","minLength":2,"maxLength":4},"age":{"type":"integer","minimum":0,"maximum":130},"mail":{"anyOf":[{"type":"string"},{"type":"null"}]},"tags":{"type":"array","items":{"enum":["a","ab","é"]},"minItems":1,"maxItems":2}},"required":["name","tags"],"additionalProperties":false}
+""")?
+    for t in ["{\"name\":\"Bo\",\"tags\":[\"a\"]}", "{\"name\": \"日本\", \"age\": 130, \"mail\": null, \"tags\": [\"ab\", \"é\"]}", "{\"name\":\"B\\n\",\"mail\":\"\",\"tags\":[\"ab\"]}"] { assert accepts(person, t) }
+    for t in ["{}", "{\"name\":\"B\",\"tags\":[\"a\"]}", "{\"name\":\"Bobby\",\"tags\":[\"a\"]}", "{\"name\":\"Bo\",\"age\":131,\"tags\":[\"a\"]}", "{\"name\":\"Bo\",\"age\":-1,\"tags\":[\"a\"]}", "{\"name\":\"Bo\",\"age\":1.0,\"tags\":[\"a\"]}", "{\"name\":\"Bo\"}", "{\"name\":\"Bo\",\"tags\":[]}", "{\"name\":\"Bo\",\"tags\":[\"b\"]}", "{\"name\":\"Bo\",\"tags\":[\"a\",\"a\",\"a\"]}", "{\"name\":\"Bo\",\"tags\":[\"a\"],\"x\":1}"] { assert !accepts(person, t) }
+    let tree = form_of("{\"$$ref\":\"#/$$defs/T\",\"$$defs\":{\"T\":{\"type\":\"object\",\"properties\":{\"v\":{\"type\":[\"number\",\"null\"]},\"kids\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/$$defs/T\"}}},\"required\":[\"v\"]}}}")?
+    assert accepts(tree, "{\"v\":1,\"kids\":[{\"v\":null,\"kids\":[{\"v\":-0.5}]},{\"v\":2e3}]}") && !accepts(tree, "{\"v\":1,\"kids\":[{}]}")
+    let counts = form_of("{\"type\":\"object\",\"additionalProperties\":{\"type\":\"integer\"}}")?
+    assert accepts(counts, "{\"a\":1,\"b\":-20}") && !accepts(counts, "{\"a\":1.5}")
+    let share = form_of("{\"type\":\"number\",\"exclusiveMinimum\":0,\"maximum\":0.75}")?
+    for t in ["0.75", "0.1", "0.0001", "0.750"] { assert accepts(share, t) }
+    for t in ["0", "0.0", "1", "0.76", "-0.1", "0.7501", "1e-1"] { assert !accepts(share, t) }
+    let below = form_of("{\"type\":\"integer\",\"minimum\":-120,\"exclusiveMaximum\":-7.5}")?
+    for t in ["-8", "-120", "-99"] { assert accepts(below, t) }
+    for t in ["-7", "-121", "8", "0", "-1"] { assert !accepts(below, t) }
+}
+
+test "schemas that can't be followed are refused" {
+    for c in [
+        ("{\"type\":\"string\",\"pattern\":\"a+\"}", "\"pattern\""),
+        ("{\"type\":\"integer\",\"multipleOf\":2}", "\"multipleOf\""),
+        ("{\"$$ref\":\"#/$$defs/no\"}", "points at nothing"),
+        ("{\"$$ref\":\"http://a.test/b\"}", "within the schema"),
+        ("{\"$$ref\":\"#\"}", "circles"),
+        ("{\"type\":\"object\",\"properties\":{\"a\":{\"$$ref\":\"#\"}},\"required\":[\"a\"]}", "never end"),
+        ("{\"enum\":[]}", "nothing to choose"),
+        ("{\"type\":\"object\",\"properties\":{},\"required\":[\"a\"]}", "isn't in"),
+        ("{\"type\":\"integer\",\"minimum\":2.1,\"maximum\":2.9}", "no number"),
+        ("{\"anyOf\":[{\"type\":\"null\"}],\"properties\":{}}", "beside"),
+        ("false", "must be an object"),
+        ("{\"type\":", "isn't one"),
+    ] { assert refusal(c.0).contains(c.1) }
+}
+
+/// The same small generator as elsewhere in these tests.
+priv fn form_draw(mut at: u64, n: u64) -> u64 {
+    at = (at * 1_103_515_245 + 12_345) % 2_147_483_648
+    at / 65_536 % n
+}
+
+/// Whatever is written by always taking some byte that is allowed can be ended, and is JSON.
+test "anything allowed leads to JSON" (seed: u64) {
+    let at = seed * 7919 + 17
+    let forms: Vec<Form> = [
+        Form.object(),
+        form_of("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":-1.5,\"exclusiveMaximum\":20.25},\"ab\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#\"},\"maxItems\":2},\"b\":{\"anyOf\":[{\"type\":\"integer\",\"minimum\":17,\"maximum\":1203},{\"type\":\"string\",\"maxLength\":3},{\"enum\":[1,12,\"x\",null]}]}},\"required\":[\"b\"]}")?,
+    ]
+    for round in 0..20u64 {
+        let f = Filling.new(forms[round % 2], .None, .None)
+        let text: Vec<u8> = []
+        while !f.over() {
+            let all: Vec<u8> = []
+            let ends: Vec<u8> = []
+            for b in 0..256u32 {
+                let x = b.to_u8()
+                if !f.fits([x]) { continue }
+                all.push(x)
+                if x == '"' || x == '}' || x == ']' { ends.push(x) }
+            }
+            // There is always a way on.
+            assert all.len() > 0
+            // After a while, hurry towards the end.
+            let from: Vec<u8> = if ends.len() > 0 && (text.len() > 150 || form_draw(mut at, 3) == 0) { ends } else { all }
+            let b = from[form_draw(mut at, from.len())]
+            assert f.take([b])
+            text.push(b)
+            assert text.len() < 20_000
+        }
+        let c = std.json.Cursor.new(text.view_of())
+        assert std.text.from_utf8(text.clone())?.len() > 0
+        let _ = c.raw()?
+        c.skip_value()?
+        assert c.at_end()
+    }
+}
+
+test "tokens that fit, and when the form starts" {
+    let t = Tokenizer.from_json(test_vocabulary(SPLIT, 256))?
+    let stop: Vec<u32> = [300]
+    let f = Filling.new(form_of("{\"enum\":[\"hello\",\"hi\"]}")?, .None, .None)
+    // Best first: a mark, then text that doesn't fit, then what does.
+    let scores: Vec<f32> = Vec.filled(400, 0.0)
+    scores[300] = 9.0
+    scores[259] = 8.0
+    scores['"'] = 1.0
+    assert f.pick(t, stop, mut scores, mut .None) == .Some('"')
+    f.follow(t, '"')
+    assert !f.allows(t, stop, 300) && f.allows(t, stop, 259) && f.allows(t, stop, 256) && !f.allows(t, stop, 260) && !f.allows(t, stop, 399)
+    f.follow(t, 259)
+    // Nothing but the quote is left, which takes going over every token.
+    let rest: Vec<f32> = Vec.filled(400, 0.0)
+    assert f.pick(t, stop, mut rest, mut .None) == .Some('"')
+    f.follow(t, '"')
+    assert f.over() && f.allows(t, stop, 300)
+    // After a mark, or with another in its place.
+    let late = Filling.new(Form.object(), .Some(300), .Some(259))
+    assert late.allows(t, [], 'x') && !late.complete()
+    late.follow(t, 'x')
+    late.follow(t, 300)
+    assert !late.allows(t, [], 'x') && late.allows(t, [], '{') && late.allows(t, [], 259)
+    let other = late.clone()
+    other.follow(t, 259)
+    assert other.allows(t, [], 'x') && other.complete() && !other.over()
+    late.follow(t, '{')
+    assert !late.allows(t, [], 259) && late.allows(t, [], '}')
+}

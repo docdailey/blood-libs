@@ -76,3 +76,21 @@ test "which hosts a request may name" {
     for h in ["10.0.0.7:8080", "10.0.0.7", "models.test:1"] { assert !llm_serve.is_local(h, none) && llm_serve.is_local(h, also) }
     for h in ["", "10.0.0.70", "models.test.evil", "localhost.evil:8080", "[::2]:80"] { assert !llm_serve.is_local(h, also) }
 }
+
+fn form_asked(format: str) -> str {
+    let bytes = std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"response_format\":$format}")
+    try {
+        let a = llm_serve.Ask.from_json(bytes.view_of())?
+        let how = llm.Script { answer: a.answer.clone() }
+        let start = llm.Style.of("qwen3_5", "").preface(a.turns.view_of(), how).text
+        "${if a.form.is_some() { "held" } else { "free" }} $start"
+    } catch { llm_serve.Refused.Bad { why } => why }
+}
+
+test "asking for JSON" {
+    assert form_asked("null") == "free " && form_asked("{\"type\":\"text\"}") == "free "
+    assert form_asked("{\"type\":\"json_object\"}") == "held <|im_start|>system\nAnswer with one JSON object and nothing else.<|im_end|>\n"
+    assert form_asked("{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"a\",\"schema\":{\"type\":\"object\"}}}").ends_with("and nothing else:\n{\"type\": \"object\"}<|im_end|>\n")
+    assert form_asked("{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"a\",\"schema\":{\"type\":\"string\",\"pattern\":\"a\"}}}") == "response_format: \"pattern\" in a schema is not supported"
+    assert form_asked("{\"type\":\"xml\"}").contains("must be of type")
+}

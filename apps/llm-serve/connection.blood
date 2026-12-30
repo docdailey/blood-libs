@@ -117,7 +117,7 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
         refuse(fd, 400, "this model wasn't trained to call tools in a way this server knows")
         return
     }
-    let how = llm.Script { think: ask.think, effort: ask.effort, tools: ask.tools.clone() }
+    let how = llm.Script { think: ask.think, effort: ask.effort, tools: ask.tools.clone(), answer: ask.answer.clone() }
     let prompt = shop.style.prompt(ask.turns.view_of(), how)
     // A reply that must call a tool gets the start of the call written for it.
     let start = if ask.must is .Some(name) { "\n<function=$name${if name.is_empty() { "" } else { ">\n" }}" } else { "" }
@@ -137,12 +137,17 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
     let lasting = if shop.style.keeps && !ask.think { ids.len() - 1 } else { shop.tok.encode_written(prompt).len() }
     // Other conversations may start with the same tools and instructions.
     let common = shop.tok.encode_written(shop.style.preface(ask.turns.view_of(), how)).len()
+    let opens = shop.tok.mark(llm.CALL)
+    let closes = shop.tok.mark(llm.CALL_ENDS)
+    // A reply that must call a tool does that instead. Otherwise it may, and thinking comes first.
+    let form: Option<llm.Filling> = .None
+    if ask.form is .Some(f) { if ask.must.is_none() { form = .Some(llm.Filling.new(f, if ask.think { shop.thought } else { .None }, if ask.tools.len() > 0 { opens } else { .None })) } }
     let asked = ids.len()
     let said = std.sync.Channel.new<Said>(0)
     defer std.sync.Channel.release(move said)
     // Closing it tells the GPU's task that nobody listens any more.
     defer std.sync.Channel.close(said)
-    match jobs.send(move Job { ids, lasting, common, most: ask.most, how: ask.how, out: said.sink() }) {
+    match jobs.send(move Job { ids, lasting, common, most: ask.most, how: ask.how, form, out: said.sink() }) {
         .Ok(_) => {},
         .Err(e) => {
             let job = match move e {
@@ -169,8 +174,6 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
     let letters = llm.Stream.new()
     let ending = Ending.new(ask.stops)
     let tools = ask.tools.len() > 0
-    let opens = shop.tok.mark(llm.CALL)
-    let closes = shop.tok.mark(llm.CALL_ENDS)
     let calls = if opens.is_some() && closes.is_some() { llm.Calls.by_marks() } else { llm.Calls.new() }
     if ask.must.is_some() {
         let _ = calls.mark(llm.CALL)
@@ -225,7 +228,7 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
             },
         }
         // The model puts an empty line between its thinking and its reply.
-        if ask.think && r.text.is_empty() { while new.starts_with("\n") { new = new[1..new.len()].clone() } }
+        if (ask.think || ask.form.is_some()) && r.text.is_empty() { while new.starts_with("\n") { new = new[1..new.len()].clone() } }
         r.text.push(new)
         if ending.ended { over = true }
         if ask.stream {

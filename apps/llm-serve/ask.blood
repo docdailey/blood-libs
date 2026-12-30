@@ -24,6 +24,9 @@ pub struct Ask {
     pub must: Option<str>
     /// The reply may call several tools.
     pub several: bool
+    /// What the reply is held to, and how the model is told, as in [[llm.Script]].
+    pub form: Option<llm.Form>
+    pub answer: Option<str>
 }
 
 priv fn bad(why: str) -> Refused { Refused.Bad { why: why.clone() } }
@@ -106,11 +109,27 @@ priv fn tools_of(c: std.json.Cursor) -> (Vec<str>, Option<str>) fails { std.json
     (tools, .Some(name))
 }
 
+/// What JSON the reply has to be, if any.
+priv fn form_of(c: std.json.Cursor) -> (Option<llm.Form>, Option<str>) fails { std.json.Bad, Refused } {
+    let .Some(f) = c.opt_field("response_format")? else { return (.None, .None) }
+    if f.kind()? == .Null { return (.None, .None) }
+    match f.field("type")?.as_str()? {
+        "text" => (.None, .None),
+        "json_object" => (.Some(llm.Form.object()), .Some("")),
+        "json_schema" => {
+            let schema = f.field("json_schema")?.field("schema")?
+            let form = llm.Form.from_schema(schema) catch { llm.FormError.Bad { why } => fail bad("response_format: $why") }
+            (.Some(form), .Some(llm.plain_json(schema)?))
+        },
+        _ => fail bad("response_format must be of type text, json_object or json_schema"),
+    }
+}
+
 priv fn read(body: [u8]) -> Ask fails { std.json.Bad, Refused } {
     let c = std.json.Cursor.new(body)
     // Asked for but not done would be worse than refused.
     if c.u64_or("n", 1)? != 1 { fail bad("only one reply at a time (n = 1) is supported") }
-    if c.opt_field("response_format")? is .Some(f) { if f.str_or("type", "text")? != "text" { fail bad("only plain text replies are supported") } }
+    let (form, answer) = form_of(c)?
     let turns: Vec<llm.Turn> = []
     let list = c.field("messages")?
     while list.next_elem()? is .Some(m) {
@@ -153,7 +172,7 @@ priv fn read(body: [u8]) -> Ask fails { std.json.Bad, Refused } {
     }
     if think && must.is_some() { fail bad("a reply can't be made to call a tool while it thinks first") }
     let count = if c.opt_field("stream_options")? is .Some(o) { o.bool_or("include_usage", false)? } else { false }
-    Ask { turns, stream: c.bool_or("stream", false)?, count, most: c.u64_or("max_completion_tokens", c.u64_or("max_tokens", 0)?)?, how, stops, think, effort, tools, must, several: c.bool_or("parallel_tool_calls", true)? }
+    Ask { turns, stream: c.bool_or("stream", false)?, count, most: c.u64_or("max_completion_tokens", c.u64_or("max_tokens", 0)?)?, how, stops, think, effort, tools, must, several: c.bool_or("parallel_tool_calls", true)?, form, answer }
 }
 
 /// Reads a request's body.

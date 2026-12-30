@@ -86,7 +86,7 @@ priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.
         let clerks = fork { std.tasks.for_n_unordered(CLERKS, CLERKS, { _ => clerk(shop, listener, jobs, count) }) }
         defer std.tasks.Task.cancel(move clerks)
         defer std.sync.Channel.close(jobs)
-        w.run(g, jobs)?
+        w.run(g, shop.tok, jobs)?
     }
 }
 

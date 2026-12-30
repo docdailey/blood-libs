@@ -15,10 +15,10 @@ curl localhost:8080/v1/chat/completions -d '{"messages":[{"role":"user","content
 
 ## What it answers
 
-- `POST /v1/chat/completions`, with `stream` or without. It reads `messages`, `max_tokens` or `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stop`, `stream_options.include_usage`, `tools`, `tool_choice`, `parallel_tool_calls`, `reasoning_effort`, and `chat_template_kwargs.enable_thinking`. Thinking comes apart from the reply, as `reasoning_content`.
+- `POST /v1/chat/completions`, with `stream` or without. It reads `messages`, `max_tokens` or `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stop`, `stream_options.include_usage`, `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `reasoning_effort`, and `chat_template_kwargs.enable_thinking`. Thinking comes apart from the reply, as `reasoning_content`.
 - `GET /v1/models` and `GET /health`.
 
-Without a `temperature` it always takes the best token, where OpenAI's would use 1. Images, JSON mode and more than one reply are refused rather than ignored. The `model` in a request is not looked at.
+Without a `temperature` it always takes the best token, where OpenAI's would use 1. Images and more than one reply are refused rather than ignored. The `model` in a request is not looked at.
 
 ## Tools
 
@@ -28,6 +28,17 @@ A request can offer `tools` of type `function`. Calls come back as `tool_calls`,
 - `tool_choice` may be `auto`, `none`, `required` or one of the tools. For the last two the start of the call is written for the model, which then can't think first.
 - Nothing forces a call to fit its description, so check the inputs before use.
 - Conversations are written out as the models' own templates do it. On 1,500 made-up conversations with tools, calls, results and thinking, the text was the same as from the templates of Qwen 3.5 and 3.8.
+
+## JSON
+
+`response_format` holds a reply to JSON: `{"type":"json_object"}` to any object, and `{"type":"json_schema","json_schema":{"name":"...","schema":{...}}}` to what a schema describes.
+
+- The model can only pick tokens that fit, so a reply that ends by itself always parses and always follows the schema. One cut short, by `max_tokens` or by a text in `stop`, ends in the middle, with the reason `length` for the first. Whether what it says is true is another matter.
+- It follows `type`, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `minimum`, `maximum`, their exclusive forms, `enum`, `const`, `anyOf`, `oneOf` and `$ref` within the schema. Anything it can't hold a reply to, such as `pattern`, is refused by name. `format` and `description` are only remarks to the model.
+- It is stricter than a schema in places: fields come in the order they are listed, none are added to those, `oneOf` is read as `anyOf`, and a number with bounds has at most 15 digits.
+- The schema is also put into the instructions, so the model knows what is wanted.
+- Thinking comes first, as ever. With `tools`, the model may call one instead.
+- It costs no speed worth measuring: 70 tokens a second for a table of 25 rows on an M3 Ultra, the same as without. In a trial with 4,500 made-up schemas, all 26,784 texts written at random within the rules were valid by an independent checker.
 
 ## How it works
 

@@ -7,6 +7,7 @@ Reads the files a language model comes in, in pure Blood: no C, and no access to
 - **Vocabulary:** `llm.Tokenizer.from_json` reads a `tokenizer.json`. `encode` turns text into tokens, `decode` turns them back, and `feed` gives text a token at a time, holding back a character until all its bytes are in.
 - **Choosing the next token:** `llm.Sampler` picks from a model's scores by temperature, top-k and top-p, repeatably from a seed. `llm.best` is the plain maximum.
 - **Conversations:** `llm.Style.of` finds out how a model wants to be talked to. Its `prompt` writes messages out in ChatML, with tools, calls and results, and `opening` is how the reply starts. `llm.Calls` finds the tool calls in a reply that comes in pieces.
+- **JSON:** `llm.Form` is what a reply has to be, any object or what a JSON Schema describes, and `llm.Filling` picks only tokens that fit it.
 
 ```blood
 let t = llm.Tokenizer.from_json(std.sys.Fs.read("tokenizer.json")?)?

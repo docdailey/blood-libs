@@ -1,0 +1,693 @@
+/// Keeps a reply to JSON: any object, or what a JSON Schema describes. A [[Filling]] says which tokens may come next.
+namespace llm
+
+/// Why a schema can't be followed.
+@derive(Eq, Show) pub enum FormError { Bad { why: str } }
+
+@derive(Copy, Eq) priv enum Shape { Choice, Fields, Names, List, Text, Whole, Number, Fixed }
+
+/// What a value may be.
+/// Choice: one of `of`. Fields: an object with `fields`, in that order. Names: an object with any names, whose values
+/// are `of[0]`. List: `least` to `most` of `of[0]`. Text: that many characters. Fixed: exactly `text`.
+priv struct Node {
+    shape: Shape
+    of: Vec<u32> = []
+    fields: Vec<Slot> = []
+    text: Vec<u8> = []
+    least: u64 = 0
+    most: u64 = std.u64.MAX
+    /// For numbers. `over` and `under`: the bound itself is out.
+    low: f64 = std.f64.NEG_INFINITY
+    high: f64 = std.f64.INFINITY
+    over: bool = false
+    under: bool = false
+}
+/// A field: its name as JSON writes it, quotes and all, and its value's node.
+priv struct Slot { name: Vec<u8>, node: u32, needed: bool }
+
+/// What a reply is held to, from [[Form.object]] or [[Form.from_schema]].
+pub struct Form { priv nodes: Vec<Node>, priv root: u32 }
+
+priv const ANY: u32 = 0
+priv const ANY_OBJECT: u32 = 1
+
+/// The nodes every form starts with: any value, and what that can be.
+priv fn basics() -> Vec<Node> {
+    [
+        Node { shape: .Choice, of: [1, 2, 3, 4, 5, 6, 7] },
+        Node { shape: .Names, of: [0] },
+        Node { shape: .List, of: [0] },
+        Node { shape: .Text },
+        Node { shape: .Number },
+        Node { shape: .Fixed, text: std.bytes.of_str("true") },
+        Node { shape: .Fixed, text: std.bytes.of_str("false") },
+        Node { shape: .Fixed, text: std.bytes.of_str("null") },
+    ]
+}
+
+/// Any JSON object.
+pub fn Form.object() -> Form { Form { nodes: basics(), root: ANY_OBJECT } }
+
+priv struct Maker { nodes: Vec<Node>, refs: Map<str, u32> }
+
+priv fn refuse(why: str) -> FormError { FormError.Bad { why: why.clone() } }
+
+/// Says something about a schema, but nothing about which values fit.
+priv fn is_remark(key: str) -> bool {
+    let all: Vec<str> = ["title", "description", "default", "example", "examples", "format", "deprecated", "readOnly", "writeOnly", "discriminator", "$$schema", "$$id", "$$comment", "$$defs", "definitions"]
+    all.contains(key) || key.starts_with("x-")
+}
+/// Followed, or refused by what follows it.
+priv fn is_known(key: str) -> bool {
+    let all: Vec<str> = ["$$ref", "const", "enum", "anyOf", "oneOf", "allOf", "type", "properties", "required", "additionalProperties", "items", "minItems", "maxItems", "minLength", "maxLength", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"]
+    all.contains(key)
+}
+
+priv fn Maker.add(mut m: Maker, n: Node) -> u32 fails { FormError } {
+    if m.nodes.len() >= 5000 { fail refuse("the schema is too large") }
+    m.nodes.push(n.clone())
+    (m.nodes.len() - 1).to_u32()
+}
+
+/// Whether a value is of a type that JSON Schema calls `name`.
+priv fn is_a(c: std.json.Cursor, name: str) -> bool fails { std.json.Bad } {
+    match c.kind()? {
+        .Object => name == "object",
+        .Array => name == "array",
+        .Str => name == "string",
+        .Null => name == "null",
+        .Bool => name == "boolean",
+        _ => name == "number" || name == "integer" && try { let f = c.as_f64()?; f == std.f64.floor(f) } catch { std.json.Bad { .. } => false },
+    }
+}
+
+/// What `$ref` points at, within the same schema: its JSON.
+priv fn target(root: std.json.Cursor, path: str) -> Vec<u8> fails { std.json.Bad, FormError } {
+    let at = std.slice.to_vec(root.raw()?)
+    if path == "#" { return at }
+    if !path.starts_with("#/") { fail refuse("$$ref can only point within the schema: $path") }
+    let parts = path[2..path.len()].clone().split("/")
+    for part in parts {
+        let next: Vec<u8> = []
+        if std.json.Cursor.new(at.view_of()).opt_field(part.replace("~1", "/").replace("~0", "~"))? is .Some(found) { next = std.slice.to_vec(found.raw()?) }
+        if next.len() == 0 { fail refuse("$$ref points at nothing: $path") }
+        at = next
+    }
+    at
+}
+
+priv fn Maker.make(mut m: Maker, root: std.json.Cursor, c: std.json.Cursor, deep: u64) -> u32 fails { std.json.Bad, FormError } {
+    if deep > 100 { fail refuse("the schema is nested too deeply") }
+    let kind = c.kind()?
+    if kind == .Bool && c.as_bool()? { return ANY }
+    if kind != .Object { fail refuse("a schema must be an object") }
+    // What decides by itself, and what else there is to follow.
+    let main = ""
+    let others: Vec<str> = []
+    let fields = c
+    while fields.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if is_remark(key) { continue }
+        if !is_known(key) { fail refuse("\"$key\" in a schema is not supported") }
+        if main.is_empty() && (key == "$$ref" || key == "const" || key == "enum" || key == "anyOf" || key == "oneOf" || key == "allOf") { main = key } else { others.push(key) }
+    }
+    let types: Vec<str> = []
+    if c.opt_field("type")? is .Some(t) {
+        if t.kind()? == .Str { types.push(t.as_str()?) } else {
+            let list = t
+            while list.next_elem()? is .Some(one) { types.push(one.as_str()?) }
+        }
+    }
+    if !main.is_empty() {
+        let fixed = main == "const" || main == "enum"
+        for o in others { if !fixed || o != "type" { fail refuse("\"$o\" beside \"$main\" in a schema is not supported") } }
+        let value = c.field(main)?
+        if main == "$$ref" {
+            let path = value.as_str()?
+            if m.refs.lookup(path) is .Some(n) { return n }
+            // It may lead back here, so it gets its place first.
+            let n = m.add(Node { shape: .Choice })?
+            m.refs.insert(path.clone(), n)
+            let there = target(root, path)?
+            let to = m.make(root, std.json.Cursor.new(there.view_of()), deep + 1)?
+            m.nodes[n.to_u64()].of = [to]
+            return n
+        }
+        let of: Vec<u32> = []
+        if fixed {
+            let list = value
+            loop {
+                let one = value
+                if main == "enum" {
+                    let .Some(next) = list.next_elem()? else { break }
+                    one = next
+                }
+                let fits = types.len() == 0
+                for t in types { if is_a(one, t)? { fits = true } }
+                if fits { of.push(m.add(Node { shape: .Fixed, text: std.bytes.of_str(plain_json(one)?) })?) }
+                if main == "const" { break }
+            }
+        } else {
+            let list = value
+            while list.next_elem()? is .Some(one) { of.push(m.make(root, one, deep + 1)?) }
+            if main == "allOf" && of.len() > 1 { fail refuse("\"allOf\" with several schemas is not supported") }
+        }
+        if of.len() == 0 { fail refuse("\"$main\" leaves nothing to choose from") }
+        return m.add(Node { shape: .Choice, of })?
+    }
+    if types.len() == 0 {
+        for o in others {
+            let t = if o == "properties" || o == "required" || o == "additionalProperties" { "object" } else if o == "items" || o == "minItems" || o == "maxItems" { "array" } else { "" }
+            // Without a type, these only say something about values that happen to be of theirs.
+            if t.is_empty() { fail refuse("\"$o\" without a \"type\" is not supported") }
+            if !types.contains(t) { types.push(t.clone()) }
+        }
+        if types.len() == 0 { return ANY }
+    }
+    let of: Vec<u32> = []
+    for t in types { of.push(m.typed(root, c, t, deep)?) }
+    if of.len() == 1 { of[0] } else { m.add(Node { shape: .Choice, of })? }
+}
+
+/// The values of one type that a schema allows.
+priv fn Maker.typed(mut m: Maker, root: std.json.Cursor, c: std.json.Cursor, name: str, deep: u64) -> u32 fails { std.json.Bad, FormError } {
+    match name {
+        "null" => return m.add(Node { shape: .Fixed, text: std.bytes.of_str("null") })?,
+        "boolean" => return m.add(Node { shape: .Choice, of: [5, 6] })?,
+        "string" => {
+            let n = Node { shape: .Text, least: c.u64_or("minLength", 0)?, most: c.u64_or("maxLength", std.u64.MAX)? }
+            if n.least > n.most { fail refuse("minLength is above maxLength") }
+            return m.add(n)?
+        },
+        "array" => {
+            let n = Node { shape: .List, least: c.u64_or("minItems", 0)?, most: c.u64_or("maxItems", std.u64.MAX)? }
+            if n.least > n.most { fail refuse("minItems is above maxItems") }
+            n.of = [if c.opt_field("items")? is .Some(i) { m.make(root, i, deep + 1)? } else { ANY }]
+            return m.add(n)?
+        },
+        "number" => {},
+        "integer" => {},
+        "object" => {
+            let needed: Vec<str> = []
+            if c.opt_field("required")? is .Some(r) {
+                let list = r
+                while list.next_elem()? is .Some(one) { needed.push(one.as_str()?) }
+            }
+            let slots: Vec<Slot> = []
+            let met: Vec<str> = []
+            if c.opt_field("properties")? is .Some(p) {
+                let list = p
+                while list.next_field()? is .Some(f) {
+                    let key = f.key_str()?
+                    if met.contains(key) { fail refuse("the property \"$key\" is there twice") }
+                    met.push(key.clone())
+                    slots.push(Slot { name: std.bytes.of_str(std.json.encode(key)), node: m.make(root, f.value, deep + 1)?, needed: needed.contains(key) })
+                }
+            }
+            for r in needed { if !met.contains(r) { fail refuse("\"required\" names \"$r\", which isn't in \"properties\"") } }
+            if slots.len() > 0 { return m.add(Node { shape: .Fields, fields: slots })? }
+            let .Some(more) = c.opt_field("additionalProperties")? else { return ANY_OBJECT }
+            if more.kind()? == .Bool && !more.as_bool()? { return m.add(Node { shape: .Fields })? }
+            let values = m.make(root, more, deep + 1)?
+            return m.add(Node { shape: .Names, of: [values] })?
+        },
+        _ => fail refuse("the type \"$name\" is not supported"),
+    }
+    let n = Node { shape: if name == "integer" { .Whole } else { .Number } }
+    if c.opt_f64("minimum")? is .Some(x) { n.low = x }
+    if c.opt_f64("maximum")? is .Some(x) { n.high = x }
+    if c.opt_f64("exclusiveMinimum")? is .Some(x) { if x >= n.low { n.low = x; n.over = true } }
+    if c.opt_f64("exclusiveMaximum")? is .Some(x) { if x <= n.high { n.high = x; n.under = true } }
+    if n.shape == .Whole {
+        // The nearest whole numbers that are in.
+        if n.low.abs() < FAR {
+            let up = std.f64.ceil(n.low)
+            n.low = if n.over && up == n.low { up + 1.0 } else { up }
+        }
+        if n.high.abs() < FAR {
+            let down = std.f64.floor(n.high)
+            n.high = if n.under && down == n.high { down - 1.0 } else { down }
+        }
+        n.over = false
+        n.under = false
+    }
+    if n.low > n.high || n.low == n.high && (n.over || n.under) { fail refuse("no number is within the bounds") }
+    if n.low >= FAR || n.high <= 0.0 - FAR { fail refuse("bounds beyond 15 digits are not supported") }
+    m.add(n)?
+}
+
+/// The form a JSON Schema describes. Refuses what it can't hold a reply to, rather than leave it out: patterns, say.
+pub fn Form.from_schema(schema: std.json.Cursor) -> Form fails { FormError } {
+    try {
+        // Goes over all of it first, which also refuses what is nested too deeply.
+        let _ = schema.raw()?
+        let m = Maker { nodes: basics(), refs: Map.new<str, u32>() }
+        let root = m.make(schema, schema, 0)?
+        m.finite()?
+        Form { nodes: m.nodes, root }
+    } catch {
+        std.json.Bad { .. } => fail refuse("the schema isn't one"),
+        FormError.Bad { why } => fail refuse(why),
+    }
+}
+
+/// Refuses schemas that go round in circles, and those a value for which could never end.
+priv fn Maker.finite(m: Maker) fails { FormError } {
+    let n = m.nodes.len()
+    // How many choices are made before anything is written, 0 where that isn't known yet.
+    let depth: Vec<u64> = Vec.filled(n, 0)
+    let ends: Vec<bool> = Vec.filled(n, false)
+    // Enough rounds for all but chains no one would write.
+    for _ in 0..100u64 {
+        let changed = false
+        for back in 0..n {
+            let i = n - 1 - back
+            let x = m.nodes[i]
+            if depth[i] == 0 {
+                let d: u64 = 1
+                if x.shape == .Choice { for o in x.of { d = if depth[o.to_u64()] == 0 { std.u64.MAX } else { std.num.max(d, std.u64.saturating_add(depth[o.to_u64()], 1)) } ; if d == std.u64.MAX { break } } }
+                if d != std.u64.MAX {
+                    depth[i] = d
+                    changed = true
+                }
+            }
+            if !ends[i] {
+                let e = true
+                if x.shape == .Choice {
+                    e = false
+                    for o in x.of { if ends[o.to_u64()] { e = true } }
+                }
+                if x.shape == .List && x.least > 0 { e = ends[x.of[0].to_u64()] }
+                for f in x.fields { if f.needed && !ends[f.node.to_u64()] { e = false } }
+                if e {
+                    ends[i] = true
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+    for i in 0..n {
+        if depth[i] == 0 || depth[i] > 64 { fail refuse("the schema refers to itself in circles") }
+        if !ends[i] { fail refuse("the schema describes a value that could never end") }
+    }
+}
+
+/// Where in a value a spot is.
+/// Value: before one. Open: in an object or list, before anything. More: after a comma. Key: within a field's name.
+/// Colon: after a name. After: after a value. The rest is within a text or a number.
+@derive(Copy, Eq) priv enum Stage { Value, Open, More, Key, Colon, After, Fixed, Text, Escape, Hex, Bytes, Number }
+/// Where in a number.
+@derive(Copy, Eq) priv enum Part { Start, Minus, Zero, Whole, Point, Places, Power, Signed, Raised }
+
+/// One way to read what has been written so far.
+@derive(Copy, Eq) priv struct Spot {
+    stage: Stage
+    node: u32
+    /// The object or list around it, in `cells`, or `TOP`.
+    up: u32
+    /// White space so far; or bytes of a fixed text or name; or characters of a text.
+    at: u64 = 0
+    /// Which field; or a number's digits; or bytes of a character, or of its number, still to come.
+    more: u64 = 0
+    /// What the next byte of a character is limited to.
+    from: u8 = 0
+    to: u8 = 0
+    /// The text is a name.
+    name: bool = false
+    part: Part = .Start
+    minus: bool = false
+    digits: u64 = 0
+    places: u64 = 0
+}
+/// An object or list begun. `index`: the first field that could come next, or how many things are in the list.
+@derive(Copy, Eq) priv struct Cell { node: u32, index: u64, up: u32 }
+
+priv const TOP: u32 = 0xFFFF_FFFF
+/// White space allowed in one place. Without a limit, a model can go on with it forever.
+priv const GAP: u64 = 48
+/// Digits in a number, and in one with bounds, which have to be exact.
+priv const DIGITS: u64 = 30
+priv const EXACT: u64 = 15
+priv const FAR: f64 = 1_000_000_000_000_000.0
+/// Ways to read a text that are followed at once.
+priv const WAYS: u64 = 64
+
+/// A form, and how far a reply has filled it in.
+pub struct Filling {
+    priv form: Form
+    priv cells: Vec<Cell>
+    priv now: Vec<Spot>
+    /// The form only starts after this token.
+    priv after: Option<u32>
+    /// This token may come in place of the whole form, and then anything goes.
+    priv instead: Option<u32>
+    priv freed: bool
+}
+
+/// An empty form. `after`: it only starts after this token, which ends the model's thinking, say. `instead`: this token may
+/// come in its place, the start of a tool call, say.
+pub fn Filling.new(form: Form, after: Option<u32>, instead: Option<u32>) -> Filling { Filling { form: form.clone(), cells: [], now: [Spot { stage: .Value, node: form.root, up: TOP }], after, instead, freed: false } }
+
+priv fn is_gap(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn put(mut out: Vec<Spot>, s: Spot) { if out.len() < WAYS && !out.contains(s) { out.push(s) } }
+
+priv fn Filling.cell(mut f: Filling, node: u32, index: u64, up: u32) -> u32 {
+    f.cells.push(Cell { node, index, up })
+    (f.cells.len() - 1).to_u32()
+}
+
+/// Whether some field from `index` on has to be there.
+priv fn wants(n: Node, index: u64) -> bool {
+    for i in index..n.fields.len() { if n.fields[i].needed { return true } }
+    false
+}
+
+/// A value of `node` that starts with `b`.
+priv fn Filling.start(mut f: Filling, node: u32, up: u32, b: u8, mut out: Vec<Spot>) {
+    let shape = f.form.nodes[node.to_u64()].shape
+    match shape {
+        .Choice => for i in 0..f.form.nodes[node.to_u64()].of.len() { f.start(f.form.nodes[node.to_u64()].of[i], up, b, mut out) },
+        .Fixed => f.step(Spot { stage: .Fixed, node, up }, b, mut out),
+        .Text => if b == '"' { put(mut out, Spot { stage: .Text, node, up }) },
+        .List => if b == '[' { put(mut out, Spot { stage: .Open, node, up: f.cell(node, 1, up) }) },
+        .Fields => if b == '{' { put(mut out, Spot { stage: .Open, node, up: f.cell(node, 0, up) }) },
+        .Names => if b == '{' { put(mut out, Spot { stage: .Open, node, up: f.cell(node, 0, up) }) },
+        _ => f.number(Spot { stage: .Number, node, up }, b, mut out),
+    }
+}
+
+/// The start of a name in the object `up`.
+priv fn Filling.name(f: Filling, up: u32, b: u8, mut out: Vec<Spot>) {
+    if b != '"' { return }
+    let c = f.cells[up.to_u64()]
+    if f.form.nodes[c.node.to_u64()].shape == .Names {
+        // Any text, as node 3 is.
+        put(mut out, Spot { stage: .Text, node: 3, up, name: true })
+        return
+    }
+    let slots: [Slot] = f.form.nodes[c.node.to_u64()].fields
+    for i in c.index..slots.len() {
+        put(mut out, Spot { stage: .Key, node: c.node, up, at: 1, more: i })
+        if slots[i].needed { return }
+    }
+}
+
+/// Where `s` leads with `b`: nowhere, or to one spot or more.
+priv fn Filling.step(mut f: Filling, s: Spot, b: u8, mut out: Vec<Spot>) {
+    let on = s
+    on.at += 1
+    if is_gap(b) && (s.stage == .Value || s.stage == .Open || s.stage == .More || s.stage == .After && s.up != TOP) {
+        if s.at < GAP { put(mut out, on) }
+        return
+    }
+    match s.stage {
+        .Value => f.start(s.node, s.up, b, mut out),
+        .Open => {
+            let shape = f.form.nodes[s.node.to_u64()].shape
+            let c = f.cells[s.up.to_u64()]
+            if shape == .List {
+                if b == ']' {
+                    if f.form.nodes[s.node.to_u64()].least == 0 { put(mut out, Spot { stage: .After, node: 0, up: c.up }) }
+                } else if f.form.nodes[s.node.to_u64()].most > 0 { f.start(f.form.nodes[s.node.to_u64()].of[0], s.up, b, mut out) }
+            } else if b == '}' {
+                if !wants(f.form.nodes[s.node.to_u64()], 0) { put(mut out, Spot { stage: .After, node: 0, up: c.up }) }
+            } else { f.name(s.up, b, mut out) }
+        },
+        .More => {
+            let c = f.cells[s.up.to_u64()]
+            if f.form.nodes[c.node.to_u64()].shape == .List { f.start(f.form.nodes[c.node.to_u64()].of[0], s.up, b, mut out) } else { f.name(s.up, b, mut out) }
+        },
+        .Key => {
+            let i = s.more
+            if f.form.nodes[s.node.to_u64()].fields[i].name[s.at] != b { return }
+            if s.at + 1 < f.form.nodes[s.node.to_u64()].fields[i].name.len() {
+                put(mut out, on)
+                return
+            }
+            let c = f.cells[s.up.to_u64()]
+            put(mut out, Spot { stage: .Colon, node: f.form.nodes[s.node.to_u64()].fields[i].node, up: f.cell(c.node, i + 1, c.up) })
+        },
+        .Colon => if b == ':' { put(mut out, Spot { stage: .Value, node: s.node, up: s.up }) },
+        .After => {
+            if s.up == TOP { return }
+            let c = f.cells[s.up.to_u64()]
+            let shape = f.form.nodes[c.node.to_u64()].shape
+            if shape == .List {
+                if b == ',' && c.index < f.form.nodes[c.node.to_u64()].most { put(mut out, Spot { stage: .More, node: 0, up: f.cell(c.node, c.index + 1, c.up) }) }
+                if b == ']' && c.index >= f.form.nodes[c.node.to_u64()].least { put(mut out, Spot { stage: .After, node: 0, up: c.up }) }
+                return
+            }
+            if b == ',' && (shape == .Names || c.index < f.form.nodes[c.node.to_u64()].fields.len()) { put(mut out, Spot { stage: .More, node: 0, up: s.up }) }
+            if b == '}' && !wants(f.form.nodes[c.node.to_u64()], c.index) { put(mut out, Spot { stage: .After, node: 0, up: c.up }) }
+        },
+        .Fixed => {
+            if f.form.nodes[s.node.to_u64()].text[s.at] != b { return }
+            put(mut out, if s.at + 1 == f.form.nodes[s.node.to_u64()].text.len() { Spot { stage: .After, node: 0, up: s.up } } else { on })
+        },
+        .Text => {
+            let least = f.form.nodes[s.node.to_u64()].least
+            let most = f.form.nodes[s.node.to_u64()].most
+            if b == '"' {
+                if s.at < least { return }
+                let value = if s.name { f.form.nodes[f.cells[s.up.to_u64()].node.to_u64()].of[0] } else { 0 }
+                put(mut out, Spot { stage: if s.name { .Colon } else { .After }, node: value, up: s.up })
+                return
+            }
+            if b < 0x20 || s.at >= most { return }
+            if b == '\\' { on.stage = .Escape } else if b >= 0x80 {
+                // The first byte of a longer character says how many follow, and limits the next.
+                if b < 0xC2 || b > 0xF4 { return }
+                on.stage = .Bytes
+                on.more = if b < 0xE0 { 1 } else if b < 0xF0 { 2 } else { 3 }
+                on.from = if b == 0xE0 { 0xA0 } else if b == 0xF0 { 0x90 } else { 0x80 }
+                on.to = if b == 0xED { 0x9F } else if b == 0xF4 { 0x8F } else { 0xBF }
+            }
+            put(mut out, on)
+        },
+        .Bytes => {
+            if b < s.from || b > s.to { return }
+            let next = s
+            next.more -= 1
+            next.from = 0x80
+            next.to = 0xBF
+            if next.more == 0 { next = Spot { stage: .Text, node: s.node, up: s.up, at: s.at, name: s.name } }
+            put(mut out, next)
+        },
+        .Escape => {
+            let next = Spot { stage: .Text, node: s.node, up: s.up, at: s.at, name: s.name }
+            if b == 'u' {
+                next.stage = .Hex
+                next.more = 4
+            } else if !(b == '"' || b == '\\' || b == '/' || b == 'b' || b == 'f' || b == 'n' || b == 'r' || b == 't') { return }
+            put(mut out, next)
+        },
+        .Hex => {
+            let low = b | 0x20
+            if !is_digit(b) && !(low >= 'a' && low <= 'f') { return }
+            // Halves of characters (D800 to DFFF) mean nothing alone. Such characters can be written as they are.
+            if s.more == 3 && s.from == 'd' && !(b >= '0' && b <= '7') { return }
+            let next = s
+            next.more -= 1
+            next.from = if s.more == 4 { low } else { 0 }
+            if next.more == 0 { next = Spot { stage: .Text, node: s.node, up: s.up, at: s.at, name: s.name } }
+            put(mut out, next)
+        },
+        .Number => f.number(s, b, mut out),
+    }
+}
+
+priv fn tens(n: u64) -> f64 {
+    let x = 1.0
+    for _ in 0..n { x *= 10.0 }
+    x
+}
+priv fn is_bounded(n: Node) -> bool { n.low > std.f64.NEG_INFINITY || n.high < std.f64.INFINITY }
+
+/// Whether a number may be over at `s`.
+priv fn number_ends(n: Node, s: Spot) -> bool {
+    if !(s.part == .Zero || s.part == .Whole || s.part == .Places || s.part == .Raised) { return false }
+    if !is_bounded(n) { return true }
+    let size = s.more.to_f64() / tens(s.places)
+    let x = if s.minus { 0.0 - size } else { size }
+    (if n.over { x > n.low } else { x >= n.low }) && (if n.under { x < n.high } else { x <= n.high })
+}
+
+priv fn is_below(x: f64, high: f64, out: bool) -> bool { if out { x < high } else { x <= high } }
+
+/// Whether some number that goes on from `s`, or ends there, is within the bounds.
+priv fn number_can(n: Node, s: Spot) -> bool {
+    if !is_bounded(n) { return true }
+    // The bounds for the number without its sign.
+    let low = if s.minus { 0.0 - n.high } else { n.low }
+    let high = if s.minus { 0.0 - n.low } else { n.high }
+    let under = if s.minus { n.over } else { n.under }
+    if s.part == .Minus { return is_below(0.0, high, under) }
+    if number_ends(n, s) { return true }
+    let left = std.u64.saturating_sub(EXACT, s.digits)
+    let whole = n.shape == .Whole
+    // More places: anything up to the next number with as many places as now.
+    if !whole && left > 0 {
+        let unit = tens(s.places)
+        if is_below(s.more.to_f64() / unit, high, under) && (s.more + 1).to_f64() / unit > low { return true }
+    }
+    if s.part != .Whole { return false }
+    for j in 1..=left {
+        let first = s.more.to_f64() * tens(j)
+        let past = (s.more + 1).to_f64() * tens(j)
+        if is_below(first, high, under) && (if whole { past - 1.0 >= low } else { past > low }) { return true }
+    }
+    false
+}
+
+/// [[Filling.step]] within a number, which only ends where something else follows.
+priv fn Filling.number(mut f: Filling, s: Spot, b: u8, mut out: Vec<Spot>) {
+    let next = s
+    let bounded = is_bounded(f.form.nodes[s.node.to_u64()])
+    let whole = f.form.nodes[s.node.to_u64()].shape == .Whole
+    let most = if bounded { EXACT } else { DIGITS }
+    let go = false
+    if is_digit(b) {
+        match s.part {
+            .Start => { next.part = if b == '0' { .Zero } else { .Whole }; go = true },
+            .Minus => { next.part = if b == '0' { .Zero } else { .Whole }; go = true },
+            .Whole => go = s.digits < most,
+            .Point => { next.part = .Places; go = true },
+            .Places => go = s.digits < most,
+            .Zero => {},
+            _ => {
+                // Two digits of a power are plenty, and keep it within what a program can hold.
+                go = s.part != .Raised || s.at < 2
+                next.at = if s.part == .Raised { s.at + 1 } else { 1 }
+                next.part = .Raised
+            },
+        }
+        if next.part != .Raised {
+            next.digits += 1
+            if next.part == .Places { next.places += 1 }
+            if bounded && go { next.more = s.more * 10 + (b - '0').to_u64() }
+        }
+    } else if b == '-' && s.part == .Start {
+        next.part = .Minus
+        next.minus = true
+        go = f.form.nodes[s.node.to_u64()].low < 0.0
+    } else if b == '.' && (s.part == .Zero || s.part == .Whole) && !whole {
+        next.part = .Point
+        go = s.digits < most
+    } else if (b == 'e' || b == 'E') && (s.part == .Zero || s.part == .Whole || s.part == .Places) && !whole && !bounded {
+        next.part = .Power
+        go = true
+    } else if (b == '-' || b == '+') && s.part == .Power {
+        next.part = .Signed
+        go = true
+    } else if number_ends(f.form.nodes[s.node.to_u64()], s) {
+        f.step(Spot { stage: .After, node: 0, up: s.up }, b, mut out)
+        return
+    }
+    if go && number_can(f.form.nodes[s.node.to_u64()], next) { put(mut out, next) }
+}
+
+/// Takes in `bytes`; false, with nothing changed, if they don't fit.
+pub fn Filling.take(mut f: Filling, bytes: [u8]) -> bool {
+    let cells = f.cells.len()
+    let before = f.now.clone()
+    for b in bytes {
+        let out: Vec<Spot> = []
+        for i in 0..f.now.len() { f.step(f.now[i], b, mut out) }
+        if out.len() == 0 {
+            f.now = before
+            f.cells.truncate(cells)
+            return false
+        }
+        f.now = out
+    }
+    true
+}
+
+/// Whether `bytes` fit next.
+pub fn Filling.fits(mut f: Filling, bytes: [u8]) -> bool {
+    let cells = f.cells.len()
+    let before = f.now.clone()
+    let ok = f.take(bytes)
+    f.now = before
+    f.cells.truncate(cells)
+    ok
+}
+
+/// Whether the form is filled in, so that the reply may stop.
+pub fn Filling.complete(f: Filling) -> bool {
+    if f.freed { return true }
+    if f.after.is_some() { return false }
+    for s in f.now { if s.up == TOP && (s.stage == .After || s.stage == .Number && number_ends(f.form.nodes[s.node.to_u64()], s)) { return true } }
+    false
+}
+
+/// Whether it is filled in and nothing more may follow.
+pub fn Filling.over(f: Filling) -> bool {
+    if f.freed || f.after.is_some() { return false }
+    for s in f.now { if s.up != TOP || s.stage != .After { return false } }
+    true
+}
+
+/// Whether nothing but white space has come.
+priv fn Filling.untouched(f: Filling) -> bool { f.now.len() == 1 && f.now[0].stage == .Value && f.now[0].up == TOP }
+
+/// Whether token `id` may come next. `stop`: the tokens that end a reply.
+pub fn Filling.allows(mut f: Filling, t: Tokenizer, stop: Vec<u32>, id: u32) -> bool {
+    if f.freed { return true }
+    if stop.contains(id) { return f.complete() }
+    if f.after.is_some() { return true }
+    if f.instead == .Some(id) { return f.untouched() }
+    if id.to_u64() >= t.pieces.len() || t.pieces[id.to_u64()].len() == 0 || t.is_mark(id) { return false }
+    f.fits(t.pieces[id.to_u64()])
+}
+
+/// Token `id`, which is allowed, has come.
+pub fn Filling.follow(mut f: Filling, t: Tokenizer, id: u32) {
+    if f.freed { return }
+    if f.after is .Some(a) {
+        if a == id { f.after = .None }
+        return
+    }
+    if f.instead == .Some(id) {
+        f.freed = true
+        return
+    }
+    if id.to_u64() < t.pieces.len() { let _ = f.take(t.pieces[id.to_u64()]) }
+}
+
+/// Leaves only the tokens that are allowed a score above minus infinity. False if there are none.
+pub fn Filling.narrow(mut f: Filling, t: Tokenizer, stop: Vec<u32>, mut scores: Vec<f32>) -> bool {
+    if f.freed { return true }
+    let none = std.f32.NEG_INFINITY
+    // Most tokens are ruled out by how they start.
+    let starts: Vec<bool> = []
+    for b in 0..256u32 { starts.push(f.after.is_some() || f.fits([b.to_u8()])) }
+    let any = false
+    for i in 0..scores.len() {
+        let id = i.to_u32()
+        let ok = if i < t.pieces.len() && t.pieces[i].len() > 0 && !starts[t.pieces[i][0].to_u64()] && f.instead != .Some(id) && !stop.contains(id) { false } else { f.allows(t, stop, id) }
+        if ok { any = true } else { scores[i] = none }
+    }
+    any
+}
+
+/// The token to come next, picked from `scores` by `sampler`, or without one the best, among those allowed.
+/// None if nothing is.
+pub fn Filling.pick(mut f: Filling, t: Tokenizer, stop: Vec<u32>, mut scores: Vec<f32>, mut sampler: Option<Sampler>) -> Option<u32> {
+    // What the model wants mostly fits. Going over every token takes longer, so that is only for when it keeps failing.
+    for tries in 0..6u64 {
+        if tries == 5 && !f.narrow(t, stop, mut scores) { return .None }
+        let id = best(scores)
+        if sampler is .Some(s) {
+            let own = s
+            id = own.pick(scores)
+            sampler = .Some(own)
+        }
+        if f.allows(t, stop, id) { return .Some(id) }
+        scores[id.to_u64()] = std.f32.NEG_INFINITY
+    }
+    .None
+}

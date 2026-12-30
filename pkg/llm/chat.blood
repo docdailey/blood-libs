@@ -16,8 +16,9 @@ pub struct Turn {
 @derive(Eq, Show) pub struct Input { pub name: str, pub value: str }
 
 /// How to write out a conversation. `effort`: how hard to think, `low`, `medium` or `xhigh`. `tools`: what the model
-/// can call, each described in JSON, as [[plain_json]] writes it.
-pub struct Script { pub think: bool = false, pub effort: str = "xhigh", pub tools: Vec<str> = [] }
+/// can call, each described in JSON, as [[plain_json]] writes it. `answer`: the reply is to be JSON that follows this
+/// schema, or any object for "".
+pub struct Script { pub think: bool = false, pub effort: str = "xhigh", pub tools: Vec<str> = [], pub answer: Option<str> = .None }
 
 /// What a model's own chat template does that others don't.
 pub struct Style {
@@ -103,6 +104,13 @@ pub fn Style.preface(s: Style, turns: [Turn], how: Script) -> Written {
     if turns.len() > 0 && turns[0].role == "system" && !turns[0].text.trim().is_empty() {
         out.ours(next)
         out.theirs(turns[0].text.trim())
+        next = "\n\n"
+    }
+    if how.answer is .Some(schema) {
+        if schema.is_empty() { out.ours("${next}Answer with one JSON object and nothing else.") } else {
+            out.ours("${next}Answer with JSON that follows this JSON Schema, and nothing else:\n")
+            out.theirs(schema)
+        }
     }
     if !out.text.is_empty() { out.ours("<|im_end|>\n") }
     out

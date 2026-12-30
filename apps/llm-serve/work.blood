@@ -20,6 +20,8 @@ pub linear struct Job {
     pub common: u64
     pub most: u64
     pub how: llm.Sampling
+    /// What the reply is held to, if anything.
+    pub form: Option<llm.Filling>
     pub out: std.sync.Sink<Said>
 }
 
@@ -45,6 +47,9 @@ pub struct Seat {
     priv next: u32 = 0
     /// None: always the best-scoring token.
     priv sampler: Option<llm.Sampler> = .None
+    priv form: Option<llm.Filling> = .None
+    /// The form is filled in, so the reply is over.
+    priv whole: bool = false
 }
 
 /// Whether the prompt isn't in yet, but for its last token: that one goes through like the tokens of a reply.
@@ -142,7 +147,7 @@ priv fn Worker.seat_for(w: Worker, ids: Vec<u32>, common: u64) -> Option<u64> {
 }
 
 /// Gives the request a seat.
-priv fn Worker.admit(mut w: Worker, g: metal.Gpu, seat: u64, ids: Vec<u32>, lasting: u64, common: u64, most: u64, how: llm.Sampling) needs { metal.Driver } fails { llm.Error, metal.Error } {
+priv fn Worker.admit(mut w: Worker, g: metal.Gpu, seat: u64, ids: Vec<u32>, lasting: u64, common: u64, most: u64, how: llm.Sampling, form: Option<llm.Filling>) needs { metal.Driver } fails { llm.Error, metal.Error } {
     let last = ids.len() - 1
     w.engine.choose(seat)
     // The last token always goes through again: its scores are what the reply starts from.
@@ -156,6 +161,7 @@ priv fn Worker.admit(mut w: Worker, g: metal.Gpu, seat: u64, ids: Vec<u32>, last
         next: ids[last],
         limit: std.num.min(if most == 0 { std.u64.MAX } else { most }, w.engine.room - ids.len()),
         sampler: if how.temperature <= 0.0 { .None } else { .Some(llm.Sampler.new(how)) },
+        form: form.clone(),
         ids: ids.clone(),
     }
 }
@@ -220,15 +226,36 @@ priv fn Worker.deliver(mut w: Worker, seat: u64, ahead: Vec<u32>, out: std.sync.
         send.push(t)
         w.seats[seat].made += 1
     }
-    let full = w.seats[seat].made == w.seats[seat].limit
+    let full = w.seats[seat].made == w.seats[seat].limit && !w.seats[seat].whole
     if send.len() > 0 && out.try_send(.Tokens { ids: send }).is_err() { return true }
+    if w.seats[seat].whole { ended = true }
     if ended || full { let _ = out.try_send(.Done { full, reused: w.seats[seat].reused }) }
     ended || full
 }
 
+/// The token after number `at` of turn `t`, for a reply that is held to a form. `best`: the best-scoring one.
+priv fn Worker.formed(mut w: Worker, g: metal.Gpu, tok: llm.Tokenizer, t: llm_metal.Turn, at: u64, best: u32) -> u32 needs { metal.Driver } fails { metal.Error } {
+    let token = best
+    if std.mem.take(mut w.seats[t.talk].form) is .Some(found) {
+        let form = move found
+        // The best one mostly fits, and then the scores can stay where they are.
+        if w.seats[t.talk].sampler.is_some() || !form.allows(tok, w.stop, best) {
+            let scores = w.engine.scores_at(g, t, at)?
+            // Some token always fits; if not, all that can be done is to stop.
+            token = form.pick(tok, w.stop, mut scores, mut w.seats[t.talk].sampler) ?? w.stop[0]
+        }
+        if w.stop.contains(token) { w.seats[t.talk].whole = true } else {
+            form.follow(tok, token)
+            w.seats[t.talk].whole = form.over()
+        }
+        w.seats[t.talk].form = .Some(form)
+    }
+    token
+}
+
 /// One pass for the replies in `group`, no more than fit in one. Places left over go to guesses.
 /// Returns what follows for each.
-priv fn Worker.write(mut w: Worker, g: metal.Gpu, group: Vec<u64>) -> Vec<Vec<u32>> needs { metal.Driver } fails { llm.Error, metal.Error } {
+priv fn Worker.write(mut w: Worker, g: metal.Gpu, tok: llm.Tokenizer, group: Vec<u64>) -> Vec<Vec<u32>> needs { metal.Driver } fails { llm.Error, metal.Error } {
     // A few share a quick pass. For more, a longer one with many more places does better, if guesses can fill them.
     let k = group.len()
     let most = if k > w.engine.together || w.guesses > 0 && 2 * k > w.engine.together { w.engine.crowd } else { w.engine.together }
@@ -251,13 +278,15 @@ priv fn Worker.write(mut w: Worker, g: metal.Gpu, group: Vec<u64>) -> Vec<Vec<u3
         loop {
             let at = ahead.len()
             let token = out[i][at]
-            if w.seats[seat].sampler is .Some(sampler) {
+            if w.seats[seat].form.is_some() {
+                token = w.formed(g, tok, t, at, token)?
+            } else if w.seats[seat].sampler is .Some(sampler) {
                 let own = sampler
                 token = own.pick(w.engine.scores_at(g, t, at)?)
                 w.seats[seat].sampler = .Some(own)
             }
             ahead.push(token)
-            if at == t.guesses.len() || t.guesses[at] != token { break }
+            if w.seats[seat].whole || at == t.guesses.len() || t.guesses[at] != token { break }
         }
         let right = ahead.len() - 1
         w.engine.accept(t, right, ahead[right])
@@ -322,7 +351,7 @@ priv fn line_of(lines: Vec<Line>, seat: u64) -> u64 {
 
 /// Answers jobs until there are no more. A GPU that fails ends it, and everyone waiting hears of that from the end of
 /// their channel.
-pub fn Worker.run(mut w: Worker, g: metal.Gpu, jobs: std.sync.Channel<Job>) needs { metal.Driver } fails { llm.Error, metal.Error } {
+pub fn Worker.run(mut w: Worker, g: metal.Gpu, tok: llm.Tokenizer, jobs: std.sync.Channel<Job>) needs { metal.Driver } fails { llm.Error, metal.Error } {
     let lines = Vec.new_linear<Line>()
     defer std.Vec.drain_with(move lines) { move l => l.hang_up() }
     // The next in line, while there is no place for it.
@@ -342,9 +371,9 @@ pub fn Worker.run(mut w: Worker, g: metal.Gpu, jobs: std.sync.Channel<Job>) need
             }
             let .Some(seat) = w.seat_for(waiting[0].ids, waiting[0].common) else { break }
             if waiting.try_pop() is .Some(job) {
-                let Job { ids, lasting, common, most, how, out } = move job
+                let Job { ids, lasting, common, most, how, form, out } = move job
                 lines.push(Line { seat, out })
-                w.admit(g, seat, ids, lasting, common, most, how)?
+                w.admit(g, seat, ids, lasting, common, most, how, form)?
             }
         }
         let group = w.group()
@@ -363,7 +392,7 @@ pub fn Worker.run(mut w: Worker, g: metal.Gpu, jobs: std.sync.Channel<Job>) need
             }
             if fits.len() > 0 {
                 w.passes += 1
-                let ahead = w.write(g, fits)?
+                let ahead = w.write(g, tok, fits)?
                 for i in 0..fits.len() { if w.deliver(fits[i], ahead[i], lines[line_of(lines, fits[i])].out) { w.done(fits[i], mut lines) } }
             }
             owed = std.u64.saturating_sub(owed, std.perf.now_ns() - from)

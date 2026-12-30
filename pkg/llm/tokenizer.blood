@@ -169,6 +169,12 @@ pub fn Tokenizer.is_special(t: Tokenizer, id: u32) -> bool {
     false
 }
 
+/// Whether `id` is one of the vocabulary's own marks, special or not.
+pub fn Tokenizer.is_mark(t: Tokenizer, id: u32) -> bool {
+    for m in t.marks { if m.id == id { return true } }
+    false
+}
+
 priv fn fold(c: u32) -> u32 {
     if c >= 'A' && c <= 'Z' { return c + 32 }
     // The long s counts as an s.
