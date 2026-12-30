@@ -12,9 +12,9 @@ Accuracy and bounds are checked in 64 bits on the processor, so rounding can cos
 ## Install
 
 ```sh
-blood pkg add github:docdailey/blood-libs@v0.5.0 --path pkg/milp --name milp --caps Scheduler
-blood pkg add github:docdailey/blood-libs@v0.5.0 --path pkg/cuda --name cuda --allow-ffi
-blood pkg add github:docdailey/blood-libs@v0.5.0 --path pkg/milp-cuda --name milp_cuda --caps Scheduler --allow-ffi
+blood pkg add github:docdailey/blood-libs@v0.6.0 --path pkg/milp --name milp --caps Scheduler
+blood pkg add github:docdailey/blood-libs@v0.6.0 --path pkg/cuda --name cuda --allow-ffi
+blood pkg add github:docdailey/blood-libs@v0.6.0 --path pkg/milp-cuda --name milp_cuda --caps Scheduler --allow-ffi
 ```
 
 Then, in `main`:
