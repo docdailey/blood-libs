@@ -38,7 +38,7 @@ blood pkg add github:docdailey/blood-libs@v0.5.0 --path pkg/routing --name routi
 
 ## Work on this repository
 
-It pins Blood 0.0.25.
+It pins Blood 0.0.28.
 
 ```sh
 blood check

@@ -34,7 +34,7 @@ It exits with 0 if solved, 3 if the time or steps ran out first, 1 if the file c
 
 ## Build it
 
-You need [Blood](https://blood-lang.org/) 0.0.25, `clang` and `lld`. From the top of this repository:
+You need [Blood](https://blood-lang.org/) 0.0.28, `clang` and `lld`. From the top of this repository:
 
 ```sh
 blood build lp_solve.main --release -o lp-solve

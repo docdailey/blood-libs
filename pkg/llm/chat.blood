@@ -86,8 +86,7 @@ pub fn Written.theirs(mut w: Written, text: str) {
 /// What comes before the first question: how hard to think, the tools, and the system message. Empty without any.
 pub fn Style.preface(s: Style, turns: [Turn], how: Script) -> Written {
     let out = Written {}
-    let start = "<|im_start|>system\n"
-    let next = start.clone()
+    let next = "<|im_start|>system\n"
     if s.efforts && how.think && (how.effort == "xhigh" || how.effort == "low") {
         out.ours("$next${if how.effort == "low" { EASY } else { HARD }}")
         next = "\n\n"

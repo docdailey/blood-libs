@@ -101,7 +101,7 @@ test "anything allowed leads to JSON" (seed: u64) {
             assert text.len() < 20_000
         }
         let c = std.json.Cursor.new(text.view_of())
-        assert std.text.from_utf8(text.clone())?.len() > 0
+        assert std.text.from_utf8(text)?.len() > 0
         let _ = c.raw()?
         c.skip_value()?
         assert c.at_end()
