@@ -1,4 +1,4 @@
-/// The one task that owns the GPU: it answers requests in the order they came.
+/// The one task that owns the GPU. It writes several replies side by side, and reads new prompts in between.
 namespace llm_serve
 
 /// One thing a request hears back.
@@ -21,17 +21,52 @@ pub linear struct Job {
     pub out: std.sync.Sink<Said>
 }
 
-/// The model, and the tokens that are in it.
+/// Where the answers for the conversation in a seat go.
+priv linear struct Line { seat: u64, out: std.sync.Sink<Said> }
+
+/// A place for one conversation in the engine. It keeps its tokens after a reply, in case the conversation goes on.
+pub struct Seat {
+    /// The tokens in the model.
+    priv held: Vec<u32> = []
+    /// When it last had a request, or 0.
+    priv used: u64 = 0
+    /// Whether it has one now. The rest is about that.
+    priv busy: bool = false
+    priv ids: Vec<u32> = []
+    priv lasting: u64 = 0
+    priv reused: u64 = 0
+    /// Tokens of the reply so far, and how many there may be.
+    priv made: u64 = 0
+    priv limit: u64 = 0
+    /// The token to go through the model next.
+    priv next: u32 = 0
+    /// None: always the best-scoring token.
+    priv sampler: Option<llm.Sampler> = .None
+}
+
+/// Whether the prompt isn't in yet, but for its last token: that one goes through like the tokens of a reply.
+priv fn Seat.reading(s: Seat) -> bool { s.busy && s.held.len() + 1 < s.ids.len() }
+priv fn Seat.writing(s: Seat) -> bool { s.busy && s.held.len() + 1 >= s.ids.len() }
+
+/// The model and the conversations in it.
 pub struct Worker {
     pub engine: llm_metal.Engine
     pub stop: Vec<u32>
     /// How many tokens the draft head may guess at a time; 0 without one.
     pub guesses: u64
-    pub held: Vec<u32>
+    pub seats: Vec<Seat>
+    /// Counts requests, passes and lots.
+    priv clock: u64 = 0
+    priv passes: u64 = 0
+    priv lots: u64 = 0
 }
 
-/// Tokens read before looking whether anyone still waits for the answer.
-priv const STRETCH: u64 = 1024
+/// Tokens read before others get a pass.
+priv const STRETCH: u64 = 128
+/// Memory comes in pieces for this many tokens.
+priv const PAGE: u64 = 1024
+/// While some read and some write, how much of the time goes to writing, in percent of the time spent reading.
+priv const WRITING: u64 = 60
 
 /// How many tokens two texts have in common at the start.
 pub fn shared(a: [u32], b: [u32]) -> u64 {
@@ -40,75 +75,262 @@ pub fn shared(a: [u32], b: [u32]) -> u64 {
     n
 }
 
-priv fn Worker.read(mut w: Worker, g: metal.Gpu, ids: Vec<u32>, to: u64, out: std.sync.Sink<Said>) -> bool needs { metal.Driver } fails { llm.Error, metal.Error } {
-    while w.held.len() < to {
-        // An empty piece finds out whether the other side has gone.
-        if out.try_send(.Tokens { ids: [] }).is_err() { return false }
-        let from = w.held.len()
-        let end = std.num.min(from + STRETCH, to)
-        w.engine.read(g, ids[from..end])?
-        for t in ids[from..end] { w.held.push(t) }
+/// Frees memory for `n` more tokens if need be, by forgetting conversations that nobody waits for, oldest first.
+priv fn Worker.make_room(mut w: Worker, n: u64) -> bool fails { llm.Error } {
+    while w.engine.free() < n {
+        let oldest: Option<u64> = .None
+        for i in 0..w.seats.len() {
+            if w.seats[i].busy || w.seats[i].held.len() == 0 { continue }
+            if oldest is .Some(o) && w.seats[o].used <= w.seats[i].used { continue }
+            oldest = .Some(i)
+        }
+        let .Some(o) = oldest else { return false }
+        w.engine.choose(o)
+        w.engine.rewind(0)?
+        w.seats[o].held.clear()
     }
     true
 }
 
-/// Writes the answer to one request into `out`, until it ends or nobody listens any more.
-pub fn Worker.answer(mut w: Worker, g: metal.Gpu, ids: Vec<u32>, lasting: u64, most: u64, how: llm.Sampling, out: std.sync.Sink<Said>) needs { metal.Driver } fails { llm.Error, metal.Error } {
-    let last = ids.len() - 1
-    // The last token always goes through again: its scores are what the reply starts from.
-    let reused = w.engine.back_to(g, std.num.min(shared(w.held.view_of(), ids.view_of()), last))?
-    w.held.truncate(reused)
-    if lasting > reused && lasting <= last {
-        if !w.read(g, ids, lasting, out)? { return }
-        w.engine.mark(g)?
-    }
-    if !w.read(g, ids, last, out)? { return }
-    w.engine.push(g, ids[last], true)?
-    w.held.push(ids[last])
+/// Gives the conversation in `seat` memory for `n` more tokens, if there is any.
+priv fn Worker.grow(mut w: Worker, seat: u64, n: u64) -> bool fails { llm.Error } {
+    w.engine.choose(seat)
+    let has = w.engine.held()
+    let needs = std.num.min(w.seats[seat].held.len() + n, w.engine.room)
+    if needs <= has { return true }
+    if !w.make_room((needs - has + PAGE - 1) / PAGE * PAGE)? { return false }
+    w.engine.choose(seat)
+    w.engine.reserve(n)?
+    true
+}
 
-    // Guesses can only stand in for the best-scoring token, not for one drawn at random.
-    let greedy = how.temperature <= 0.0
-    let sampler = llm.Sampler.new(how)
-    let ahead: Vec<u32> = [if greedy { w.engine.best(g)? } else { sampler.pick(w.engine.scores(g)?) }]
-    let made: u64 = 0
-    let limit = std.num.min(if most == 0 { std.u64.MAX } else { most }, w.engine.room - ids.len())
-    loop {
-        let ended = false
-        let send: Vec<u32> = []
-        for t in ahead {
-            if made == limit || w.stop.contains(t) {
-                ended = true
-                break
-            }
-            send.push(t)
-            made += 1
+/// The seat for a request with these tokens: one that already holds much of it, or the one that has gone unused the
+/// longest. None if all are taken, or if there wouldn't be memory for every prompt still to be read.
+priv fn Worker.seat_for(w: Worker, ids: Vec<u32>) -> Option<u64> {
+    let place: Option<u64> = .None
+    let best: u64 = 0
+    // Memory that is free or could be, and what the prompts will take of it.
+    let could = w.engine.free()
+    let needs = ids.len() / PAGE + 1
+    for i in 0..w.seats.len() {
+        let s = w.seats[i]
+        let pages = (s.held.len() + PAGE - 1) / PAGE
+        if s.busy {
+            if s.reading() { needs += s.ids.len() / PAGE + 1 - std.num.min(pages, s.ids.len() / PAGE + 1) }
+            continue
         }
-        let full = made == limit
-        if send.len() > 0 && out.try_send(.Tokens { ids: send }).is_err() { return }
-        if ended || full {
-            let _ = out.try_send(.Done { full, reused })
-            return
-        }
-        let next = ahead[ahead.len() - 1]
-        if greedy && w.guesses > 0 {
-            ahead = w.engine.advance(g, next, w.guesses)?
-            w.held.push(next)
-            for t in ahead[0..ahead.len() - 1] { w.held.push(t) }
-        } else {
-            w.engine.push(g, next, true)?
-            w.held.push(next)
-            ahead = [if greedy { w.engine.best(g)? } else { sampler.pick(w.engine.scores(g)?) }]
-        }
+        could += pages * PAGE
+        let same = shared(s.held.view_of(), ids.view_of())
+        // Something short in common, like a greeting, isn't worth another conversation's place.
+        let worth = if 2 * same >= s.held.len() { same } else { 0 }
+        if place is .Some(p) && (worth < best || worth == best && w.seats[p].used <= s.used) { continue }
+        place = .Some(i)
+        best = worth
+    }
+    if needs * PAGE > could { .None } else { place }
+}
+
+/// Gives the request a seat.
+priv fn Worker.admit(mut w: Worker, g: metal.Gpu, seat: u64, ids: Vec<u32>, lasting: u64, most: u64, how: llm.Sampling) needs { metal.Driver } fails { llm.Error, metal.Error } {
+    let last = ids.len() - 1
+    w.engine.choose(seat)
+    // The last token always goes through again: its scores are what the reply starts from.
+    let reused = w.engine.back_to(g, std.num.min(shared(w.seats[seat].held.view_of(), ids.view_of()), last))?
+    w.clock += 1
+    let held = w.seats[seat].held.slice(0, reused)
+    w.seats[seat] = Seat {
+        held, used: w.clock, busy: true, reused, lasting,
+        next: ids[last],
+        limit: std.num.min(if most == 0 { std.u64.MAX } else { most }, w.engine.room - ids.len()),
+        sampler: if how.temperature <= 0.0 { .None } else { .Some(llm.Sampler.new(how)) },
+        ids: ids.clone(),
     }
 }
 
-/// Answers jobs until there are no more. A GPU that fails ends it, after telling the one who was waiting.
+/// Reads a stretch of the prompt in `seat`. False: there is no memory for it yet.
+priv fn Worker.read(mut w: Worker, g: metal.Gpu, seat: u64) -> bool needs { metal.Driver } fails { llm.Error, metal.Error } {
+    let from = w.seats[seat].held.len()
+    let last = w.seats[seat].ids.len() - 1
+    let lasting = w.seats[seat].lasting
+    let to = std.num.min(from + STRETCH, if from < lasting && lasting < last { lasting } else { last })
+    if !w.grow(seat, to - from)? { return false }
+    let tokens = w.seats[seat].ids.slice(from, to)
+    w.engine.read(g, tokens.view_of())?
+    w.engine.expect(seat, w.seats[seat].ids[to])
+    for t in tokens { w.seats[seat].held.push(t) }
+    if to == lasting { w.engine.mark(g)? }
+    true
+}
+
+/// Sends `ahead`, the reply's next tokens, as far as it goes. True if that is its end, or nobody listens any more.
+priv fn Worker.deliver(mut w: Worker, seat: u64, ahead: Vec<u32>, out: std.sync.Sink<Said>) -> bool {
+    let ended = false
+    let send: Vec<u32> = []
+    for t in ahead {
+        if w.seats[seat].made == w.seats[seat].limit || w.stop.contains(t) {
+            ended = true
+            break
+        }
+        send.push(t)
+        w.seats[seat].made += 1
+    }
+    let full = w.seats[seat].made == w.seats[seat].limit
+    if send.len() > 0 && out.try_send(.Tokens { ids: send }).is_err() { return true }
+    if ended || full { let _ = out.try_send(.Done { full, reused: w.seats[seat].reused }) }
+    ended || full
+}
+
+/// One pass for the replies in `group`, no more than fit in one. Places left over go to guesses.
+/// Returns what follows for each.
+priv fn Worker.write(mut w: Worker, g: metal.Gpu, group: Vec<u64>) -> Vec<Vec<u32>> needs { metal.Driver } fails { llm.Error, metal.Error } {
+    // A few share a quick pass. For more, a longer one with many more places does better, if guesses can fill them.
+    let k = group.len()
+    let most = if k > w.engine.together || w.guesses > 0 && 2 * k > w.engine.together { w.engine.crowd } else { w.engine.together }
+    let turns: Vec<llm_metal.Turn> = []
+    for i in 0..group.len() {
+        let places = most / k + (if i < most % k { 1 } else { 0 })
+        let s = w.seats[group[i]]
+        turns.push(llm_metal.Turn { talk: group[i], next: s.next, most: std.num.min(std.num.min(places - 1, w.guesses), s.limit - s.made) })
+    }
+    if w.guesses > 0 {
+        let guesses = w.engine.guess_all(g, turns)?
+        for i in 0..turns.len() { turns[i].guesses = guesses[i].clone() }
+    }
+    let out = w.engine.offer(g, turns)?
+    for i in 0..turns.len() {
+        let t = turns[i]
+        let seat = t.talk
+        // A guess stands if it is the token that would have been picked anyway.
+        let ahead: Vec<u32> = []
+        loop {
+            let at = ahead.len()
+            let token = out[i][at]
+            if w.seats[seat].sampler is .Some(sampler) {
+                let own = sampler
+                token = own.pick(w.engine.scores_at(g, t, at)?)
+                w.seats[seat].sampler = .Some(own)
+            }
+            ahead.push(token)
+            if at == t.guesses.len() || t.guesses[at] != token { break }
+        }
+        let right = ahead.len() - 1
+        w.engine.accept(t, right, ahead[right])
+        w.seats[seat].held.push(t.next)
+        for j in 0..right { w.seats[seat].held.push(ahead[j]) }
+        w.seats[seat].next = ahead[right]
+        out[i] = ahead
+    }
+    out
+}
+
+/// Whose turn it is to have some of their prompt read: whoever has the least left, so that short questions don't
+/// wait for long ones, but now and then whoever came first.
+priv fn Worker.reader(w: Worker) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..w.seats.len() {
+        let s = w.seats[i]
+        if !s.reading() { continue }
+        if found is .Some(f) {
+            let o = w.seats[f]
+            let sooner = if w.lots % 4 == 3 { s.used < o.used } else { s.ids.len() - s.held.len() < o.ids.len() - o.held.len() }
+            if !sooner { continue }
+        }
+        found = .Some(i)
+    }
+    found
+}
+
+/// The replies for the next pass. With more than fit, they take turns.
+priv fn Worker.group(w: Worker) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..w.seats.len() { if w.seats[i].writing() { all.push(i) } }
+    let out: Vec<u64> = []
+    for i in 0..std.num.min(all.len(), w.engine.crowd) { out.push(all[(w.passes + i) % all.len()]) }
+    out
+}
+
+/// Sends the conversation in `seat` home.
+priv fn Worker.done(mut w: Worker, seat: u64, mut lines: Vec<Line>) {
+    w.seats[seat].busy = false
+    for i in 0..lines.len() {
+        if lines[i].seat != seat { continue }
+        if lines.try_remove(i) is .Some(line) { line.hang_up() }
+        return
+    }
+}
+priv fn Line.hang_up(move l: Line) {
+    let Line { out, .. } = move l
+    std.sync.Sink.release(move out)
+}
+priv fn turn_away(move job: Job) {
+    let Job { out, .. } = move job
+    std.sync.Sink.release(move out)
+}
+
+/// Which line belongs to `seat`.
+priv fn line_of(lines: Vec<Line>, seat: u64) -> u64 {
+    let i: u64 = 0
+    while i < lines.len() && lines[i].seat != seat { i += 1 }
+    i
+}
+
+/// Answers jobs until there are no more. A GPU that fails ends it, and everyone waiting hears of that from the end of
+/// their channel.
 pub fn Worker.run(mut w: Worker, g: metal.Gpu, jobs: std.sync.Channel<Job>) needs { metal.Driver } fails { llm.Error, metal.Error } {
+    let lines = Vec.new_linear<Line>()
+    defer std.Vec.drain_with(move lines) { move l => l.hang_up() }
+    // The next in line, while there is no place for it.
+    let waiting = Vec.new_linear<Job>()
+    defer std.Vec.drain_with(move waiting) { move j => turn_away(move j) }
+    // Time that writing has coming, after some reading.
+    let owed: u64 = 0
     loop {
-        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        let Job { ids, lasting, most, how, out } = move job
-        defer std.sync.Sink.release(move out)
-        errdefer { let _ = out.try_send(.Failed { why: "the model stopped working" }) }
-        w.answer(g, ids, lasting, most, how, out)?
+        while lines.len() < w.seats.len() {
+            if waiting.len() == 0 {
+                if lines.len() == 0 { waiting.push(try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }) } else {
+                    match jobs.try_recv() {
+                        .Ok(job) => waiting.push(move job),
+                        .Err(_) => break,
+                    }
+                }
+            }
+            let .Some(seat) = w.seat_for(waiting[0].ids) else { break }
+            if waiting.try_pop() is .Some(job) {
+                let Job { ids, lasting, most, how, out } = move job
+                lines.push(Line { seat, out })
+                w.admit(g, seat, ids, lasting, most, how)?
+            }
+        }
+        let group = w.group()
+        let reader = w.reader()
+        let from = std.perf.now_ns()
+        if group.len() > 0 && (owed > 0 || reader.is_none()) {
+            // Whoever can't have memory for another pass has reached the end.
+            let fits: Vec<u64> = []
+            for seat in group {
+                if w.grow(seat, w.engine.together)? {
+                    fits.push(seat)
+                    continue
+                }
+                let _ = lines[line_of(lines, seat)].out.try_send(.Done { full: true, reused: w.seats[seat].reused })
+                w.done(seat, mut lines)
+            }
+            if fits.len() > 0 {
+                w.passes += 1
+                let ahead = w.write(g, fits)?
+                for i in 0..fits.len() { if w.deliver(fits[i], ahead[i], lines[line_of(lines, fits[i])].out) { w.done(fits[i], mut lines) } }
+            }
+            owed = std.u64.saturating_sub(owed, std.perf.now_ns() - from)
+            continue
+        }
+        let .Some(seat) = reader else { continue }
+        // An empty piece finds out whether the other side has gone.
+        if lines[line_of(lines, seat)].out.try_send(.Tokens { ids: [] }).is_err() {
+            w.done(seat, mut lines)
+            continue
+        }
+        w.lots += 1
+        let read = w.read(g, seat)?
+        owed = if group.len() == 0 { 0 } else if read { (std.perf.now_ns() - from) * WRITING / 100 } else { 1 }
     }
 }

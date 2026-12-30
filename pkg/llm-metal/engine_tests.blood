@@ -384,7 +384,7 @@ fn matches(small: llm.Kind, shifted: bool) needs { metal.Driver, std.sys.Fs, std
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
     let e = llm_metal.Engine.open(g, dir.path(), 12)?
-    assert e.settings.layers == LAYERS && e.room == 12 && e.filled == 0
+    assert e.settings.layers == LAYERS && e.room == 12 && e.filled() == 0
     let toy = Toy.new(false)
     // Twelve tokens, checked after every one; some go in without scores being asked for.
     for at in 0..12u64 {
@@ -394,7 +394,7 @@ fn matches(small: llm.Kind, shifted: bool) needs { metal.Driver, std.sys.Fs, std
         e.push(g, token.to_u32(), ask)?
         if ask { assert apart(e.scores(g)?, want) < 0.0005 && e.best(g)? == llm.best(e.scores(g)?) }
     }
-    assert e.filled == 12
+    assert e.filled() == 12
     // No room for a thirteenth, and no token 80.
     let full = try { e.push(g, 1, true)?; false } catch { llm.Error.TooLong { most } => most == 12, _ => ? }
     assert full
@@ -403,7 +403,7 @@ fn matches(small: llm.Kind, shifted: bool) needs { metal.Driver, std.sys.Fs, std
     assert unknown
     // Back to the first five, then on with other tokens.
     e.rewind(5)?
-    assert e.filled == 5
+    assert e.filled() == 5
     for at in 5..9u64 {
         let token = (at * 13 + 40) % VOCAB
         let want = toy.answer(token, at)
@@ -411,9 +411,9 @@ fn matches(small: llm.Kind, shifted: bool) needs { metal.Driver, std.sys.Fs, std
         assert apart(e.scores(g)?, want) < 0.0005 && e.best(g)? == llm.best(e.scores(g)?)
     }
     let times = e.timings(g, 11, 1, 1)?
-    assert times.len() > 8 && e.filled == 0
+    assert times.len() > 8 && e.filled() == 0
     let (gpu, clock) = e.pace(g, 4, 2)?
-    assert gpu > 0 && clock > 0 && e.filled == 0
+    assert gpu > 0 && clock > 0 && e.filled() == 0
     e.close(g)
 }
 
@@ -445,7 +445,7 @@ fn hybrid_matches(small: llm.Kind, odd: bool) needs { metal.Driver, std.sys.Fs, 
             assert apart(e.scores(g)?, want) < 0.0005 && e.best(g)? == llm.best(e.scores(g)?)
         }
         let stuck = try { e.rewind(5)?; false } catch { llm.Error.Blended { kept } => kept == 5, _ => ? }
-        assert stuck && e.filled == 12
+        assert stuck && e.filled() == 12
         e.rewind(0)?
     }
     e.close(g)
@@ -485,7 +485,7 @@ fn long_text(hybrid: bool, small: llm.Kind) needs { metal.Driver, std.sys.Fs, st
     for cut in [259u64, 40, 12, 170] {
         e.rewind(0)?
         e.read(g, text[0..cut])?
-        assert e.filled == cut
+        assert e.filled() == cut
         for at in cut..cut + 3 {
             e.push(g, text[at], true)?
             assert apart(e.scores(g)?, want[at]) < 0.01
@@ -527,17 +527,17 @@ fn returns(hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails {
     e.mark(g)?
     // A point just after a check of guesses, whose tokens haven't settled yet.
     let after = e.verify(g, text[60], text[61..64])?
-    let checked = e.filled
+    let checked = e.filled()
     assert checked > 60 && after.len() == checked - 60
     e.back_to(g, 61)?
-    assert e.filled == 61
+    assert e.filled() == 61
     e.mark(g)?
     e.read(g, text[61..150])?
     e.mark(g)?
     e.read(g, text[150..199])?
     for (keep, reached) in [(170u64, 150u64), (149, 61), (60, 60), (199, 60)] {
         let at = e.back_to(g, keep)?
-        assert at == (if hybrid { reached } else { std.num.min(keep, e.filled) })
+        assert at == (if hybrid { reached } else { std.num.min(keep, e.filled()) })
         // Something else in between, then back again.
         if at < 199 {
             let other: Vec<u32> = [text[3], text[1], text[4], text[1], text[5]]
@@ -576,7 +576,7 @@ fn returns(hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails {
         e.mark(g)?
         e.read(g, text[90..95])?
         if start_over { e.rewind(0)? } else { assert e.back_to(g, 70)? == (if hybrid { 60 } else { 70 }) }
-        let from = e.filled
+        let from = e.filled()
         // The same tokens as before, but other ones in the places the forgotten points were at.
         let other = text.slice(100 - from, 200 - 2 * from)
         e.read(g, other.view_of())?
@@ -657,9 +657,9 @@ fn same_text(seed: u64, hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.
     assert e.together == together
     for round in 0..2u64 {
         e.read(g, text[0..start - 1])?
-        assert e.filled == start - 1
-        while e.filled < long {
-            let at = e.filled
+        assert e.filled() == start - 1
+        while e.filled() < long {
+            let at = e.filled()
             // Now and then a plain token in between.
             if dice.below(5) == 0 {
                 e.push(g, text[at], true)?
@@ -672,7 +672,7 @@ fn same_text(seed: u64, hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.
             for i in 0..n { guesses.push(if i < right { text[at + 1 + i] } else { dice.below(VOCAB).to_u32() }) }
             let got = e.verify(g, text[at], guesses.view_of())?
             assert got.len() > right && got == text.slice(at + 1, at + 1 + got.len())
-            assert e.filled == at + got.len()
+            assert e.filled() == at + got.len()
             // Some of what was kept can be given back.
             if got.len() > 2 && dice.below(3) == 0 { e.rewind(at + 1 + dice.below(got.len() - 1))? }
         }
@@ -713,7 +713,7 @@ fn drafts(hybrid: bool, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.s
     let done: u64 = 0
     for at in 0..6u64 { let _ = toy.answer(start[at].to_u64(), at) }
     for round in 0..6u64 {
-        let at = e.filled
+        let at = e.filled()
         let guesses = e.guess(g, next, 3)?
         assert guesses.len() == 3
         // The head pairs each position with the token after it; the last pair makes the first guess.
@@ -735,12 +735,12 @@ fn drafts(hybrid: bool, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.s
         }
         if round == 2 {
             e.push(g, next, true)?
-            next = top(toy.answer(next.to_u64(), e.filled - 1)).to_u32()
+            next = top(toy.answer(next.to_u64(), e.filled() - 1)).to_u32()
             assert e.best(g)? == next
         }
     }
     let more = e.advance(g, next, 2)?
-    assert more.len() >= 1 && more[0].to_u64() == top(toy.answer(next.to_u64(), e.filled - more.len()))
+    assert more.len() >= 1 && more[0].to_u64() == top(toy.answer(next.to_u64(), e.filled() - more.len()))
     e.close(g)
 }
 
@@ -749,4 +749,144 @@ test "a draft head makes the guesses worked out by hand" {
         drafts(true, .BF16)?
         drafts(false, .F16)?
     }
+}
+
+/// What one round of a conversation came to: the head's guesses, and the tokens that did follow.
+struct Round { guesses: Vec<u32>, got: Vec<u32> }
+
+/// Several conversations take turns at random, sharing passes, each with a text, guesses and steps back of its own.
+/// Each must go exactly as it does with an engine to itself.
+fn side_by_side(seed: u64, hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("llm-metal")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let head = std.r#test.TempDir.with_prefix("llm-metal-head")?
+    defer std.r#test.TempDir.close_quiet(move head)
+    if hybrid { write_hybrid(dir.path(), .BF16, false)? } else { write_model(dir.path(), .BF16, false, "qwen3")? }
+    write_head(head.path(), .BF16, hybrid)?
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let dice = Dice { at: seed * 7919 + 17 }
+    let rounds: u64 = 8
+    // One guess each fits in a small pass more often than not; three make a crowd.
+    let most = 1 + dice.below(3)
+    let count: u64 = 6
+    // The first two cross from one page into another.
+    let texts: Vec<Vec<u32>> = []
+    for n in [1500u64, 1020, 40, 9, 70, 3] {
+        let text: Vec<u32> = []
+        for _ in 0..n + dice.below(6) { text.push(dice.below(VOCAB).to_u32()) }
+        texts.push(text)
+    }
+    let alone = llm_metal.Engine.open_with(g, dir.path(), 1600, llm_metal.Options { together: 8, draft: head.path().clone() })?
+    alone.worth = 0.0
+    let want: Vec<Vec<Round>> = []
+    for text in texts {
+        let mine: Vec<Round> = []
+        alone.rewind(0)?
+        let last = text.len() - 1
+        alone.read(g, text[0..last])?
+        alone.mark(g)?
+        for again in [false, true] {
+            if again { assert alone.back_to(g, last)? == last }
+            let next = text[last]
+            for r in 0..rounds {
+                let guesses = alone.guess(g, next, most)?
+                // Every other time a guess that is right, so that some are.
+                if r % 2 == 1 {
+                    let at = alone.filled()
+                    guesses = []
+                    for i in 0..most {
+                        guesses.push(alone.verify(g, next, guesses.view_of())?[i])
+                        alone.rewind(at)?
+                    }
+                    if most > 1 && r % 4 == 1 { guesses[1] = (guesses[1] + 1) % VOCAB.to_u32() }
+                }
+                let got = alone.verify(g, next, guesses.view_of())?
+                next = got[got.len() - 1]
+                mine.push(Round { guesses, got })
+            }
+        }
+        want.push(mine)
+    }
+    alone.close(g)
+
+    let e = llm_metal.Engine.open_with(g, dir.path(), 1600, llm_metal.Options { together: 8, draft: head.path().clone(), talks: count, pool: 8 * 1024 })?
+    e.worth = 0.0
+    let round: Vec<u64> = Vec.filled(count, 0)
+    let next: Vec<u32> = Vec.filled(count, 0u32)
+    let left = count * 2 * rounds
+    let seen: u64 = 0
+    let odd: u64 = 0
+    while left > 0 {
+        let turns: Vec<llm_metal.Turn> = []
+        for t in 0..count {
+            if dice.below(3) == 0 || round[t] == 2 * rounds { continue }
+            let last = texts[t].len() - 1
+            e.choose(t)
+            let filled = e.filled()
+            if filled < last {
+                let to = std.num.min(filled + 1 + dice.below(400), last)
+                e.read(g, texts[t][filled..to])?
+                e.expect(t, texts[t][to])
+                if to == last { e.mark(g)? }
+                continue
+            }
+            if round[t] == 0 || round[t] == rounds {
+                if round[t] == rounds { assert e.back_to(g, last)? == last }
+                next[t] = texts[t][last]
+            }
+            turns.push(llm_metal.Turn { talk: t, next: next[t], most })
+        }
+        if turns.len() == 0 { continue }
+        let guesses = e.guess_all(g, turns)?
+        for i in 0..turns.len() {
+            let t = turns[i].talk
+            // None if something else was read since its last pass; then only the text can be compared.
+            if guesses[i].len() > 0 && round[t] % 2 == 0 {
+                seen += 1
+                if guesses[i] != want[t][round[t]].guesses { odd += 1 }
+            }
+            turns[i].guesses = want[t][round[t]].guesses.clone()
+        }
+        let best = e.offer(g, turns)?
+        for i in 0..turns.len() {
+            let t = turns[i].talk
+            let got = want[t][round[t]].got
+            // A crowd rounds a little differently, so two tokens that score the same may change places.
+            for j in 0..got.len() {
+                if best[i][j] == got[j] { continue }
+                let scores = e.scores_at(g, turns[i], j)?
+                assert scores[best[i][j].to_u64()] - scores[got[j].to_u64()] < 0.003f32
+            }
+            next[t] = got[got.len() - 1]
+            e.accept(turns[i], got.len() - 1, next[t])
+            round[t] += 1
+            left -= 1
+        }
+    }
+    // Such a change is rare, also for guesses.
+    assert seen > 5 && odd * 5 <= seen
+    // The points others went back to are no use to this one.
+    e.choose(4)
+    assert e.back_to(g, 50)? == (if hybrid { 0 } else { 50 })
+    // Pages come back when conversations are forgotten, and there are no more than there are.
+    for t in 0..count {
+        e.choose(t)
+        e.rewind(0)?
+    }
+    assert e.free() == 8 * 1024
+    for t in 0..count {
+        e.choose(t)
+        let full = try { e.read(g, texts[0][0..1500])?; false } catch { llm.Error.TooLong { .. } => true, _ => ? }
+        assert full == (t >= 4)
+    }
+    e.close(g)
+}
+
+test "conversations side by side go as they do alone" (seed: u64) {
+    provide { metal.Driver, std.sys.Host } { side_by_side(seed, false)? }
+}
+
+test "conversations side by side with running layers go as they do alone" (seed: u64) {
+    provide { metal.Driver, std.sys.Host } { side_by_side(seed, true)? }
 }

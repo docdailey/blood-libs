@@ -128,7 +128,7 @@ priv fn check(dir: str, cases: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, met
         }
         let want = numbers(exact.field("greedy")?)?
         let same = follows(mut e, g, want)?
-        pushes += e.filled
+        pushes += e.filled()
         // The same text again, read in lots.
         e.rewind(0)?
         e.read(g, ids[0..ids.len() - 1])?
@@ -137,7 +137,7 @@ priv fn check(dir: str, cases: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, met
         let moved = 0.0
         for i in 0..scores.len() { moved = std.num.max(moved, (read[i] - scores[i]).abs().to_f64()) }
         let same_read = follows(mut e, g, want)?
-        pushes += e.filled
+        pushes += e.filled()
         let ok = other_choice == 0 && same == want.len() && same_read == want.len()
         if !ok { bad += 1 }
         say("case $n: ${ids.len()} tokens in, best next token the same after ${ids.len() - other_choice} of them, top-5 scores differ by $furthest at most$whole; then the same ${same} of ${want.len()} tokens out. Read in lots: scores after the last move by $moved at most, then the same ${same_read} of ${want.len()}${if ok { "" } else { "  <-- DIFFERS" }}\n")?

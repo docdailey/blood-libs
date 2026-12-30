@@ -1,11 +1,11 @@
 /// Serves a language model over HTTP, in the form of OpenAI's chat completions, to programs on this machine.
 namespace llm_serve
 
-priv const USAGE: str = "usage: llm-serve MODEL [--port N] [--room N] [--draft HEAD] [--guesses N] [--name NAME]"
+priv const USAGE: str = "usage: llm-serve MODEL [--port N] [--room N] [--draft HEAD] [--guesses N] [--talks N] [--memory N] [--name NAME]"
 /// How many connections are looked after at a time. More wait their turn.
 priv const CLERKS: u64 = 64
 
-priv struct Setup { dir: str, port: u16 = 8080, room: u64 = 32_768, draft: str = "", guesses: u64 = 0, name: str = "" }
+priv struct Setup { dir: str, port: u16 = 8080, room: u64 = 32_768, draft: str = "", guesses: u64 = 0, talks: u64 = 8, memory: u64 = 0, name: str = "" }
 
 priv fn setup(args: Vec<str>) -> Option<Setup> {
     if args.len() == 0 || args.len() % 2 == 0 || args[0].starts_with("--") { return .None }
@@ -18,6 +18,8 @@ priv fn setup(args: Vec<str>) -> Option<Setup> {
             "--port" => { if n == 0 || n > 65_535 { return .None }; s.port = n.to_u16() },
             "--room" => { if n < 2 || n == std.u64.MAX { return .None }; s.room = n },
             "--guesses" => { if n > 7 { return .None }; s.guesses = n },
+            "--talks" => { if n == 0 || n > 64 { return .None }; s.talks = n },
+            "--memory" => { if n == 0 || n == std.u64.MAX { return .None }; s.memory = n },
             "--draft" => s.draft = value.clone(),
             "--name" => s.name = value.clone(),
             _ => return .None,
@@ -53,14 +55,15 @@ priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.
     let tok = llm.Tokenizer.from_json(std.sys.Fs.read(std.path.join(s.dir, "tokenizer.json"))?)?
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
-    let e = llm_metal.Engine.open_with(g, s.dir, s.room, llm_metal.Options { draft: s.draft.clone() })?
+    let e = llm_metal.Engine.open_with(g, s.dir, s.room, llm_metal.Options { draft: s.draft.clone(), talks: s.talks, pool: std.num.max(s.memory, s.room) })?
     let stop: Vec<u32> = e.settings.stop.clone()
     for name in ["<|im_end|>", "<|endoftext|>"] { if tok.mark(name) is .Some(id) && !stop.contains(id) { stop.push(id) } }
     let shop = Shop { name: s.name.clone(), family: e.settings.family.clone(), room: s.room, thought: tok.mark("</think>"), tok }
     // Bringing the weights in takes a while the first time, so do it before anyone waits.
     e.push(g, stop[0], true)?
     e.rewind(0)?
-    let w = Worker { engine: e, stop, guesses: if s.draft.is_empty() { 0 } else if s.guesses > 0 { s.guesses } else if g.info().tensors { 5 } else { 3 }, held: [] }
+    let w = Worker { engine: e, stop, guesses: if s.draft.is_empty() { 0 } else if s.guesses > 0 { s.guesses } else if g.info().tensors { 5 } else { 3 }, seats: [] }
+    for _ in 0..s.talks { w.seats.push(Seat {}) }
     let listener = http.listen(s.port)?
     defer { std.sys.Net.close(move listener) catch { std.sys.IoError { .. } => () } }
     std.sys.Stdio.eprintln("${s.name} is ready after ${ms(std.perf.now_ns() - from)} ms: http://localhost:${s.port}/v1")

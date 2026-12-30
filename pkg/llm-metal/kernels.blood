@@ -15,17 +15,33 @@ priv const SHARED: str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-// Places in `state`: how many tokens go in, the position of the first, how many positions the running memories
-// hold, how many they should hold afterwards, which row of a buffer to start from, then a number for every token:
-// the token, the best one to follow it, and how likely that one is.
+// Several conversations can go through together. `state` says how many tokens go in and how many conversations they
+// belong to, then for every token: the token, its position, which conversation it is in, and which row of a buffer
+// to start from; and after the pass the best token to follow it, and how likely that one is.
 #define COUNT 0
-#define AT 1
-#define SETTLED 2
-#define SETTLE 3
-#define PICK 12
+#define PARTS 1
 #define TOKENS 64
-#define BEST 16
-#define SURE 32
+#define PLACE 192
+#define PART 320
+#define PICKS 448
+// For each conversation: which running memory is its own, how many positions that holds and should hold afterwards,
+// the position of its first token, how many go in, and the row of the first.
+#define PARTS_AT 576
+#define SLOT 0
+#define SETTLED 1
+#define SETTLE 2
+#define AT 3
+#define TAKES 4
+#define FIRST 5
+// What comes out, for up to 32 tokens.
+#define BEST 832
+#define SURE 864
+// And where its keys and values are: a page for every PAGE positions.
+#define PAGES 896
+#define PAGE 1024u
+#define MOST_PAGES 256u
+inline uint about(const device uint *state, uint part, uint what) { return state[PARTS_AT + part * 8u + what]; }
+inline ulong spot(const device uint *state, uint part, uint at) { return ulong(state[PAGES + part * MOST_PAGES + at / PAGE]) * PAGE + at % PAGE; }
 
 #if SMALL == 0
 typedef ushort small_t;
@@ -40,12 +56,13 @@ inline float sm(const device small_t *p, ulong i) { return p[i]; }
 #endif
 
 struct Attend { uint width; uint slot; uint room; float scale; uint heads; uint gated; };
-struct Linear { uint cols; uint rows; uint group; uint step; uint add; uint ring; uint last; };
-// Where token `t`'s row of the result goes: with `step`, that many numbers further on for each position (a slot in
-// the cache), starting over every `ring` positions if that is set.
+struct Linear { uint cols; uint rows; uint group; uint step; uint add; uint ring; };
+// Where token `t`'s row of the result goes: with `step`, that many numbers further on for each position, in the
+// conversation's pages, or with `ring` in its running memory's own rows, which start over every `ring` positions.
 inline ulong slot(constant Linear &d, const device uint *state, uint t) {
-  const uint at = state[AT] + t;
-  return d.step == 0u ? ulong(t) * d.rows : ulong(d.ring != 0u ? at % d.ring : at) * d.step;
+  if (d.step == 0u) return ulong(t) * d.rows;
+  const uint at = state[PLACE + t], part = state[PART + t];
+  return (d.ring != 0u ? ulong(about(state, part, SLOT) * d.ring + at % d.ring) : spot(state, part, at)) * d.step;
 }
 "#
 
@@ -71,14 +88,14 @@ EMBED(embed8, 8)
 struct Norm { uint n; float floor; uint step; uint pick; };
 // y = x * weight / sqrt(mean(x * x) + floor). One threadgroup of many threads for each token, with a few numbers
 // each: its SIMD groups leave their sums in `part`, and every one of them then adds those up. Rows of y are `step`
-// numbers apart; with `pick`, `state` says which row of x is the first.
+// numbers apart; with `pick`, `state` says which row of x is whose.
 kernel void norm(device const float *x_ [[buffer(0)]], device const small_t *weight [[buffer(1)]], device float *y_ [[buffer(2)]], device const uint *state [[buffer(3)]],
                  constant Norm &d [[buffer(29)]], uint3 tg [[threadgroup_position_in_grid]], ushort me [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
                  ushort group [[simdgroup_index_in_threadgroup]], ushort groups [[simdgroups_per_threadgroup]], uint3 size [[threads_per_threadgroup]]) {
   threadgroup float part[32];
   if (tg.y >= state[COUNT]) return;
   const uint n = d.n, threads = size.x;
-  const device float *x = x_ + (tg.y + (d.pick != 0u ? state[PICK] : 0u)) * n;
+  const device float *x = x_ + (d.pick != 0u ? state[PICKS + tg.y] : tg.y) * n;
   device float *y = y_ + tg.y * d.step;
   float sum = 0.0f;
   const device packed_float4 *x4 = (const device packed_float4 *)x;
@@ -92,15 +109,14 @@ kernel void norm(device const float *x_ [[buffer(0)]], device const small_t *wei
 }
 
 // y = W x, for packed W, one token to a row of threadgroups. A SIMD group owns ROWS rows; each thread takes 16
-// columns of every 512, so together they read each row front to back. With `add`, `plus` is added. With `last`,
-// only the last token goes through, and its result comes first.
+// columns of every 512, so together they read each row front to back. With `add`, `plus` is added.
 #define LINEAR(NAME, DOT, BITS) \
 kernel void NAME(device const uint *w [[buffer(0)]], device const small_t *sc [[buffer(1)]], device const small_t *of [[buffer(2)]], \
                  device const float *x [[buffer(3)]], device float *y [[buffer(4)]], device const float *plus [[buffer(5)]], device const uint *state [[buffer(6)]], \
                  constant Linear &d [[buffer(29)]], uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) { \
   if (tg.y >= state[COUNT]) return; \
   const uint per = 32u / BITS, wpr = d.cols / per, gpr = d.cols / d.group; const ulong r0 = ulong(tg.x) * ROWS; \
-  const device float *v = x + ulong(d.last != 0u ? state[COUNT] - 1u : tg.y) * d.cols; \
+  const device float *v = x + ulong(tg.y) * d.cols; \
   float acc[ROWS]; for (int r = 0; r < ROWS; r++) acc[r] = 0.0f; \
   for (uint b = 0u; b < d.cols; b += 512u) { \
     const uint c = b + uint(lane) * 16u; \
@@ -167,8 +183,8 @@ kernel void turn(device const float *x [[buffer(0)]], device const small_t *weig
   float sum = 0.0f;
   for (uint i = lane; i < d.width; i += 32u) sum += v[i] * v[i];
   const float by = rsqrt(simd_sum(sum) / float(d.width) + d.floor);
-  const float at = float(state[AT] + tg.y);
-  device float *out = y + (d.step != 0u ? ulong(state[AT] + tg.y) * d.step : ulong(tg.y) * d.heads * d.width) + tg.x * d.width;
+  const float at = float(state[PLACE + tg.y]);
+  device float *out = y + (d.step != 0u ? spot(state, state[PART + tg.y], state[PLACE + tg.y]) * d.step : ulong(tg.y) * d.heads * d.width) + tg.x * d.width;
   for (uint i = lane; i < d.width; i += 32u) {
     const float a = v[i] * by * sm(weight, i);
     if (i >= d.turned) { out[i] = a; continue; }
@@ -190,12 +206,12 @@ inline uint most_chunks(constant Attend &d) { return (d.room + 255u) / 256u; }
 // use one set of keys, for one token, and each thread a quarter of one key. A position's keys take `slot` numbers.
 kernel void scores(device const packed_float4 *q [[buffer(0)]], device const packed_float4 *keys [[buffer(1)]], device float *w [[buffer(2)]], device const uint *state [[buffer(3)]],
                    constant Attend &d [[buffer(29)]], uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
-  const uint n = state[AT] + tg.z + 1u, t = tg.x * 8u + lane / 4u, quarter = lane % 4u, span = d.width / 16u;
+  const uint n = state[PLACE + tg.z] + 1u, t = tg.x * 8u + lane / 4u, quarter = lane % 4u, span = d.width / 16u;
   float s[SHARE];
   for (int h = 0; h < SHARE; h++) s[h] = 0.0f;
   if (t < n) {
     const device packed_float4 *a = q + ((tg.z * d.heads + tg.y * SHARE) * d.width) / 4u + quarter * span;
-    const device packed_float4 *b = keys + (ulong(t) * d.slot + tg.y * d.width) / 4u + quarter * span;
+    const device packed_float4 *b = keys + (spot(state, state[PART + tg.z], t) * d.slot + tg.y * d.width) / 4u + quarter * span;
     for (uint i = 0u; i < span; i++) {
       const float4 key = float4(b[i]);
       for (int h = 0; h < SHARE; h++) s[h] += dot(float4(a[uint(h) * (d.width / 4u) + i]), key);
@@ -215,7 +231,10 @@ kernel void scores(device const packed_float4 *q [[buffer(0)]], device const pac
 kernel void mix(device const float *w [[buffer(0)]], device const packed_float4 *vals [[buffer(1)]], device packed_float4 *part [[buffer(2)]], device packed_float2 *tops [[buffer(3)]],
                 device const uint *state [[buffer(4)]], constant Attend &d [[buffer(29)]], uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
   const uint token = tg.y / (d.heads / SHARE), set = tg.y % (d.heads / SHARE);
-  const uint n = min(state[AT] + token + 1u, (tg.z + 1u) * CHUNK), first = tg.z * CHUNK + lane;
+  const uint n = min(state[PLACE + token] + 1u, (tg.z + 1u) * CHUNK), first = tg.z * CHUNK + lane;
+  if (tg.z * CHUNK >= n) return;
+  // A chunk is always within one page.
+  const device packed_float4 *here = vals + (spot(state, state[PART + token], tg.z * CHUNK) * d.slot) / 4u;
   const device float *wh = w + ulong(tg.y) * d.room * SHARE;
   const ulong from = (set * d.width) / 4u + tg.x * QUADS;
   float top[SHARE], sum[SHARE]; float4 acc[SHARE][QUADS];
@@ -224,7 +243,7 @@ kernel void mix(device const float *w [[buffer(0)]], device const packed_float4 
   for (int h = 0; h < SHARE; h++) top[h] = simd_max(top[h]);
   for (uint t = first; t < n; t += 32u) {
     float4 v[QUADS];
-    for (int k = 0; k < QUADS; k++) v[k] = float4(vals[ulong(t) * (d.slot / 4u) + from + k]);
+    for (int k = 0; k < QUADS; k++) v[k] = float4(here[ulong(t - tg.z * CHUNK) * (d.slot / 4u) + from + k]);
     for (int h = 0; h < SHARE; h++) {
       const float e = exp(wh[ulong(t) * SHARE + h] - top[h]);
       sum[h] += e;
@@ -245,7 +264,7 @@ kernel void gather(device const packed_float4 *part [[buffer(0)]], device const 
                    device const uint *state [[buffer(4)]], constant Attend &d [[buffer(29)]], uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
   const uint token = tg.y / d.heads;
   if (token >= state[COUNT]) return;
-  const uint chunks = (state[AT] + token) / CHUNK + 1u, quads = d.width / 4u;
+  const uint chunks = state[PLACE + token] / CHUNK + 1u, quads = d.width / 4u;
   const ulong base = ulong(token * most_chunks(d)) * d.heads + tg.y % d.heads;
   float top = -INFINITY;
   for (uint c = lane; c < chunks; c += 32u) top = max(top, tops[base + ulong(c) * d.heads][0]);
@@ -266,15 +285,16 @@ kernel void gather(device const packed_float4 *part [[buffer(0)]], device const 
 }
 
 struct Run { uint width; uint keys; uint heads; uint reach; float floor; uint lot; };
-// A layer keeps rows for its last RING positions. With `lot`, more tokens than that go in, and their rows are in
-// buffers of their own that start with the first of them.
-inline uint row_of(constant Run &d, const device uint *state, uint p) { return d.lot != 0u ? p - state[AT] : p % RING; }
+// A running memory keeps rows for its last RING positions. With `lot`, more tokens than that go in, all of one
+// conversation, and their rows are in buffers of their own that start with the first of them.
+inline uint kept_row(const device uint *state, uint part, uint p) { return about(state, part, SLOT) * RING + p % RING; }
+inline uint row_of(constant Run &d, const device uint *state, uint part, uint p) { return d.lot != 0u ? p - about(state, 0u, AT) : kept_row(state, part, p); }
 // The last `reach` positions blended, each number by its own weights, then through silu. A SIMD group makes one
 // block of `width` numbers for one token: queries come first, then keys, both brought to a fixed length, then values.
 kernel void recent(device const float *past [[buffer(0)]], device const small_t *weight [[buffer(1)]], device float *y [[buffer(2)]], device const uint *state [[buffer(3)]], device const float *fresh [[buffer(4)]],
                    constant Run &d [[buffer(29)]], uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
   if (tg.y >= state[COUNT]) return;
-  const uint at = state[AT] + tg.y, all = (2u * d.keys + d.heads) * d.width;
+  const uint at = state[PLACE + tg.y], part = state[PART + tg.y], all = (2u * d.keys + d.heads) * d.width;
   float v[8]; float sum = 0.0f;
   int k = 0;
   for (uint i = lane; i < d.width; i += 32u, k++) {
@@ -284,7 +304,7 @@ kernel void recent(device const float *past [[buffer(0)]], device const small_t 
       const uint age = d.reach - 1u - j;
       if (at < age) continue;
       const uint p = at - age;
-      s += sm(weight, c * d.reach + j) * (d.lot != 0u && p >= state[AT] ? fresh[(p - state[AT]) * all + c] : past[(p % RING) * all + c]);
+      s += sm(weight, c * d.reach + j) * (d.lot != 0u && p >= about(state, 0u, AT) ? fresh[(p - about(state, 0u, AT)) * all + c] : past[kept_row(state, part, p) * all + c]);
     }
     v[k] = s / (1.0f + exp(-s));
     sum += v[k] * v[k];
@@ -295,7 +315,7 @@ kernel void recent(device const float *past [[buffer(0)]], device const small_t 
     if (tg.x < d.keys) by *= rsqrt(float(d.width));
   }
   k = 0;
-  for (uint i = lane; i < d.width; i += 32u, k++) y[row_of(d, state, at) * all + tg.x * d.width + i] = v[k] * by;
+  for (uint i = lane; i < d.width; i += 32u, k++) y[row_of(d, state, part, at) * all + tg.x * d.width + i] = v[k] * by;
 }
 
 kernel void copy(device const uint *from [[buffer(0)]], device uint *to [[buffer(1)]], uint i [[thread_position_in_grid]]) { to[i] = from[i]; }
@@ -305,11 +325,11 @@ kernel void hold(device const float *fresh [[buffer(0)]], device float *past [[b
   const uint all = (2u * d.keys + d.heads) * d.width;
   if (at.y >= state[COUNT]) return;
   const uint t = state[COUNT] - 1u - at.y;
-  past[((state[AT] + t) % RING) * all + at.x] = fresh[t * all + at.x];
+  past[kept_row(state, 0u, about(state, 0u, AT) + t) * all + at.x] = fresh[t * all + at.x];
 }
 
 // The running memory: for each position every head's memory fades, takes in what its key was missing, and answers
-// its query. A SIMD group has 8 rows of one head's memory. The memory in the buffer holds the first SETTLED
+// its query. A SIMD group has 8 rows of one head's memory, for one conversation. The memory in the buffer holds the first SETTLED
 // positions. The ones after that are taken in again from what the layer was told, so tokens that turned out wrong
 // need no undoing; the buffer is brought up to SETTLE positions on the way.
 kernel void recall(device const float *told [[buffer(0)]], device float *memory [[buffer(1)]], device const float *fade [[buffer(2)]], device const float *take [[buffer(3)]],
@@ -317,14 +337,16 @@ kernel void recall(device const float *told [[buffer(0)]], device float *memory 
                    constant Run &d [[buffer(29)]], uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
   typedef float2x4 rows_t; // one number for each of 8 rows
   const uint head = tg.y, from = head / (d.heads / d.keys), row = head * d.width + tg.x * 8u, all = (2u * d.keys + d.heads) * d.width;
-  const uint at = state[AT], end = at + state[COUNT], settle = state[SETTLE];
-  device float *kept = memory + ulong(row) * d.width;
+  const uint part = tg.z;
+  if (part >= state[PARTS]) return;
+  const uint at = about(state, part, AT), end = at + about(state, part, TAKES), settled = about(state, part, SETTLED), settle = about(state, part, SETTLE);
+  device float *kept = memory + (ulong(about(state, part, SLOT)) * d.heads * d.width + row) * d.width;
   const float speed = exp(sm(rate, head)), start = sm(lean, head);
   rows_t m[8];
   int n = 0;
-  for (uint i = lane; i < d.width; i += 32u, n++) for (uint r = 0u; r < 8u; r++) m[n][r / 4u][r % 4u] = state[SETTLED] == 0u ? 0.0f : kept[r * d.width + i];
-  for (uint p = state[SETTLED]; p < end; p++) {
-    const uint now = row_of(d, state, p);
+  for (uint i = lane; i < d.width; i += 32u, n++) for (uint r = 0u; r < 8u; r++) m[n][r / 4u][r % 4u] = settled == 0u ? 0.0f : kept[r * d.width + i];
+  for (uint p = settled; p < end; p++) {
+    const uint now = row_of(d, state, part, p);
     const device float *x = told + now * all, *q = x + from * d.width, *k = x + (d.keys + from) * d.width;
     const device packed_float4 *v = (const device packed_float4 *)(x + 2u * d.keys * d.width + row);
     const float a = fade[now * d.heads + head] + start;
@@ -340,7 +362,7 @@ kernel void recall(device const float *told [[buffer(0)]], device float *memory 
     for (uint i = lane; i < d.width; i += 32u, n++) { const float ki = k[i], qi = q[i]; m[n][0] += ki * missing0; m[n][1] += ki * missing1; out0 += m[n][0] * qi; out1 += m[n][1] * qi; }
     if (p >= at) {
       out0 = simd_sum(out0); out1 = simd_sum(out1);
-      device packed_float4 *to = (device packed_float4 *)(y + (p - at) * d.heads * d.width + row);
+      device packed_float4 *to = (device packed_float4 *)(y + (about(state, part, FIRST) + p - at) * d.heads * d.width + row);
       if (lane == 0) { to[0] = out0; to[1] = out1; }
     }
     if (p + 1u == settle) { n = 0; for (uint i = lane; i < d.width; i += 32u, n++) for (uint r = 0u; r < 8u; r++) kept[r * d.width + i] = m[n][r / 4u][r % 4u]; }
@@ -540,7 +562,7 @@ LOT(lot4, uint4b_format, 4)
 LOT(lot8, uint8_t, 8)
 
 // Attention for a lot: how well 32 tokens' queries match each key so far, and the values mixed by softmax of that,
-// for one head and one chunk of LOT_CHUNK positions. The four SIMD groups each match a quarter of 128 positions at a
+// for one head and one chunk of LOT_CHUNK positions, which is a page. The four SIMD groups each match a quarter of 128 positions at a
 // time, then each mix a quarter of the values' numbers. As in `mix`, sums are left undivided, relative to the best
 // match, for `gather_lot` to put together. when a better match turns up, what was summed before shrinks to suit.
 #define LOT_CHUNK 1024u
@@ -550,11 +572,13 @@ kernel void attend(device float *q [[buffer(0)]], device float *keys [[buffer(1)
                    device const uint *state [[buffer(5)]], constant Attend &d [[buffer(29)]], uint3 tg [[threadgroup_position_in_grid]], ushort crew [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup float share[32 * 128];
   threadgroup float some[4][32], top[32], total[32], shrink[32];
-  const uint first = tg.x * 32u, head = tg.y, count = state[COUNT], from = tg.z * LOT_CHUNK, end = min(state[AT] + count, from + LOT_CHUNK);
+  const uint first = tg.x * 32u, head = tg.y, count = state[COUNT], at = about(state, 0u, AT), from = tg.z * LOT_CHUNK, end = min(at + count, from + LOT_CHUNK);
   if (first >= count) return;
   if (crew == 0) { top[lane] = -INFINITY; total[lane] = 0.0f; }
   const ulong set = (head / SHARE) * HEAD;
-  const uint reach = state[AT] + first + lane; // the last position this thread's token may look at
+  const uint reach = at + first + lane; // the last position this thread's token may look at
+
+  const ulong page = spot(state, 0u, from) * d.slot + set;
 
   constexpr auto matching = matmul2d_descriptor(32, 32, HEAD, false, true, false, matmul2d_descriptor::mode::multiply);
   matmul2d<matching, execution_simdgroup> match;
@@ -571,7 +595,7 @@ kernel void attend(device float *q [[buffer(0)]], device float *keys [[buffer(1)
   const bool mixes = crew * SLICE < HEAD;
 
   for (uint k = from; k < end; k += 128u) {
-    asked_t K(keys + ulong(k + crew * 32u) * d.slot + set, extents<int, HEAD, 32>(), array<int, 2>{1, int(d.slot)});
+    asked_t K(keys + page + ulong(k - from + crew * 32u) * d.slot, extents<int, HEAD, 32>(), array<int, 2>{1, int(d.slot)});
     match.run(Q, K, s);
     UNROLL for (ushort i = 0; i < s.get_capacity(); i++) if (s.is_valid_element(i)) { const auto at = s.get_multidimensional_index(i); share[at[1] * 128 + crew * 32 + at[0]] = s[i] * d.scale; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -598,7 +622,7 @@ kernel void attend(device float *q [[buffer(0)]], device float *keys [[buffer(1)
     if (mixes) {
       UNROLL for (ushort i = 0; i < sum.get_capacity(); i++) if (sum.is_valid_element(i)) sum[i] *= shrink[sum.get_multidimensional_index(i)[1]];
       share_t W(share, extents<int, 128, 32>(), array<int, 2>{1, 128});
-      value_t V(vals + ulong(k) * d.slot + set + crew * SLICE, extents<int, SLICE, 128>(), array<int, 2>{1, int(d.slot)});
+      value_t V(vals + page + ulong(k - from) * d.slot + crew * SLICE, extents<int, SLICE, 128>(), array<int, 2>{1, int(d.slot)});
       mixer.run(W, V, sum);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -615,7 +639,7 @@ kernel void attend(device float *q [[buffer(0)]], device float *keys [[buffer(1)
 kernel void gather_lot(device const packed_float4 *part [[buffer(0)]], device const packed_float2 *tops [[buffer(1)]], device const packed_float4 *q [[buffer(2)]], device packed_float4 *y [[buffer(3)]],
                        device const uint *state [[buffer(4)]], constant Attend &d [[buffer(29)]], uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
   if (tg.y >= state[COUNT]) return;
-  const uint chunks = (state[AT] + tg.y) / LOT_CHUNK + 1u, quads = HEAD / 4u;
+  const uint chunks = state[PLACE + tg.y] / LOT_CHUNK + 1u, quads = HEAD / 4u;
   const ulong base = ulong(tg.y * lot_chunks(d)) * d.heads + tg.x, to = tg.y * d.heads + tg.x;
   float top = -INFINITY;
   for (uint c = 0; c < chunks; c++) top = max(top, tops[base + ulong(c) * d.heads][0]);

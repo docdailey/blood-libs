@@ -25,8 +25,10 @@ provide { metal.Driver } {
 - `Engine.read(g, tokens)` puts a text through, 128 tokens at a time while more are left than one of those smaller lots holds.
 - `Engine.advance(g, next, most)` puts `next` through together with up to `most` guesses from the draft head, and returns the tokens that follow. They are always the ones that taking the best token each time would give: guesses only save time.
 - `Engine.verify(g, next, guesses)` does the same with guesses from anywhere.
+- `Options { talks: N, pool: TOKENS }` holds N conversations side by side, which share memory for that many tokens. `Engine.choose(talk)` picks the one that the calls above are about.
+- `Engine.verify_all(g, turns)` takes several conversations further in one pass, and `Engine.guess_all(g, turns)` guesses for them. A pass holds 32 tokens, 8 at most of one conversation. On an M5 Max 32 take 62 ms, where 8 take 38 and one takes 30. `offer` and `accept` are the two halves of `verify_all`, for picking tokens some other way than by the best score.
 - `Engine.rewind(keep)` forgets the tokens after the first `keep`, so a shared start is not worked out twice. A model with running layers can only go back to nothing, or among the tokens the last `verify` kept.
-- `Engine.mark(g)` remembers the present point, and `Engine.back_to(g, keep)` returns to the last point it can reach with at most `keep` tokens in. A model with running layers needs marks for that, each a copy of its running memories (about 280 MB for the 27B); the last 4 are kept.
+- `Engine.mark(g)` remembers the present point, and `Engine.back_to(g, keep)` returns to the last point it can reach with at most `keep` tokens in. A model with running layers needs marks for that, each a copy of its running memories (about 280 MB for the 27B); the last 4 are kept, and one more for every conversation after the first.
 - `Engine.pace(g, at, rounds)` is how long a token takes with `at` tokens before it, and `Engine.timings` splits that by kind of pass.
 
 [`llm-run`](../../apps/llm-run) is a small program on top of this, and [`llm-serve`](../../apps/llm-serve) a server.

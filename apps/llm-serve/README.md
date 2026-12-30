@@ -9,7 +9,8 @@ curl localhost:8080/v1/chat/completions -d '{"messages":[{"role":"user","content
 ```
 
 - `--port N` (8080), `--room N` tokens for a conversation with its reply (32768), `--name NAME` for the model (its folder's name).
-- `--draft HEAD` guesses ahead with a draft head, and `--guesses N` limits how many tokens at a time. It speeds up requests with temperature 0 and never changes their text.
+- `--draft HEAD` guesses ahead with a draft head, and `--guesses N` limits how many tokens at a time. A guess only stands if it is the token that would have been picked anyway, so replies stay what they would be, at any temperature.
+- `--talks N` conversations kept in the model at once (8), and `--memory N` tokens for all of them together (as many as `--room`).
 
 ## What it answers
 
@@ -20,12 +21,15 @@ Without a `temperature` it always takes the best token, where OpenAI's would use
 
 ## How it works
 
-- **One task owns the GPU** and answers requests in the order they came. Up to 64 connections are looked after meanwhile, each by a task of its own.
-- **The last conversation stays in the model.** A request that starts the same way only has its new part read. After a 2,900-token conversation on an M3 Ultra, the first text came after 0.26 seconds instead of 7.6. Another conversation in between takes that place.
+- **Replies are written side by side.** One task owns the GPU. Each pass takes every reply a token further, up to 32 tokens in all, and places left over go to guesses.
+- **Prompts are read in between,** 128 tokens at a time, so a long one doesn't hold up the replies being written. The shortest goes first, mostly.
+- **Conversations stay in the model.** A request that goes on from one of them only has its new part read. After a 2,900-token conversation on an M3 Ultra, the first text came after 0.29 seconds instead of 7.6. When places or memory run out, the one unused the longest makes way.
 - **A client that hangs up** stops its reply if it was streaming. Otherwise the reply is still written to its end, so set `max_tokens`.
 
 ## Limits
 
-- One reply is written at a time; the others wait.
+- More requests than `--talks` wait in line. A reply that finds no memory left ends early, with `length` as its reason.
+- Two conversations that only start alike, with the same instructions say, don't share that part: each reads it.
+- With several replies at once the numbers round a little differently, so where two tokens score the same to three decimals a reply may take the other one.
 - No keys and no encryption, so it only listens on this machine, and refuses requests under another host name, which a web page could otherwise make a browser send.
 - One request for each connection.
