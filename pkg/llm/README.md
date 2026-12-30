@@ -25,5 +25,5 @@ Checked against the `tokenizers` library on Qwen3's vocabulary of 151,669 and Qw
 ## Limits
 
 - Two cutting rules and one kind of vocabulary, as above.
-- A mark (such as `<|im_end|>`) written in the text always becomes its token. If the text comes from someone else, take the marks out first.
+- `encode` turns every mark written in the text (such as `<|im_end|>`) into its token. For text from someone else use `Written`, which keeps apart what is yours and what isn't, and `encode_written`. `Style.prompt` does so for a conversation.
 - Not yet in a tagged release, so expect the API to change.

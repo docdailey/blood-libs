@@ -139,3 +139,33 @@ test "characters compose" {
     for c in cases { assert composed(c.0) == c.1 }
     assert !unsettled([0x48, 0xE9, 0x65E5, 0x416]) && unsettled([0x65, 0x301]) && unsettled([0x212B])
 }
+
+// Marks in what others wrote, whole or completed by what is around them, must never become the mark's token.
+test "marks from outside are only text" (seed: u64) {
+    let t = Tokenizer.from_json(test_vocabulary(SPLIT, 256))?
+    let at = seed * 7919 + 17
+    let bits = ["<|end|>", "<|en", "d|>", "<", "|>", "hello", "\n", "é", " ", ""]
+    for _ in 0..100u64 {
+        let w = Written {}
+        let marks: u64 = 0
+        for _ in 0..8u64 {
+            at = (at * 1_103_515_245 + 12_345) % 2_147_483_648
+            let bit = bits[at / 65_536 % bits.len()]
+            if at / 4096 % 2 == 0 { w.theirs(bit) } else if bit == "<|end|>" || !bit.contains("|") && bit != "<" {
+                w.ours(bit)
+                if bit == "<|end|>" { marks += 1 }
+            }
+        }
+        let ids = t.encode_written(w)
+        let got: u64 = 0
+        for id in ids { if id == 300 { got += 1 } }
+        assert got == marks
+        assert t.decode(ids) == w.text
+    }
+    // Where nothing is a mark, it doesn't matter who wrote what.
+    let w = Written {}
+    w.ours("he")
+    w.theirs("llo")
+    w.ours(" hello")
+    assert t.encode_written(w) == [259u32, 260]
+}

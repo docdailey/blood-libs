@@ -10,6 +10,7 @@ curl localhost:8080/v1/chat/completions -d '{"messages":[{"role":"user","content
 
 - `--port N` (8080), `--room N` tokens for a conversation with its reply (32768), `--name NAME` for the model (its folder's name).
 - `--draft HEAD` guesses ahead with a draft head, and `--guesses N` limits how many tokens at a time. A guess only stands if it is the token that would have been picked anyway, so replies stay what they would be, at any temperature.
+- `--also HOST` also answers requests that name this host, for when something on this machine passes them on from elsewhere. Give it once for each name or address. The server itself still only listens on this machine.
 - `--talks N` conversations kept in the model at once (8), and `--memory N` tokens for all of them together (as many as `--room`).
 
 ## What it answers
@@ -40,7 +41,7 @@ A request can offer `tools` of type `function`. Calls come back as `tool_calls`,
 
 - More requests than `--talks` wait in line. A reply that finds no memory left ends early, with `length` as its reason.
 - Conversations only share the tools and the system message, from 128 tokens on, and only while one that has them is still in the model.
-- Marks such as `<|im_end|>` inside a message or a tool's result count as marks. Take them out of text you don't trust, or it can pass itself off as another message.
+- A mark such as `<|im_end|>` inside a message, a tool's description or a tool's result is only text, and a reply can quote a tool call without making it. That makes forged messages work less often, not never: with Qwen 3.8 27B, 10 of 15 forged questions in a tool's result were still followed (15 of 15 when the marks counted), and so were all 15 that asked without any marks. Treat a reply that has read text you don't trust as untrusted too, and check what a call would do before you let it.
 - With several replies at once the numbers round a little differently, so where two tokens score the same to three decimals a reply may take the other one.
 - No keys and no encryption, so it only listens on this machine, and refuses requests under another host name, which a web page could otherwise make a browser send.
 - One request for each connection.

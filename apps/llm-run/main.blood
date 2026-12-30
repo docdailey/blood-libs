@@ -284,7 +284,12 @@ priv fn run(a: Ask) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fail
     let turns: Vec<llm.Turn> = [llm.Turn { role: "user", text: a.prompt.clone() }]
     let template = std.path.join(a.dir, "chat_template.jinja")
     let style = llm.Style.of(e.settings.family, if std.sys.Fs.exists(template)? { std.sys.Fs.read_text(template) catch { std.Malformed { .. } => "", _ => ? } } else { "" })
-    let ids = tok.encode(if a.raw { a.prompt.clone() } else { "${style.prompt(turns, llm.Script { think: a.think })}${style.opening(a.think)}" })
+    let asked = llm.Written.new()
+    if a.raw { asked.ours(a.prompt) } else {
+        asked = style.prompt(turns, llm.Script { think: a.think })
+        asked.ours(style.opening(a.think))
+    }
+    let ids = tok.encode_written(asked)
     if ids.len() == 0 { return 2 }
     let stop: Vec<u32> = e.settings.stop.clone()
     for name in ["<|im_end|>", "<|endoftext|>"] { if tok.mark(name) is .Some(id) && !stop.contains(id) { stop.push(id) } }

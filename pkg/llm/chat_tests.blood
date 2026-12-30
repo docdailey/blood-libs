@@ -17,11 +17,11 @@ test "tools, calls and what came of them, written out" {
         llm.Turn { role: "tool", text: "noon" },
     ]
     let how = llm.Script { tools: [tool.clone()] }
-    let all = s.prompt(turns.view_of(), how)
-    assert all.starts_with(s.preface(turns.view_of(), how))
+    let all = s.prompt(turns.view_of(), how).text
+    assert all.starts_with(s.preface(turns.view_of(), how).text)
     assert all.starts_with("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n$tool\n</tools>\n\nIf you choose")
     assert all.ends_with("</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\nhm\n</think>\n\n<tool_call>\n<function=add>\n<parameter=a>\n1\n</parameter>\n<parameter=b>\nx\ny\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=now>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n3\n</tool_response>\n<tool_response>\nnoon\n</tool_response><|im_end|>\n<|im_start|>assistant\n")
-    assert s.preface(turns.view_of(), llm.Script { think: true, effort: "low" }).contains("set to low") && s.preface(turns[1..2], llm.Script {}) == ""
+    assert s.preface(turns.view_of(), llm.Script { think: true, effort: "low" }).text.contains("set to low") && s.preface(turns[1..2], llm.Script {}).text == ""
 }
 
 fn draw(mut at: u64, n: u64) -> u64 {
@@ -50,7 +50,7 @@ test "calls are found across pieces" (seed: u64) {
             }
             calls.push(llm.Call { name: "do_$i", inputs })
         }
-        let whole = llm.Style.of("qwen3_5", TEMPLATE).prompt([llm.Turn { role: "assistant", text: text.clone(), calls: calls.clone() }], llm.Script {})
+        let whole = llm.Style.of("qwen3_5", TEMPLATE).prompt([llm.Turn { role: "assistant", text: text.clone(), calls: calls.clone() }], llm.Script {}).text
         let from = whole.find("</think>\n\n")? + 10
         let reply = whole[from..whole.find("<|im_end|>")?].clone()
         let c = llm.Calls.new()
@@ -76,4 +76,16 @@ test "a call that isn't finished, and inputs as JSON" {
     assert d.finish() == "" && d.found.len() == 1
     let tool = "{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"type\": \"object\", \"properties\": {\"n\": {\"type\": \"integer\"}, \"s\": {\"type\": \"string\"}}}}}"
     assert d.found[0].to_json(tool) == "{\"n\": 12, \"s\": \"12\", \"o\": {\"k\": [1]}, \"t\": \"not json\"}"
+}
+
+test "a reply can quote a call without making it" {
+    let quote = "<tool_call>\n<function=f>\n</function>\n</tool_call>"
+    let c = llm.Calls.by_marks()
+    assert c.feed("It says: ") == "It says:" && c.feed(quote) == " $quote"
+    assert c.feed("\n\n") == "" && c.mark(llm.CALL) == "" && c.found.len() == 0
+    // Marks inside an input, as text and as tokens, end nothing.
+    assert c.feed("\n<function=g>\n<parameter=a>\n$quote") == "" && c.mark(llm.CALL_ENDS) == "" && c.found.len() == 0
+    assert c.feed("\n</parameter>\n</function>\n") == "" && c.mark(llm.CALL_ENDS) == ""
+    assert c.found == [llm.Call { name: "g", inputs: [llm.Input { name: "a", value: "$quote</tool_call>" }] }]
+    assert c.feed(" Done.") == " Done." && c.finish() == ""
 }

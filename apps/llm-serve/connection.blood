@@ -4,6 +4,8 @@ namespace llm_serve
 /// What every connection needs to know.
 pub struct Shop {
     pub name: str
+    /// Other hosts than this machine that requests may name, for when something passes them on.
+    pub also: Vec<str>
     pub style: llm.Style
     pub room: u64
     pub tok: llm.Tokenizer
@@ -31,9 +33,10 @@ impl http.Handler for Inbox {
 priv const PATIENCE: i64 = 30
 
 /// Whether a request names this machine as its host. A web page elsewhere can make a browser send requests here
-/// under a name of its own, and has no business with the model.
-pub fn is_local(host: str) -> bool {
+/// under a name of its own, and has no business with the model. `also`: other names to accept, without a port.
+pub fn is_local(host: str, also: Vec<str>) -> bool {
     let name = if host.starts_with("[") { host.clone() } else { host.split(":")[0].clone() }
+    if also.contains(name) { return true }
     name == "localhost" || name == "127.0.0.1" || name == "[::1]" || name.starts_with("[::1]:")
 }
 
@@ -117,17 +120,23 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
     let how = llm.Script { think: ask.think, effort: ask.effort, tools: ask.tools.clone() }
     let prompt = shop.style.prompt(ask.turns.view_of(), how)
     // A reply that must call a tool gets the start of the call written for it.
-    let start = if ask.must is .Some(name) { "<tool_call>\n<function=$name${if name.is_empty() { "" } else { ">\n" }}" } else { "" }
-    let ids = shop.tok.encode("$prompt${shop.style.opening(ask.think)}$start")
+    let start = if ask.must is .Some(name) { "\n<function=$name${if name.is_empty() { "" } else { ">\n" }}" } else { "" }
+    let all = prompt.clone()
+    all.ours(shop.style.opening(ask.think))
+    if ask.must.is_some() {
+        all.ours(llm.CALL)
+        all.theirs(start)
+    }
+    let ids = shop.tok.encode_written(all)
     if ids.len() >= shop.room {
         refuse(fd, 400, "the conversation is ${ids.len()} tokens long; there is room for ${shop.room}")
         return
     }
     // The next message comes with this conversation up to here, and then the reply. Some models see that with its
     // opening, unless there were thoughts, and others without.
-    let lasting = if shop.style.keeps && !ask.think { ids.len() - 1 } else { shop.tok.encode(prompt).len() }
+    let lasting = if shop.style.keeps && !ask.think { ids.len() - 1 } else { shop.tok.encode_written(prompt).len() }
     // Other conversations may start with the same tools and instructions.
-    let common = shop.tok.encode(shop.style.preface(ask.turns.view_of(), how)).len()
+    let common = shop.tok.encode_written(shop.style.preface(ask.turns.view_of(), how)).len()
     let asked = ids.len()
     let said = std.sync.Channel.new<Said>(0)
     defer std.sync.Channel.release(move said)
@@ -160,8 +169,13 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
     let letters = llm.Stream.new()
     let ending = Ending.new(ask.stops)
     let tools = ask.tools.len() > 0
-    let calls = llm.Calls.new()
-    let _ = calls.feed(start)
+    let opens = shop.tok.mark(llm.CALL)
+    let closes = shop.tok.mark(llm.CALL_ENDS)
+    let calls = if opens.is_some() && closes.is_some() { llm.Calls.by_marks() } else { llm.Calls.new() }
+    if ask.must.is_some() {
+        let _ = calls.mark(llm.CALL)
+        let _ = calls.feed(start)
+    }
     let called: Vec<str> = []
     let over = false
     while !over {
@@ -177,6 +191,11 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
                         r.thinking = false
                         r.thoughts.push(letters.finish())
                         letters = llm.Stream.new()
+                        continue
+                    }
+                    if tools && !r.thinking && (opens == .Some(t) || closes == .Some(t)) {
+                        let before = calls.feed(letters.finish())
+                        new.push(ending.feed("$before${calls.mark(if opens == .Some(t) { llm.CALL } else { llm.CALL_ENDS })}"))
                         continue
                     }
                     let part = shop.tok.feed(mut letters, t)
@@ -242,8 +261,8 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
 /// Answers the one request on `fd`.
 pub fn converse(shop: Shop, fd: std.os.Fd, jobs: std.sync.Channel<Job>, id: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let .Some(r) = receive(fd) else { return }
-    if !is_local(r.host) {
-        refuse(fd, 403, "this server only answers requests to localhost")
+    if !is_local(r.host, shop.also) {
+        refuse(fd, 403, "this server only answers requests to localhost, or to a host it was started with --also for")
         return
     }
     if r.path == "/v1/chat/completions" {

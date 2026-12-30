@@ -325,13 +325,26 @@ priv fn Tokenizer.mark_at(t: Tokenizer, b: [u8], at: u64) -> Option<u64> {
 
 /// The tokens for `text`. Marks written in the text, such as `<|im_end|>`, become their own tokens;
 /// nothing is added at the start or the end.
-pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> {
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> { t.encode_but(text, []) }
+
+/// The tokens for a conversation. Marks count only in our own part of it: in text from outside they are read letter by
+/// letter, as any other text.
+pub fn Tokenizer.encode_written(t: Tokenizer, w: Written) -> Vec<u32> { t.encode_but(w.text, w.given) }
+
+/// The tokens for `text`, where nothing that touches `given`, which is in order, counts as a mark.
+priv fn Tokenizer.encode_but(t: Tokenizer, text: str, given: [Given]) -> Vec<u32> {
     let out: Vec<u32> = []
     let b: [u8] = text
     let from: u64 = 0
     let at: u64 = 0
+    let g: u64 = 0
     while at < b.len() {
-        if t.mark_at(b, at) is .Some(m) {
+        while g < given.len() && given[g].to <= at { g += 1 }
+        if g < given.len() && given[g].from <= at {
+            at = given[g].to
+            continue
+        }
+        if t.mark_at(b, at) is .Some(m) && (g == given.len() || at + t.marks[m].text.len() <= given[g].from) {
             if at > from { t.plain(b[from..at], mut out) }
             out.push(t.marks[m].id)
             at += t.marks[m].text.len()

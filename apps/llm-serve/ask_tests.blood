@@ -68,3 +68,11 @@ test "stop texts are found across pieces" (seed: u64) {
     }
     assert below > 0
 }
+
+test "which hosts a request may name" {
+    let none: Vec<str> = []
+    let also: Vec<str> = ["10.0.0.7", "models.test"]
+    for h in ["localhost", "localhost:8080", "127.0.0.1:9", "[::1]:8080"] { assert llm_serve.is_local(h, none) && llm_serve.is_local(h, also) }
+    for h in ["10.0.0.7:8080", "10.0.0.7", "models.test:1"] { assert !llm_serve.is_local(h, none) && llm_serve.is_local(h, also) }
+    for h in ["", "10.0.0.70", "models.test.evil", "localhost.evil:8080", "[::2]:80"] { assert !llm_serve.is_local(h, also) }
+}

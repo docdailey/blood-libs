@@ -66,22 +66,51 @@ Reminder:
 </IMPORTANT>
 """
 
-/// What comes before the first question: how hard to think, the tools, and the system message. "" without any.
-pub fn Style.preface(s: Style, turns: [Turn], how: Script) -> str {
-    let parts: Vec<str> = []
-    if s.efforts && how.think {
-        if how.effort == "xhigh" { parts.push(HARD.clone()) }
-        if how.effort == "low" { parts.push(EASY.clone()) }
+/// A conversation written out, and which parts of it came from outside. A mark such as `<|im_end|>` is only text in
+/// those, so that nothing in them can pass itself off as another message: see [[Tokenizer.encode_written]].
+pub struct Written { pub text: str = "", priv given: Vec<Given> = [] }
+/// Bytes `from` up to `to` came from outside.
+@derive(Copy) priv struct Given { from: u64, to: u64 }
+
+pub fn Written.new() -> Written { Written {} }
+/// Adds text of our own, whose marks count.
+pub fn Written.ours(mut w: Written, text: str) { w.text.push(text) }
+/// Adds text from outside.
+pub fn Written.theirs(mut w: Written, text: str) {
+    let from = w.text.len()
+    w.text.push(text)
+    if w.text.len() > from { w.given.push(Given { from, to: w.text.len() }) }
+}
+
+/// What comes before the first question: how hard to think, the tools, and the system message. Empty without any.
+pub fn Style.preface(s: Style, turns: [Turn], how: Script) -> Written {
+    let out = Written {}
+    let start = "<|im_start|>system\n"
+    let next = start.clone()
+    if s.efforts && how.think && (how.effort == "xhigh" || how.effort == "low") {
+        out.ours("$next${if how.effort == "low" { EASY } else { HARD }}")
+        next = "\n\n"
     }
-    if how.tools.len() > 0 { parts.push("# Tools\n\nYou have access to the following functions:\n\n<tools>\n${std.text.join(how.tools, "\n")}\n</tools>\n\n${HOW_TO_CALL.trim()}") }
-    if turns.len() > 0 && turns[0].role == "system" && !turns[0].text.trim().is_empty() { parts.push(turns[0].text.trim()) }
-    if parts.len() == 0 { return "" }
-    "<|im_start|>system\n${std.text.join(parts, "\n\n")}<|im_end|>\n"
+    if how.tools.len() > 0 {
+        out.ours("$next# Tools\n\nYou have access to the following functions:\n\n<tools>\n")
+        for i in 0..how.tools.len() {
+            if i > 0 { out.ours("\n") }
+            out.theirs(how.tools[i])
+        }
+        out.ours("\n</tools>\n\n${HOW_TO_CALL.trim()}")
+        next = "\n\n"
+    }
+    if turns.len() > 0 && turns[0].role == "system" && !turns[0].text.trim().is_empty() {
+        out.ours(next)
+        out.theirs(turns[0].text.trim())
+    }
+    if !out.text.is_empty() { out.ours("<|im_end|>\n") }
+    out
 }
 
 /// The conversation in ChatML, as Qwen's models read it, up to where the assistant's next reply starts. That then begins
 /// with [[Style.opening]].
-pub fn Style.prompt(s: Style, turns: [Turn], how: Script) -> str {
+pub fn Style.prompt(s: Style, turns: [Turn], how: Script) -> Written {
     let out = s.preface(turns, how)
     // Replies since the last question are one piece of work, whose thoughts every model gets to see.
     let asked: u64 = 0
@@ -91,23 +120,38 @@ pub fn Style.prompt(s: Style, turns: [Turn], how: Script) -> str {
         let text = t.text.trim()
         if t.role == "system" { continue }
         if t.role == "tool" {
-            if i == 0 || turns[i - 1].role != "tool" { out.push("<|im_start|>user") }
-            out.push("\n<tool_response>\n$text\n</tool_response>")
-            if i + 1 == turns.len() || turns[i + 1].role != "tool" { out.push("<|im_end|>\n") }
+            if i == 0 || turns[i - 1].role != "tool" { out.ours("<|im_start|>user") }
+            out.ours("\n<tool_response>\n")
+            out.theirs(text)
+            out.ours("\n</tool_response>")
+            if i + 1 == turns.len() || turns[i + 1].role != "tool" { out.ours("<|im_end|>\n") }
             continue
         }
-        out.push("<|im_start|>${t.role}\n")
-        if t.role == "assistant" && (s.keeps || i > asked && (s.calls || !t.thoughts.trim().is_empty())) { out.push("<think>\n${t.thoughts.trim()}\n</think>\n\n") }
-        out.push(text)
-        for j in 0..t.calls.len() {
-            if j > 0 { out.push("\n") } else if !text.is_empty() { out.push("\n\n") }
-            out.push("<tool_call>\n<function=${t.calls[j].name}>\n")
-            for x in t.calls[j].inputs { out.push("<parameter=${x.name}>\n${x.value}\n</parameter>\n") }
-            out.push("</function>\n</tool_call>")
+        out.ours("<|im_start|>${t.role}\n")
+        if t.role == "assistant" && (s.keeps || i > asked && (s.calls || !t.thoughts.trim().is_empty())) {
+            out.ours("<think>\n")
+            out.theirs(t.thoughts.trim())
+            out.ours("\n</think>\n\n")
         }
-        out.push("<|im_end|>\n")
+        // What the assistant said may quote what it was given, so it counts as from outside too.
+        out.theirs(text)
+        for j in 0..t.calls.len() {
+            if j > 0 { out.ours("\n") } else if !text.is_empty() { out.ours("\n\n") }
+            out.ours("<tool_call>\n<function=")
+            out.theirs(t.calls[j].name)
+            out.ours(">\n")
+            for x in t.calls[j].inputs {
+                out.ours("<parameter=")
+                out.theirs(x.name)
+                out.ours(">\n")
+                out.theirs(x.value)
+                out.ours("\n</parameter>\n")
+            }
+            out.ours("</function>\n</tool_call>")
+        }
+        out.ours("<|im_end|>\n")
     }
-    out.push("<|im_start|>assistant\n")
+    out.ours("<|im_start|>assistant\n")
     out
 }
 
@@ -153,19 +197,47 @@ pub struct Calls {
     /// What has come and isn't settled: white space or the start of a call after text, or a call that isn't complete.
     priv held: str
     priv inside: bool
+    /// Calls only start and end at [[Calls.mark]].
+    priv marked: bool
     pub found: Vec<Call>
 }
 
-priv const CALL: str = "<tool_call>"
-priv const CALL_ENDS: str = "</tool_call>"
+/// The marks around a call.
+pub const CALL: str = "<tool_call>"
+pub const CALL_ENDS: str = "</tool_call>"
 
-pub fn Calls.new() -> Calls { Calls { held: "", inside: false, found: [] } }
+/// Takes the marks of a call wherever they are in the text.
+pub fn Calls.new() -> Calls { Calls { held: "", inside: false, marked: false, found: [] } }
+/// For a vocabulary with tokens for the marks: only those count, given to [[Calls.mark]], so that a reply can quote a
+/// call without making it.
+pub fn Calls.by_marks() -> Calls { Calls { held: "", inside: false, marked: true, found: [] } }
+
+/// Takes in a token that is [[CALL]] or [[CALL_ENDS]]. Returns what [[Calls.feed]] does.
+pub fn Calls.mark(mut c: Calls, text: str) -> str {
+    if !c.marked { return c.feed(text) }
+    if !c.inside && text == CALL {
+        // Only white space can be held here.
+        c.held = ""
+        c.inside = true
+        return ""
+    }
+    if c.inside && text == CALL_ENDS {
+        if parse_call(c.held) is .Some(call) {
+            c.found.push(call)
+            c.held = ""
+            c.inside = false
+            return ""
+        }
+    }
+    c.feed(text)
+}
 
 /// Takes in the next piece. Returns text that is certain to be no part of a call; calls go to `found` as they are
 /// complete. White space between text and a call belongs to neither.
 pub fn Calls.feed(mut c: Calls, piece: str) -> str {
     c.held.push(piece)
     let out = ""
+    if c.marked && c.inside { return out }
     loop {
         if c.inside {
             // The marks may also be within an input, so a call only ends where all of it makes sense.
@@ -185,7 +257,7 @@ pub fn Calls.feed(mut c: Calls, piece: str) -> str {
             c.inside = false
             continue
         }
-        let at = try { c.held.find(CALL)? } catch { std.NotFound { .. } => c.held.len() }
+        let at = if c.marked { c.held.len() } else { try { c.held.find(CALL)? } catch { std.NotFound { .. } => c.held.len() } }
         if at < c.held.len() {
             out.push(c.held[0..at].trim_end())
             c.held = c.held[at + CALL.len()..c.held.len()].clone()
@@ -194,7 +266,7 @@ pub fn Calls.feed(mut c: Calls, piece: str) -> str {
         }
         // Holds back the start of a mark, and white space, which counts only if text follows.
         let keep = c.held.len()
-        for n in 1..std.num.min(CALL.len(), c.held.len() + 1) { if c.held.ends_with(CALL[0..n]) { keep = c.held.len() - n } }
+        if !c.marked { for n in 1..std.num.min(CALL.len(), c.held.len() + 1) { if c.held.ends_with(CALL[0..n]) { keep = c.held.len() - n } } }
         keep = c.held[0..keep].trim_end().len()
         out.push(c.held[0..keep])
         c.held = c.held[keep..c.held.len()].clone()

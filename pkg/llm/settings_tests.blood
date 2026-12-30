@@ -49,7 +49,7 @@ test "picking the next token" {
 }
 
 // What Qwen 3's own template writes for these.
-fn write(turns: Vec<llm.Turn>, s: llm.Style, think: bool) -> str { "${s.prompt(turns, llm.Script { think })}${s.opening(think)}" }
+fn write(turns: Vec<llm.Turn>, s: llm.Style, think: bool) -> str { "${s.prompt(turns, llm.Script { think }).text}${s.opening(think)}" }
 test "a conversation written out" {
     let old = llm.Style.of("qwen3", "")
     let ask: Vec<llm.Turn> = [llm.Turn { role: "user", text: "What is 2 + 2? Answer with one word." }]
