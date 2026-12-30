@@ -9,6 +9,10 @@ Reads the files a language model comes in, in pure Blood: no C, and no access to
 - **Conversations:** `llm.Style.of` finds out how a model wants to be talked to. Its `prompt` writes messages out in ChatML, with tools, calls and results, and `opening` is how the reply starts. `llm.Calls` finds the tool calls in a reply that comes in pieces.
 - **JSON:** `llm.Form` is what a reply has to be, any object or what a JSON Schema describes, and `llm.Filling` picks only tokens that fit it.
 
+```sh
+blood pkg add github:docdailey/blood-libs@v0.5.0 --path pkg/llm --name llm
+```
+
 ```blood
 let t = llm.Tokenizer.from_json(std.sys.Fs.read("tokenizer.json")?)?
 let ids = t.encode("Hello, world!")
@@ -27,4 +31,4 @@ Checked against the `tokenizers` library on Qwen3's vocabulary of 151,669 and Qw
 
 - Two cutting rules and one kind of vocabulary, as above.
 - `encode` turns every mark written in the text (such as `<|im_end|>`) into its token. For text from someone else use `Written`, which keeps apart what is yours and what isn't, and `encode_written`. `Style.prompt` does so for a conversation.
-- Not yet in a tagged release, so expect the API to change.
+- New, so expect the API to change.

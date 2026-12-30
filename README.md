@@ -9,19 +9,19 @@ Libraries written in [Blood](https://blood-lang.org/). `milp`, `routing` and `ll
 | [`metal`](pkg/metal) | Runs compute shaders on Apple GPUs, with common operations ready made |
 | [`cuda`](pkg/cuda) | The same for NVIDIA GPUs |
 | [`milp-metal`](pkg/milp-metal), [`milp-cuda`](pkg/milp-cuda) | Run the relaxation of large `milp` models on a GPU |
-| [`llm`](pkg/llm) | Reads language-model files: weights, settings and vocabulary, with text to tokens and back |
-| [`llm-metal`](pkg/llm-metal) | Runs a language model on an Apple GPU straight from its files. Early: one small model family so far |
+| [`llm`](pkg/llm) | Reads language-model files, turns text into tokens and back, writes out conversations with tools, and holds replies to a JSON Schema |
+| [`llm-metal`](pkg/llm-metal) | Runs a language model on an Apple GPU straight from its files: Qwen3, and Qwen 3.5 and later, several conversations at once |
 
 [Benchmarks](BENCHMARKS.md) compare five GPUs, cuOpt and HiGHS.
 
-Programs that use them live in `apps/`. [`milp-solve`](apps/milp-solve) solves a problem in MPS format and prints one line of JSON. [`lp-solve`](apps/lp-solve) solves large linear programs on an NVIDIA GPU and reports the errors. [`vrp-solve`](apps/vrp-solve) plans routes for a VRPLIB file and can compare strategies. [`llm-run`](apps/llm-run) answers a prompt with a model in MLX's file format and checks the engine against reference answers. [`llm-serve`](apps/llm-serve) serves such a model over HTTP to other programs on the same machine.
+Programs that use them live in `apps/`. [`milp-solve`](apps/milp-solve) solves a problem in MPS format and prints one line of JSON. [`lp-solve`](apps/lp-solve) solves large linear programs on an NVIDIA GPU and reports the errors. [`vrp-solve`](apps/vrp-solve) plans routes for a VRPLIB file and can compare strategies. [`llm-run`](apps/llm-run) answers a prompt with a model in MLX's file format and checks the engine against reference answers. [`llm-serve`](apps/llm-serve) serves such a model to other programs on the same machine, in the form of OpenAI's chat completions, with tool calls and JSON replies.
 
 ## Use a library
 
 For `milp`:
 
 ```sh
-blood pkg add github:docdailey/blood-libs@v0.4.0 --path pkg/milp --name milp --caps Scheduler
+blood pkg add github:docdailey/blood-libs@v0.5.0 --path pkg/milp --name milp --caps Scheduler
 ```
 
 `routing` uses `milp`, so first let `milp` use threads. Add this line to your `package.blood`:
@@ -33,7 +33,7 @@ grants: [Grant { via: ["routing", "milp"], caps: [.Scheduler] }]
 Then:
 
 ```sh
-blood pkg add github:docdailey/blood-libs@v0.4.0 --path pkg/routing --name routing --caps Scheduler
+blood pkg add github:docdailey/blood-libs@v0.5.0 --path pkg/routing --name routing --caps Scheduler
 ```
 
 ## Work on this repository

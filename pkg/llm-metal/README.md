@@ -6,6 +6,12 @@ The kernels read the packed 4-bit or 8-bit weights as they lie in the files. A w
 
 It knows two families of model: Qwen3, where every layer does attention, and Qwen3.5 and later (`qwen3_5`, which includes Qwen 3.8), where three layers in four keep a running memory of fixed size instead of every position's keys and values.
 
+```sh
+blood pkg add github:docdailey/blood-libs@v0.5.0 --path pkg/llm --name llm
+blood pkg add github:docdailey/blood-libs@v0.5.0 --path pkg/metal --name metal --allow-ffi
+blood pkg add github:docdailey/blood-libs@v0.5.0 --path pkg/llm-metal --name llm_metal --caps Fs --allow-ffi
+```
+
 ```blood
 provide { metal.Driver } {
     let g = metal.Gpu.open()?
@@ -128,7 +134,7 @@ The M5 Max slows by up to a tenth as it warms up, which is why its one-at-a-time
 - **Lots of 128 far into a text are slow on GPUs before the M5.** After 14,000 tokens an M3 Ultra reads 237 tokens a second that way, since attention gives its many cores too little to do side by side. Lots of 512 read about 340.
 - **Guessing right after a long read:** the draft head has nothing to go on until one more token is through, so the first token after a prompt is never guessed.
 - **Models:** the two families above, text only, in MLX's standard packing at 4 or 8 bits. Files that mix widths within a layer's feed-forward step, other families and unpacked weights are refused with a reason.
-- **Guessing** only works with always taking the best token, not with a temperature.
+- **Guessing** with `advance` and `verify` only works with always taking the best token. With a temperature, use `offer` and `accept`, as `llm-serve` does.
 - **Choosing by chance** (a temperature above 0) happens on the processor and costs about 2 ms a token. Always taking the best costs nothing extra.
 - **Memory:** keys and values are kept as 16-bit floats: 115 KB a token for Qwen3-0.6B, 66 KB for the 27B, plus about 280 MB for its running layers.
-- Not yet in a tagged release, so expect the API to change.
+- New, so expect the API to change.
