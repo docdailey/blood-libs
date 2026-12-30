@@ -70,6 +70,9 @@ pub struct Info {
     pub threadgroup_memory: u64
     /// Memory this program has in use on the GPU.
     pub in_use: u64
+    /// Whether the GPU has hardware for multiplying small matrices, which Metal's tensor operations use. They work
+    /// without it, more slowly.
+    pub tensors: bool
 }
 
 /// Opens the default GPU.
@@ -102,8 +105,8 @@ pub fn Gpu.info(g: Gpu) -> Info needs { Driver } {
     let out: Vec<u8> = Vec.filled(200, 0u8)
     let len = Driver.info(g.handle, 0, mut out.slice_mut(0, 200))
     let none: Vec<u8> = [0u8]
-    let ask = [Driver.info(g.handle, q, mut none.slice_mut(0, 1)) for q in 1u32..6]
-    Info { name: text(out, len), memory: ask[0], largest_buffer: ask[1], shared: ask[2] != 0, threadgroup_memory: ask[3], in_use: ask[4] }
+    let ask = [Driver.info(g.handle, q, mut none.slice_mut(0, 1)) for q in 1u32..7]
+    Info { name: text(out, len), memory: ask[0], largest_buffer: ask[1], shared: ask[2] != 0, threadgroup_memory: ask[3], in_use: ask[4], tensors: ask[5] != 0 }
 }
 
 /// Compiles shader source; its kernels can then be asked for by name. Math follows IEEE rules, so

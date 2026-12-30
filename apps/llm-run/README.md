@@ -9,9 +9,12 @@ blood build llm_run.main --release -o llm-run
 
 `MODEL` is a folder in MLX's format, such as [`mlx-community/Qwen3-0.6B-4bit`](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit), holding `config.json`, `tokenizer.json` and `model.safetensors`.
 
-- `run MODEL PROMPT` writes the answer as it comes, then how fast it went. `--max N` limits the tokens written (256). `--temp`, `--top-p`, `--top-k` and `--seed` choose how the next token is picked; without them the best one is always taken. `--think` lets a Qwen 3 model think first. `--raw` continues the text as given instead of treating it as a question. `--room N` sets how many tokens fit (4096).
+- `run MODEL PROMPT` writes the answer as it comes, then how fast it went. `--max N` limits the tokens written (256). `--temp`, `--top-p`, `--top-k` and `--seed` choose how the next token is picked; without them the best one is always taken. `--think` lets a Qwen 3 model think first. `--raw` continues the text as given instead of treating it as a question. `--room N` sets how many tokens fit (4096). `--draft HEAD` guesses ahead with the draft head in folder HEAD, which writes the same text sooner, and `--guesses N` limits how many at a time (7).
 - `check MODEL FORWARD.json` puts each case's tokens through the model and compares, after every token, the best next tokens and their scores with the reference, then the tokens that follow when the best is always taken.
 - `check-tokens MODEL CASES.jsonl` compares text-to-token results with a reference.
-- `profile MODEL [TOKENS]` shows how long a token takes with that many before it, and what each kind of GPU pass costs.
+- `race MODEL HEAD CASES.json [TOKENS] [GUESSES] [WORTH...]` writes the same texts with and without guessing, compares them and times both. Each case holds a `name` and the prompt's `ids`.
+- `profile MODEL [TOKENS] [TOGETHER]` shows how long a token, or TOGETHER tokens at once, take with that many before them, and what each kind of GPU pass costs.
 
 The reference files for `check` and `check-tokens` come from MLX and the `tokenizers` library: `python3 tools/reference.py MODEL OUT` writes them. They are made from a downloaded model, so they are not kept in this repository. `tools/mlx_speed.py MODEL` times MLX itself for comparison.
+
+`tools/draft_head.py ORIGINAL.safetensors HEAD` makes a draft head from the original weights of a model that comes with one. For Qwen 3.8 27B that is the last of the files in [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B).

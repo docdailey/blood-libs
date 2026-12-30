@@ -2,9 +2,10 @@
 /// reference answers.
 namespace llm_run
 
-priv const USAGE: str = "usage: llm-run run MODEL [--max N] [--temp T] [--top-p P] [--top-k K] [--seed S] [--room N] [--think] [--raw] PROMPT
+priv const USAGE: str = "usage: llm-run run MODEL [--max N] [--temp T] [--top-p P] [--top-k K] [--seed S] [--room N] [--draft HEAD] [--guesses N] [--think] [--raw] PROMPT
        llm-run check MODEL FORWARD.json
-       llm-run profile MODEL [TOKENS]
+       llm-run race MODEL HEAD CASES.json [TOKENS] [GUESSES] [WORTH...]
+       llm-run profile MODEL [TOKENS] [TOGETHER]
        llm-run check-tokens MODEL CASES.jsonl
 "
 
@@ -31,6 +32,7 @@ priv fn shown(ids: Vec<u32>) -> str {
 priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(s)? }
 priv fn ms(ns: u64) -> f64 { ns.to_f64() / 1_000_000.0 }
 priv fn per_second(n: u64, ns: u64) -> f64 { n.to_f64() * 1_000_000_000.0 / std.num.max(ns, 1).to_f64() }
+priv fn round2(x: f64) -> f64 { (x * 100.0 + 0.5).floor() / 100.0 }
 priv fn round1(x: f64) -> f64 { (x * 10.0 + 0.5).floor() / 10.0 }
 
 /// `check-tokens MODEL CASES.jsonl`: each line of CASES holds `text`, the `ids` it should become and the text
@@ -138,18 +140,88 @@ priv fn check(dir: str, cases: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, met
     if bad == 0 { 0 } else { 1 }
 }
 
-/// `profile MODEL [TOKENS]`: how long a token takes with TOKENS before it, and what each kind of pass costs.
-priv fn profile(dir: str, tokens: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fails { std.sys.IoError, llm.Error, metal.Error } {
+/// `race MODEL HEAD CASES.json [TOKENS] [GUESSES] [WORTH...]`: answers each case's `ids` with TOKENS tokens, one at
+/// a time and then with guesses from the draft head in HEAD, once for each WORTH, and compares the texts.
+priv fn race(dir: str, head: str, cases: str, most: u64, guesses: u64, worths: Vec<f64>) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fails { std.sys.IoError, llm.Error, metal.Error, std.json.Bad } {
+    let data = std.sys.Fs.read(cases)?
+    let list = std.json.Cursor.new(data).field("cases")?
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let plain = llm_metal.Engine.open(g, dir, 8192)?
+    let e = llm_metal.Engine.open_with(g, dir, 8192, llm_metal.Options { draft: head.clone() })?
+    let bad: u64 = 0
+    let made: u64 = 0
+    let plain_time: u64 = 0
+    let times: Vec<u64> = Vec.filled(worths.len(), 0)
+    while list.next_elem()? is .Some(c) {
+        let ids = numbers(c.field("ids")?)?
+        let text = ids[0..ids.len() - 1]
+        let last = ids[ids.len() - 1]
+        plain.rewind(0)?
+        plain.read(g, text)?
+        let want: Vec<u32> = []
+        let next = last
+        // The first token isn't timed: it brings the weights in.
+        let from: u64 = 0
+        while want.len() <= most && !e.settings.stop.contains(next) {
+            plain.push(g, next, true)?
+            next = plain.best(g)?
+            want.push(next)
+            if want.len() == 1 { from = std.perf.now_ns() }
+        }
+        let tokens = want.len() - 1
+        let took = std.perf.now_ns() - from
+        plain_time += took
+        made += tokens
+        say("${c.field("name")?.as_str()?}: ${ids.len()} tokens in, $tokens written, one at a time at ${round1(per_second(tokens, took))} a second\n")?
+        for w in 0..worths.len() {
+            e.worth = worths[w]
+            e.rewind(0)?
+            let read_from = std.perf.now_ns()
+            e.read(g, text)?
+            let read = std.perf.now_ns() - read_from
+            let got = e.advance(g, last, 0)?
+            let guessed = e.guessed
+            let kept = e.kept
+            let gpu = e.gpu_ns
+            let guess = e.guess_ns
+            let passes: u64 = 0
+            let start = std.perf.now_ns()
+            while got.len() < want.len() {
+                passes += 1
+                for t in e.advance(g, got[got.len() - 1], guesses)? { got.push(t) }
+            }
+            // The last pass may have gone past the end; its time counts for the tokens it made.
+            let clock = std.perf.now_ns() - start
+            let spent = clock * tokens / std.num.max(got.len() - 1, 1)
+            times[w] += spent
+            let same: u64 = 0
+            while same < want.len() && got[same] == want[same] { same += 1 }
+            if same < want.len() { bad += 1 }
+            let n = std.num.max(passes, 1)
+            say("  worth ${worths[w]}: read at ${round1(per_second(text.len(), read))} a second, written at ${round1(per_second(tokens, spent))}: ${round2((got.len() - 1).to_f64() / n.to_f64())} tokens a pass, ${e.kept - kept} of ${e.guessed - guessed} guesses right, ${round1(ms(clock / n))} ms a pass with its guesses, of which the GPU took ${round1(ms((e.guess_ns - guess) / n))} to guess and ${round1(ms((e.gpu_ns - gpu + guess - e.guess_ns) / n))} to check${if same == want.len() { "" } else { "  <-- DIFFERS from token $same on" }}\n")?
+        }
+    }
+    say("$bad texts with a difference. $made tokens: one at a time ${round1(per_second(made, plain_time))} a second\n")?
+    for w in 0..worths.len() { say("  with guesses, worth ${worths[w]}: ${round1(per_second(made, times[w]))}\n")? }
+    plain.close(g)
+    e.close(g)
+    if bad == 0 { 0 } else { 1 }
+}
+
+/// `profile MODEL [TOKENS] [TOGETHER]`: how long a token takes with TOKENS before it, or TOGETHER tokens at once,
+/// and what each kind of pass costs.
+priv fn profile(dir: str, tokens: u64, together: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fails { std.sys.IoError, llm.Error, metal.Error } {
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
     let rounds: u64 = 40
-    let e = llm_metal.Engine.open(g, dir, tokens + rounds)?
+    let e = llm_metal.Engine.open_with(g, dir, tokens + rounds * together, llm_metal.Options { together })?
     // The first few run slower, while the system brings the weights in.
-    let _ = e.pace(g, tokens, 10)?
-    let (gpu, clock) = e.pace(g, tokens, rounds)?
-    say("a token with $tokens before it: ${round1(ms(gpu) * 1000.0)} us on the GPU, ${round1(ms(clock) * 1000.0)} by the clock (${round1(per_second(1, clock))} a second)\n")?
+    let _ = e.pace_of(g, tokens, 10, together)?
+    let (gpu, clock) = e.pace_of(g, tokens, rounds, together)?
+    say("$together at once with $tokens before: ${round1(ms(gpu) * 1000.0)} us on the GPU, ${round1(ms(clock) * 1000.0)} by the clock (${round1(per_second(together, clock))} tokens a second)\n")?
     let sum: u64 = 0
-    for t in e.timings(g, tokens, 10)? {
+    for t in e.timings(g, tokens, 10, together)? {
         sum += t.ns
         say("  ${t.kind}: ${t.passes} passes, ${round1(ms(t.ns) * 1000.0)} us, ${round1(ms(t.ns) * 1000.0 / t.passes.to_f64())} each\n")?
     }
@@ -158,7 +230,7 @@ priv fn profile(dir: str, tokens: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, 
     0
 }
 
-priv struct Ask { dir: str, prompt: str, most: u64 = 256, room: u64 = 4096, how: llm.Sampling = llm.Sampling {}, think: bool = false, raw: bool = false }
+priv struct Ask { dir: str, prompt: str, most: u64 = 256, room: u64 = 4096, how: llm.Sampling = llm.Sampling {}, think: bool = false, raw: bool = false, draft: str = "", guesses: u64 = 7 }
 
 /// `run MODEL PROMPT`: answers a prompt, writing the text as it comes.
 priv fn run(a: Ask) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fails { std.sys.IoError, llm.Error, metal.Error } {
@@ -166,26 +238,40 @@ priv fn run(a: Ask) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fail
     let tok = llm.Tokenizer.from_json(std.sys.Fs.read(std.path.join(a.dir, "tokenizer.json"))?)?
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
-    let e = llm_metal.Engine.open(g, a.dir, a.room)?
+    // Guesses can only stand in for the best-scoring token, not for one drawn at random.
+    let greedy = a.how.temperature <= 0.0
+    let e = llm_metal.Engine.open_with(g, a.dir, a.room, llm_metal.Options { draft: if greedy { a.draft.clone() } else { "" } })?
     let ready = std.perf.now_ns()
     let turns: Vec<llm.Turn> = [llm.Turn { role: "user", text: a.prompt.clone() }]
     let ids = tok.encode(if a.raw { a.prompt.clone() } else { llm.chatml(turns, llm.opening(e.settings.family, a.think)) })
     if ids.len() == 0 { return 2 }
     let stop: Vec<u32> = e.settings.stop.clone()
     for name in ["<|im_end|>", "<|endoftext|>"] { if tok.mark(name) is .Some(id) && !stop.contains(id) { stop.push(id) } }
-    for i in 0..ids.len() { e.push(g, ids[i], i + 1 == ids.len())? }
+    e.read(g, ids[0..ids.len() - 1])?
+    e.push(g, ids[ids.len() - 1], true)?
     let read = std.perf.now_ns()
     let sampler = llm.Sampler.new(a.how)
     let stream = llm.Stream.new()
     let made: u64 = 0
-    let first: u64 = 0
-    while made < a.most {
-        let next = if a.how.temperature <= 0.0 { e.best(g)? } else { sampler.pick(e.scores(g)?) }
-        if made == 0 { first = std.perf.now_ns() }
-        if stop.contains(next) { break }
-        made += 1
-        say(tok.feed(mut stream, next))?
-        if made < a.most { e.push(g, next, true)? }
+    // Tokens picked but not yet written out. All but the last are in the engine.
+    let ahead: Vec<u32> = [if greedy { e.best(g)? } else { sampler.pick(e.scores(g)?) }]
+    let first = std.perf.now_ns()
+    let ended = false
+    while !ended {
+        for next in ahead {
+            if stop.contains(next) || made == a.most {
+                ended = true
+                break
+            }
+            made += 1
+            say(tok.feed(mut stream, next))?
+        }
+        if ended || made == a.most { break }
+        let next = ahead[ahead.len() - 1]
+        if greedy && a.draft.len() > 0 { ahead = e.advance(g, next, a.guesses)? } else {
+            e.push(g, next, true)?
+            ahead = [if greedy { e.best(g)? } else { sampler.pick(e.scores(g)?) }]
+        }
     }
     say(stream.finish())?
     let done = std.perf.now_ns()
@@ -202,7 +288,7 @@ priv fn asked(args: Vec<str>) -> Option<Ask> fails { std.Malformed, std.Overflow
         let x = args[i]
         let value = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
         i += 2
-        if x == "--max" { a.most = std.num.parse_u64(value)? } else if x == "--room" { a.room = std.num.parse_u64(value)? } else if x == "--temp" { a.how.temperature = std.num.parse_f64(value)? } else if x == "--top-p" { a.how.top_p = std.num.parse_f64(value)? } else if x == "--top-k" { a.how.top_k = std.num.parse_u64(value)? } else if x == "--seed" { a.how.seed = std.num.parse_u64(value)? } else {
+        if x == "--max" { a.most = std.num.parse_u64(value)? } else if x == "--room" { a.room = std.num.parse_u64(value)? } else if x == "--draft" { a.draft = value } else if x == "--guesses" { a.guesses = std.num.parse_u64(value)? } else if x == "--temp" { a.how.temperature = std.num.parse_f64(value)? } else if x == "--top-p" { a.how.top_p = std.num.parse_f64(value)? } else if x == "--top-k" { a.how.top_k = std.num.parse_u64(value)? } else if x == "--seed" { a.how.seed = std.num.parse_u64(value)? } else {
             i -= 1
             if x == "--think" { a.think = true } else if x == "--raw" { a.raw = true } else if x.starts_with("--") { return .None } else {
                 if a.prompt.len() > 0 { a.prompt.push(" ") }
@@ -214,11 +300,14 @@ priv fn asked(args: Vec<str>) -> Option<Ask> fails { std.Malformed, std.Overflow
     .Some(a)
 }
 
+/// Argument `i` as a number, or `other` if there are fewer.
+priv fn whole(args: Vec<str>, i: u64, other: u64) -> u64 fails { std.Malformed, std.Overflow } { if args.len() > i { std.num.parse_u64(args[i])? } else { other } }
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
     try {
         provide { metal.Driver } {
-            if args.len() == 3 && args[0] == "check-tokens" { check_tokens(args[1], args[2])? } else if args.len() == 3 && args[0] == "check" { check(args[1], args[2])? } else if args.len() >= 2 && args[0] == "profile" { profile(args[1], if args.len() > 2 { std.num.parse_u64(args[2])? } else { 100 })? } else if args.len() >= 3 && args[0] == "run" && asked(args)? is .Some(a) { run(a)? } else {
+            if args.len() == 3 && args[0] == "check-tokens" { check_tokens(args[1], args[2])? } else if args.len() == 3 && args[0] == "check" { check(args[1], args[2])? } else if args.len() >= 2 && args[0] == "profile" { profile(args[1], whole(args, 2, 100)?, whole(args, 3, 1)?)? } else if args.len() >= 4 && args[0] == "race" { race(args[1], args[2], args[3], whole(args, 4, 256)?, whole(args, 5, 7)?, if args.len() > 6 { [std.num.parse_f64(w)? for w in args.slice(6, args.len())] } else { [0.25] })? } else if args.len() >= 3 && args[0] == "run" && asked(args)? is .Some(a) { run(a)? } else {
                 std.sys.Stdio.eprintln(USAGE)
                 2
             }

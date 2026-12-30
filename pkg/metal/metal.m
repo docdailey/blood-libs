@@ -81,6 +81,8 @@ uint64_t blood_metal_info(uint64_t h, uint32_t what, uint8_t *out, size_t room) 
         case 3: return m.device.hasUnifiedMemory;
         case 4: return m.device.maxThreadgroupMemoryLength;
         case 5: return m.device.currentAllocatedSize;
+        // Apple's tenth family of GPUs, which M5 begins, multiplies small matrices in hardware.
+        case 6: return [m.device supportsFamily:(MTLGPUFamily)1010];
     }
     return 0;
 }

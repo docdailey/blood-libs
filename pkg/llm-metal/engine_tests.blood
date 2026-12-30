@@ -37,6 +37,11 @@ const BLEND_IN: u64 = 101
 const GATE: u64 = 102
 const FADE: u64 = 103
 const TAKE: u64 = 104
+// The draft head: the matrix that joins a token with what was made of the one before, and its own norms.
+const JOIN: u64 = 105
+const JOIN_TOKEN: u64 = 30
+const JOIN_MADE: u64 = 31
+const JOIN_LAST: u64 = 32
 /// How much the position `REACH - 1 - j` back counts in blended number `c`.
 fn blend(c: u64, j: u64) -> f64 { (((c * 5 + j * 3) % 8).to_f64() * 2.0 - 7.0) / 8.0 }
 fn rate(h: u64) -> f64 { (1 + h % 4).to_f64() / 4.0 - 1.5 }
@@ -100,6 +105,25 @@ fn File.plain(mut f: File, name: str, shape: str, numbers: Vec<f64>) {
     f.entry(name, f.small.name(), shape, from)
 }
 
+/// Layer `l`'s attention, whose first matrix makes `asked` numbers.
+fn File.attention(mut f: File, at: str, l: u64, asked: u64) {
+    let bits = bits_of(l)
+    f.matrix("$at.self_attn.q_proj", matrix(l, 0), asked, WIDTH, bits)
+    f.matrix("$at.self_attn.k_proj", matrix(l, 1), SHARED * HEAD, WIDTH, bits)
+    f.matrix("$at.self_attn.v_proj", matrix(l, 2), SHARED * HEAD, WIDTH, bits)
+    f.matrix("$at.self_attn.o_proj", matrix(l, 3), WIDTH, HEADS * HEAD, bits)
+    f.norm("$at.self_attn.q_norm", norm_id(l, 1), HEAD)
+    f.norm("$at.self_attn.k_norm", norm_id(l, 2), HEAD)
+}
+
+fn File.feed_forward(mut f: File, at: str, l: u64) {
+    let bits = bits_of(l)
+    f.norm("$at.post_attention_layernorm", norm_id(l, 3), WIDTH)
+    f.matrix("$at.mlp.gate_proj", matrix(l, 4), INNER, WIDTH, bits)
+    f.matrix("$at.mlp.up_proj", matrix(l, 5), INNER, WIDTH, bits)
+    f.matrix("$at.mlp.down_proj", matrix(l, 6), WIDTH, INNER, bits)
+}
+
 /// Writes the header and the data into `dir`. `odd`: the data as a whole starts at an odd byte.
 fn File.save(mut f: File, dir: str, odd: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     f.header.push("}")
@@ -140,17 +164,9 @@ fn write_hybrid(dir: str, small: llm.Kind, odd: bool) needs { std.sys.Fs } fails
             f.plain("$at.linear_attn.A_log", "$HEADS", rates)
             f.plain("$at.linear_attn.dt_bias", "$HEADS", leans)
         } else {
-            f.matrix("$at.self_attn.q_proj", matrix(l, 0), 2 * HEADS * HEAD, WIDTH, bits)
-            f.matrix("$at.self_attn.k_proj", matrix(l, 1), SHARED * HEAD, WIDTH, bits)
-            f.matrix("$at.self_attn.v_proj", matrix(l, 2), SHARED * HEAD, WIDTH, bits)
-            f.matrix("$at.self_attn.o_proj", matrix(l, 3), WIDTH, HEADS * HEAD, bits)
-            f.norm("$at.self_attn.q_norm", norm_id(l, 1), HEAD)
-            f.norm("$at.self_attn.k_norm", norm_id(l, 2), HEAD)
+            f.attention(at, l, 2 * HEADS * HEAD)
         }
-        f.norm("$at.post_attention_layernorm", norm_id(l, 3), WIDTH)
-        f.matrix("$at.mlp.gate_proj", matrix(l, 4), INNER, WIDTH, bits)
-        f.matrix("$at.mlp.up_proj", matrix(l, 5), INNER, WIDTH, bits)
-        f.matrix("$at.mlp.down_proj", matrix(l, 6), WIDTH, INNER, bits)
+        f.feed_forward(at, l)
     }
     f.norm("language_model.model.norm", norm_id(LAYERS, 0), WIDTH)
     f.matrix("language_model.lm_head", LAST, VOCAB, WIDTH, 4)
@@ -168,27 +184,19 @@ fn write_model(dir: str, small: llm.Kind, shifted: bool, family: str) needs { st
     f.matrix("model.embed_tokens", 0, VOCAB, WIDTH, 4)
     for l in 0..LAYERS {
         let at = "model.layers.$l"
-        let bits = bits_of(l)
         f.norm("$at.input_layernorm", norm_id(l, 0), WIDTH)
-        f.matrix("$at.self_attn.q_proj", matrix(l, 0), HEADS * HEAD, WIDTH, bits)
-        f.matrix("$at.self_attn.k_proj", matrix(l, 1), SHARED * HEAD, WIDTH, bits)
-        f.matrix("$at.self_attn.v_proj", matrix(l, 2), SHARED * HEAD, WIDTH, bits)
-        f.matrix("$at.self_attn.o_proj", matrix(l, 3), WIDTH, HEADS * HEAD, bits)
-        f.norm("$at.self_attn.q_norm", norm_id(l, 1), HEAD)
-        f.norm("$at.self_attn.k_norm", norm_id(l, 2), HEAD)
-        f.norm("$at.post_attention_layernorm", norm_id(l, 3), WIDTH)
-        f.matrix("$at.mlp.gate_proj", matrix(l, 4), INNER, WIDTH, bits)
-        f.matrix("$at.mlp.up_proj", matrix(l, 5), INNER, WIDTH, bits)
-        f.matrix("$at.mlp.down_proj", matrix(l, 6), WIDTH, INNER, bits)
+        f.attention(at, l, HEADS * HEAD)
+        f.feed_forward(at, l)
     }
     f.norm("model.norm", norm_id(LAYERS, 0), WIDTH)
     f.save(dir, false)?
 }
 
 /// The same model worked out plainly: the keys and values of the tokens so far, by layer and then position.
-/// For the hybrid model also what went into the blend at each position, and the running memory.
-struct Toy { hybrid: bool, keys: Vec<Vec<Vec<f64>>>, vals: Vec<Vec<Vec<f64>>>, past: Vec<Vec<f64>>, memory: Vec<f64> }
-fn Toy.new(hybrid: bool) -> Toy { Toy { hybrid, keys: Vec.filled(LAYERS, []), vals: Vec.filled(LAYERS, []), past: [], memory: Vec.filled(HEADS * HEAD * HEAD, 0.0) } }
+/// For the hybrid model also what went into the blend at each position, and the running memory. `made`: what the last
+/// layer made of each position. `told`: the tokens.
+struct Toy { hybrid: bool, keys: Vec<Vec<Vec<f64>>>, vals: Vec<Vec<Vec<f64>>>, past: Vec<Vec<f64>>, memory: Vec<f64>, made: Vec<Vec<f64>>, told: Vec<u64> }
+fn Toy.new(hybrid: bool) -> Toy { Toy { hybrid, keys: Vec.filled(LAYERS + 1, []), vals: Vec.filled(LAYERS + 1, []), past: [], memory: Vec.filled(HEADS * HEAD * HEAD, 0.0), made: [], told: [] } }
 
 fn silu(x: f64) -> f64 { x / (1.0 + std.f64.exp(-x)) }
 
@@ -310,24 +318,55 @@ fn Toy.attend(mut t: Toy, xn: Vec<f64>, l: u64, at: u64) -> Vec<f64> {
     times(matrix(l, 3), WIDTH, HEADS * HEAD, bits, drawn)
 }
 
-/// Puts `token` in at position `at`, dropping anything held from there on, and returns a score for every token.
-fn Toy.answer(mut t: Toy, token: u64, at: u64) -> Vec<f64> {
+/// Layer `l` at position `at`.
+fn Toy.layer(mut t: Toy, mut x: Vec<f64>, l: u64, at: u64) {
+    let bits = bits_of(l)
+    let xn = normed(x, 0, WIDTH, norm_id(l, 0))
+    let back = if t.hybrid && l == 0 { t.recall(xn, bits) } else { t.attend(xn, l, at) }
+    for i in 0..WIDTH { x[i] += back[i] }
+    let xm = normed(x, 0, WIDTH, norm_id(l, 3))
+    let gate = times(matrix(l, 4), INNER, WIDTH, bits, xm)
+    let up = times(matrix(l, 5), INNER, WIDTH, bits, xm)
+    let inner: Vec<f64> = []
+    for i in 0..INNER { inner.push(silu(gate[i]) * up[i]) }
+    let down = times(matrix(l, 6), WIDTH, INNER, bits, inner)
+    for i in 0..WIDTH { x[i] += down[i] }
+}
+
+fn embedded(token: u64) -> Vec<f64> {
     let x: Vec<f64> = []
     for c in 0..WIDTH { x.push(weight(0, token, c, 4)) }
-    for l in 0..LAYERS {
-        let bits = bits_of(l)
-        let xn = normed(x, 0, WIDTH, norm_id(l, 0))
-        let back = if t.hybrid && l == 0 { t.recall(xn, bits) } else { t.attend(xn, l, at) }
-        for i in 0..WIDTH { x[i] += back[i] }
-        let xm = normed(x, 0, WIDTH, norm_id(l, 3))
-        let gate = times(matrix(l, 4), INNER, WIDTH, bits, xm)
-        let up = times(matrix(l, 5), INNER, WIDTH, bits, xm)
-        let inner: Vec<f64> = []
-        for i in 0..INNER { inner.push(silu(gate[i]) * up[i]) }
-        let down = times(matrix(l, 6), WIDTH, INNER, bits, inner)
-        for i in 0..WIDTH { x[i] += down[i] }
-    }
-    times(if t.hybrid { LAST } else { 0 }, VOCAB, WIDTH, 4, normed(x, 0, WIDTH, norm_id(LAYERS, 0)))
+    x
+}
+
+/// A score for every token, from a normed vector.
+fn Toy.scored(t: Toy, xn: Vec<f64>) -> Vec<f64> { times(if t.hybrid { LAST } else { 0 }, VOCAB, WIDTH, 4, xn) }
+
+/// Puts `token` in at position `at`, dropping anything held from there on, and returns a score for every token.
+fn Toy.answer(mut t: Toy, token: u64, at: u64) -> Vec<f64> {
+    let x = embedded(token)
+    for l in 0..LAYERS { t.layer(mut x, l, at) }
+    t.told.truncate(at)
+    t.told.push(token)
+    t.made.truncate(at)
+    t.made.push(x.clone())
+    t.scored(normed(x, 0, WIDTH, norm_id(LAYERS, 0)))
+}
+
+/// The draft head at position `at`: from what was made of that position and the token after it, a normed vector to
+/// score, which is also what the head makes of the position after.
+fn Toy.draft(mut t: Toy, made: Vec<f64>, next: u64, at: u64) -> Vec<f64> {
+    let both = normed(embedded(next), 0, WIDTH, JOIN_TOKEN)
+    for v in normed(made, 0, WIDTH, JOIN_MADE) { both.push(v) }
+    let x = times(JOIN, WIDTH, 2 * WIDTH, 4, both)
+    t.layer(mut x, LAYERS, at)
+    normed(x, 0, WIDTH, JOIN_LAST)
+}
+
+fn top(scores: Vec<f64>) -> u64 {
+    let best: u64 = 0
+    for i in 1..scores.len() { if scores[i] > scores[best] { best = i } }
+    best
 }
 
 /// How far the engine's scores are from the plain ones, at worst.
@@ -371,7 +410,7 @@ fn matches(small: llm.Kind, shifted: bool) needs { metal.Driver, std.sys.Fs, std
         e.push(g, token.to_u32(), true)?
         assert apart(e.scores(g)?, want) < 0.0005 && e.best(g)? == llm.best(e.scores(g)?)
     }
-    let times = e.timings(g, 11, 1)?
+    let times = e.timings(g, 11, 1, 1)?
     assert times.len() > 8 && e.filled == 0
     let (gpu, clock) = e.pace(g, 4, 2)?
     assert gpu > 0 && clock > 0 && e.filled == 0
@@ -457,5 +496,142 @@ test "models this engine doesn't know are refused" {
         // No folder at all.
         let nowhere = try { let _ = llm_metal.Engine.open(g, std.path.join(dir.path(), "none"), 8)?; false } catch { std.sys.IoError { .. } => true, _ => ? }
         assert nowhere
+    }
+}
+
+/// Writes a draft head for the made-up models: one more layer, numbered after theirs.
+fn write_head(dir: str, small: llm.Kind, hybrid: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = File { header: "{", data: std.bytes.Bytes.new(), small }
+    f.norm("mtp.pre_fc_norm_embedding", JOIN_TOKEN, WIDTH)
+    f.norm("mtp.pre_fc_norm_hidden", JOIN_MADE, WIDTH)
+    f.matrix("mtp.fc", JOIN, WIDTH, 2 * WIDTH, 4)
+    f.norm("mtp.layers.0.input_layernorm", norm_id(LAYERS, 0), WIDTH)
+    f.attention("mtp.layers.0", LAYERS, if hybrid { 2 * HEADS * HEAD } else { HEADS * HEAD })
+    f.feed_forward("mtp.layers.0", LAYERS)
+    f.norm("mtp.norm", JOIN_LAST, WIDTH)
+    f.save(dir, false)?
+}
+
+/// A small generator of numbers that look random.
+@derive(Copy) struct Dice { at: u64 }
+fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.at = (d.at * 1_103_515_245 + 12_345) % 2_147_483_648
+    d.at / 65_536 % n
+}
+
+/// Writes text by checking guesses, some right and some made up, and compares it with the text worked out by hand.
+/// Whatever is guessed and however many at once, the text must be the same.
+fn same_text(seed: u64, hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("llm-metal")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    if hybrid { write_hybrid(dir.path(), .BF16, false)? } else { write_model(dir.path(), .BF16, false, "qwen3")? }
+    let dice = Dice { at: seed * 7919 + 17 }
+    let start: u64 = 13
+    let long: u64 = 60
+    let toy = Toy.new(hybrid)
+    let text: Vec<u32> = []
+    for at in 0..long {
+        if at < start { text.push(dice.below(VOCAB).to_u32()) }
+        text.truncate(std.num.max(start, at + 1))
+        let next = top(toy.answer(text[at].to_u64(), at))
+        if at + 1 >= start { text.push(next.to_u32()) }
+    }
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let together = 2 + dice.below(7)
+    let e = llm_metal.Engine.open_with(g, dir.path(), long, llm_metal.Options { together })?
+    assert e.together == together
+    for round in 0..2u64 {
+        e.read(g, text[0..start - 1])?
+        assert e.filled == start - 1
+        while e.filled < long {
+            let at = e.filled
+            // Now and then a plain token in between.
+            if dice.below(5) == 0 {
+                e.push(g, text[at], true)?
+                assert e.best(g)? == text[at + 1]
+                continue
+            }
+            let guesses: Vec<u32> = []
+            let n = std.num.min(dice.below(together), long - at - 1)
+            let right = dice.below(n + 1)
+            for i in 0..n { guesses.push(if i < right { text[at + 1 + i] } else { dice.below(VOCAB).to_u32() }) }
+            let got = e.verify(g, text[at], guesses.view_of())?
+            assert got.len() > right && got == text.slice(at + 1, at + 1 + got.len())
+            assert e.filled == at + got.len()
+            // Some of what was kept can be given back.
+            if got.len() > 2 && dice.below(3) == 0 { e.rewind(at + 1 + dice.below(got.len() - 1))? }
+        }
+        assert e.kept <= e.guessed
+        e.rewind(0)?
+    }
+    e.close(g)
+}
+
+test "guesses never change the text" (seed: u64) {
+    provide { metal.Driver, std.sys.Host } { same_text(seed, false)? }
+}
+
+test "guesses never change the text of a model with running layers" (seed: u64) {
+    provide { metal.Driver, std.sys.Host } { same_text(seed, true)? }
+}
+
+/// Reads and writes with a draft head, whose guesses must be the ones worked out by hand.
+fn drafts(hybrid: bool, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("llm-metal")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let head = std.r#test.TempDir.with_prefix("llm-metal-head")?
+    defer std.r#test.TempDir.close_quiet(move head)
+    if hybrid { write_hybrid(dir.path(), small, false)? } else { write_model(dir.path(), small, false, "qwen3")? }
+    write_head(head.path(), small, hybrid)?
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let e = llm_metal.Engine.open_with(g, dir.path(), 40, llm_metal.Options { together: 4, draft: head.path().clone() })?
+    // However unlikely, so that every guess is made.
+    e.worth = 0.0
+    let toy = Toy.new(hybrid)
+    // Six go in as four and then two, so the first guess follows the second row of a pass.
+    let start: Vec<u32> = [7, 70, 12, 33, 5, 61, 18]
+    e.read(g, start[0..6])?
+    let next: u32 = start[6]
+    // What the head was told at every position settled so far.
+    let done: u64 = 0
+    for at in 0..6u64 { let _ = toy.answer(start[at].to_u64(), at) }
+    for round in 0..6u64 {
+        let at = e.filled
+        let guesses = e.guess(g, next, 3)?
+        assert guesses.len() == 3
+        // The head pairs each position with the token after it; the last pair makes the first guess.
+        let made: Vec<f64> = []
+        let known = toy.told.clone()
+        for p in done..at { made = toy.draft(toy.made[p], if p + 1 == at { next.to_u64() } else { known[p + 1] }, p) }
+        done = at
+        for i in 0..3u64 {
+            let guess = top(toy.scored(made))
+            assert guesses[i].to_u64() == guess
+            made = toy.draft(made, guess, at + i)
+        }
+        let got = e.verify(g, next, guesses.view_of())?
+        // One plain token now and then, which the head must hear of too.
+        for i in 0..got.len() {
+            let want = top(toy.answer(next.to_u64(), at + i))
+            assert got[i].to_u64() == want
+            next = got[i]
+        }
+        if round == 2 {
+            e.push(g, next, true)?
+            next = top(toy.answer(next.to_u64(), e.filled - 1)).to_u32()
+            assert e.best(g)? == next
+        }
+    }
+    let more = e.advance(g, next, 2)?
+    assert more.len() >= 1 && more[0].to_u64() == top(toy.answer(next.to_u64(), e.filled - more.len()))
+    e.close(g)
+}
+
+test "a draft head makes the guesses worked out by hand" {
+    provide { metal.Driver, std.sys.Host } {
+        drafts(true, .BF16)?
+        drafts(false, .F16)?
     }
 }
