@@ -22,13 +22,14 @@ provide { metal.Driver } {
 - `Engine.push(g, token, scores)` puts one token through. Ask for scores only when you will read them.
 - `Engine.best(g)` is the best-scoring next token, which the GPU has already found. `Engine.scores(g)` is a score for every token.
 - `Engine.open_with(g, dir, room, Options { draft: "HEAD" })` opens a model to take several tokens at once (8 on GPUs with hardware for small matrices, from M5 on, and 4 on others), and with a draft head if a folder is given.
-- `Engine.read(g, tokens)` puts a text through, 128 tokens at a time while more are left than one of those smaller lots holds.
+- `Engine.read(g, tokens)` puts a text through, up to 512 tokens at a time.
 - `Engine.advance(g, next, most)` puts `next` through together with up to `most` guesses from the draft head, and returns the tokens that follow. They are always the ones that taking the best token each time would give: guesses only save time.
 - `Engine.verify(g, next, guesses)` does the same with guesses from anywhere.
 - `Options { talks: N, pool: TOKENS }` holds N conversations side by side, which share memory for that many tokens. `Engine.choose(talk)` picks the one that the calls above are about.
 - `Engine.verify_all(g, turns)` takes several conversations further in one pass, and `Engine.guess_all(g, turns)` guesses for them. A pass holds 32 tokens, 8 at most of one conversation. On an M5 Max 32 take 62 ms, where 8 take 38 and one takes 30. `offer` and `accept` are the two halves of `verify_all`, for picking tokens some other way than by the best score.
 - `Engine.rewind(keep)` forgets the tokens after the first `keep`, so a shared start is not worked out twice. A model with running layers can only go back to nothing, or among the tokens the last `verify` kept.
 - `Engine.mark(g)` remembers the present point, and `Engine.back_to(g, keep)` returns to the last point it can reach with at most `keep` tokens in. A model with running layers needs marks for that, each a copy of its running memories (about 280 MB for the 27B); the last 4 are kept, and one more for every conversation after the first.
+- `Engine.share(g, from, keep)` starts the conversation chosen with the first `keep` tokens of conversation `from`, without reading them again. The two share the memory for them, and get a copy of a piece of it (1,024 tokens) only when one is about to write there. A model with running layers can share up to a mark. `Engine.sharable` says how many tokens that would be.
 - `Engine.pace(g, at, rounds)` is how long a token takes with `at` tokens before it, and `Engine.timings` splits that by kind of pass.
 
 [`llm-run`](../../apps/llm-run) is a small program on top of this, and [`llm-serve`](../../apps/llm-serve) a server.
@@ -45,11 +46,12 @@ A pass over several tokens reads the weights once, so it costs little more than 
 
 ## Reading a prompt
 
-`Engine.read` puts up to 128 tokens through in one pass. There the arithmetic is the limit rather than memory, so three things differ from the passes that write text:
+`Engine.read` puts 512 tokens through in one pass, or 128 where fewer are left. There the arithmetic is the limit rather than memory, so three things differ from the passes that write text:
 
-- **Numbers go in as single 16-bit floats**, without the second one for what was left out. That halves the work, and moves the scores after the prompt a little: by 0.16 at most over the 8 prompts below, and by about 0.05 as a rule after 300, 1,100 and 4,024 tokens alike.
-- **Attention** uses the tensor operation too, for matching and for mixing, on 1,024 positions at a time.
-- **Keys and values stay 32-bit floats.** Keeping them as 16-bit floats read 16% faster after 16,000 tokens on the M5 Max and no faster on the M3 Ultra, but took the largest score difference of ordinary writing from 0.007 to 0.18.
+- **Numbers go in as single 16-bit floats**, without the second one for what was left out. That halves the work, and moves the scores after the prompt a little: by 0.09 at most over the 8 prompts below.
+- **Attention** uses the tensor operation too, for matching and for mixing. A group of GPU threads takes 16 tokens of one head past every earlier position.
+- **Large lots** let the weights be unpacked a step ahead of the multiply that needs them.
+- **Keys and values are kept as 16-bit floats**, as MLX does. That halves the memory for a conversation and reads faster, and takes the largest score difference of ordinary writing from 0.007 to 0.23 (see below).
 
 When the model's two best tokens are nearly tied, a shift that small can choose the other one. After the 4,024-token prompt that happened once in 48 tokens on the M5 Max, at a gap of 0.03, and not on the M3 Ultra. To avoid it, open the engine with `together: 1`, which reads one token at a time and is many times slower.
 
@@ -65,10 +67,10 @@ Against MLX itself (`llm-run check`), on 8 prompts each, after every token in:
 
 | | tokens in | best next token differs | top-5 scores differ by at most | 64 tokens written per prompt |
 |---|---|---|---|---|
-| `mlx-community/Qwen3-0.6B-4bit` | 355 | never | 0.0002 | all 512 the same |
-| `mlx-community/Qwen3.8-27B-4bit` | 401 | never | 0.007 | all 512 the same |
+| `mlx-community/Qwen3-0.6B-4bit` | 355 | never | 0.053 | all 512 the same |
+| `mlx-community/Qwen3.8-27B-4bit` | 401 | never | 0.23 | all 512 the same |
 
-With the 27B prompts read in lots of up to 128 instead, the 64 tokens that follow were also the same for all 8, on both machines.
+With the 27B prompts read in lots instead, the 64 tokens that follow were also the same for all 8, on both machines.
 
 Scores run from about -20 to 30. The comparison is with MLX computing in 32-bit floats. MLX's default, 16-bit floats for the small numbers, disagrees with its own 32-bit run more than this engine does: it parts ways within 64 tokens on 4 of the 8 prompts with the small model and 3 of the 8 with the large one.
 
@@ -105,14 +107,14 @@ With guesses from the draft head, on the same seven texts (1,834 tokens written)
 | correcting given code | 30.2 | 108.5 | 6.6 |
 | **M3 Ultra** | 37.3 | **54.8** | 2.2 to 4.0 |
 
-Reading a prompt with the 27B, 128 tokens a pass:
+Reading a prompt with the 27B, 512 tokens a pass:
 
-| tokens a second | after 100 tokens | after 4,000 | after 16,000 | a 4,024-token prompt, start to end |
-|---|---|---|---|---|
-| M3 Ultra | 394 | 382 | 350 | 371 |
-| M5 Max | 707 | 710 | 596 | 642 |
+| tokens a second | after 100 tokens | after 4,000 | after 16,000 | 4,024 tokens, start to end | 8,000 tokens, start to end |
+|---|---|---|---|---|---|
+| M3 Ultra | 410 | 390 | 336 | 408 | 399 |
+| M5 Max | 900 | 838 | 662 | 893 | 860 |
 
-MLX, by the length of its lots, reads 260 to 440 on the M3 Ultra and 650 to 1,170 on the M5 Max, so on the M5 Max it is still well ahead.
+MLX, by the length of its lots, reads 260 to 440 on the M3 Ultra and 650 to 1,170 on the M5 Max, so on the M5 Max it is still ahead.
 
 The M5 Max slows by up to a tenth as it warms up, which is why its one-at-a-time figures here are below the table above. One token at a time, the large model is held back mostly by memory: a token reads about 14.4 GB of weights. On the M5 Max a kernel that does nothing else read 575 GB a second, which would allow about 40 tokens a second, so this engine is at about 84% of what one token at a time can reach there. The small one is mostly overhead, and there MLX is still ahead. What was learned getting this far:
 
@@ -122,11 +124,11 @@ The M5 Max slows by up to a tenth as it warms up, which is why its one-at-a-time
 
 ## Limits
 
-- **Prompts** on an M5 are read at about 60% of the best speed MLX reaches there. Most of the time goes to the large multiplies.
+- **Prompts** on an M5 are read at about three quarters of the best speed MLX reaches there. Most of the time goes to the large multiplies.
+- **Lots of 128 far into a text are slow on GPUs before the M5.** After 14,000 tokens an M3 Ultra reads 237 tokens a second that way, since attention gives its many cores too little to do side by side. Lots of 512 read about 340.
 - **Guessing right after a long read:** the draft head has nothing to go on until one more token is through, so the first token after a prompt is never guessed.
 - **Models:** the two families above, text only, in MLX's standard packing at 4 or 8 bits. Files that mix widths within a layer's feed-forward step, other families and unpacked weights are refused with a reason.
 - **Guessing** only works with always taking the best token, not with a temperature.
 - **Choosing by chance** (a temperature above 0) happens on the processor and costs about 2 ms a token. Always taking the best costs nothing extra.
-- **Memory:** keys and values are kept as 32-bit floats: 229 KB a token for Qwen3-0.6B, 131 KB for the 27B, plus about 280 MB for its running layers.
-- One conversation at a time. [`llm-serve`](../../apps/llm-serve) puts others in line.
+- **Memory:** keys and values are kept as 16-bit floats: 115 KB a token for Qwen3-0.6B, 66 KB for the 27B, plus about 280 MB for its running layers.
 - Not yet in a tagged release, so expect the API to change.

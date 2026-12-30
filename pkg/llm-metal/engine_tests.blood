@@ -470,19 +470,19 @@ fn long_text(hybrid: bool, small: llm.Kind) needs { metal.Driver, std.sys.Fs, st
     let toy = Toy.new(hybrid)
     let text: Vec<u32> = []
     let want: Vec<Vec<f64>> = []
-    for at in 0..262u64 {
+    for at in 0..1200u64 {
         text.push(((at * 31 + 7) % VOCAB).to_u32())
         want.push(toy.answer(text[at].to_u64(), at))
     }
-    let one = llm_metal.Engine.open(g, dir.path(), 300)?
-    for at in 0..262u64 {
+    let one = llm_metal.Engine.open(g, dir.path(), 1210)?
+    for at in 0..1200u64 {
         one.push(g, text[at], true)?
         assert apart(one.scores(g)?, want[at]) < 0.0005 && one.best(g)? == llm.best(one.scores(g)?)
     }
     one.close(g)
-    let e = llm_metal.Engine.open_with(g, dir.path(), 300, llm_metal.Options { together: 8 })?
-    // Long lots of 128, of odd sizes, and across the 256 mark.
-    for cut in [259u64, 40, 12, 170] {
+    let e = llm_metal.Engine.open_with(g, dir.path(), 1210, llm_metal.Options { together: 8 })?
+    // Long lots, of odd sizes and full ones, and on into the second page.
+    for cut in [1190u64, 259, 40, 12, 512, 641, 1025] {
         e.rewind(0)?
         e.read(g, text[0..cut])?
         assert e.filled() == cut
@@ -889,4 +889,117 @@ test "conversations side by side go as they do alone" (seed: u64) {
 
 test "conversations side by side with running layers go as they do alone" (seed: u64) {
     provide { metal.Driver, std.sys.Host } { side_by_side(seed, true)? }
+}
+
+fn close(got: Vec<f32>, want: Vec<f32>) { for i in 0..got.len() { assert (got[i] - want[i]).abs() < 0.01f32 } }
+
+/// Conversations that start with the same text take it over from one another, and then go their own ways.
+fn sharing(seed: u64, hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("llm-metal")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    if hybrid { write_hybrid(dir.path(), .BF16, false)? } else { write_model(dir.path(), .BF16, false, "qwen3")? }
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let dice = Dice { at: seed * 7919 + 17 }
+    let early = 20 + dice.below(80)
+    // Within a page, at its end, or well into the next.
+    let common = [900 + dice.below(100), 1024, 1500 + dice.below(100)][dice.below(3)]
+    let start: Vec<u32> = []
+    for _ in 0..common { start.push(dice.below(VOCAB).to_u32()) }
+    // The last goes on from an early point of that text.
+    let count: u64 = 4
+    let texts: Vec<Vec<u32>> = []
+    for t in 0..count {
+        let text = start.slice(0, if t == 3 { early } else { common })
+        for _ in 0..150 + dice.below(100) { text.push(dice.below(VOCAB).to_u32()) }
+        texts.push(text)
+    }
+    let steps: u64 = 6
+    let alone = llm_metal.Engine.open_with(g, dir.path(), 2000, llm_metal.Options { together: 8 })?
+    let want: Vec<Vec<f32>> = []
+    // The scores where each goes its own way. Later on, a running memory that was wrong would have faded.
+    let parting: Vec<Vec<f32>> = []
+    for t in 0..count {
+        let text = texts[t]
+        let own = if t == 3 { early } else { common }
+        alone.rewind(0)?
+        alone.read(g, text[0..own])?
+        alone.push(g, text[own], true)?
+        parting.push(alone.scores(g)?)
+        alone.read(g, text[own + 1..text.len() - steps])?
+        for i in text.len() - steps..text.len() {
+            alone.push(g, text[i], true)?
+            want.push(alone.scores(g)?)
+        }
+    }
+    alone.close(g)
+
+    let pages: u64 = 7
+    let e = llm_metal.Engine.open_with(g, dir.path(), 2000, llm_metal.Options { together: 8, talks: 3, pool: pages * 1024 })?
+    let n0 = texts[0].len()
+    e.read(g, start[0..early])?
+    e.mark(g)?
+    e.read(g, start[early..common])?
+    e.mark(g)?
+    e.read(g, texts[0][common..n0 - steps])?
+    e.push(g, texts[0][n0 - steps], true)?
+    close(e.scores(g)?, want[0])
+    let before = e.free()
+    e.choose(1)
+    assert e.share(g, 1, common)? == 0 && e.share(g, 2, common)? == 0
+    // Something else it had is forgotten.
+    e.read(g, texts[1][common..common + 9])?
+    assert e.share(g, 0, common + 5)? == (if hybrid { common } else { common + 5 })
+    assert e.back_to(g, common)? == common
+    assert before - e.free() <= 1024
+    // The third has it from the second.
+    e.choose(2)
+    assert e.share(g, 1, common)? == common
+    assert e.taken([0u64, 1, 2]) + e.free() == pages * 1024
+    // All go on, one after the other.
+    for t in 1..3u64 {
+        e.choose(t)
+        e.push(g, texts[t][common], true)?
+        close(e.scores(g)?, parting[t])
+        e.read(g, texts[t][common + 1..texts[t].len() - steps])?
+    }
+    for i in 1..steps / 2 {
+        e.choose(0)
+        e.push(g, texts[0][n0 - steps + i], true)?
+        close(e.scores(g)?, want[i])
+    }
+    // The first goes back into what the others still read, and writes something else there.
+    e.choose(0)
+    assert e.back_to(g, early)? == early
+    let last = texts[3].len()
+    e.push(g, texts[3][early], true)?
+    close(e.scores(g)?, parting[3])
+    e.read(g, texts[3][early + 1..last - steps])?
+    for i in 0..steps {
+        for t in [1u64, 0, 2] {
+            let text = texts[if t == 0 { 3 } else { t }]
+            e.choose(t)
+            e.push(g, text[text.len() - steps + i], true)?
+            close(e.scores(g)?, want[(if t == 0 { 3 } else { t }) * steps + i])
+        }
+    }
+    // What the first forgot is still a point the others can go back to.
+    e.choose(1)
+    assert e.back_to(g, common)? == common
+    for t in 0..3u64 {
+        e.choose(t)
+        e.rewind(0)?
+    }
+    assert e.free() == pages * 1024
+    // Nor is there anything left to share.
+    assert e.share(g, 0, common)? == 0
+    e.close(g)
+}
+
+test "conversations share how they start" (seed: u64) {
+    provide { metal.Driver, std.sys.Host } { sharing(seed, false)? }
+}
+
+test "conversations with running layers share how they start" (seed: u64) {
+    provide { metal.Driver, std.sys.Host } { sharing(seed, true)? }
 }

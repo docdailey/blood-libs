@@ -13,11 +13,30 @@ test "a chat request" {
 
 test "requests that can't be answered say why" {
     for body in ["", "[]", "{", "{}", "{\"messages\":3}", "{\"messages\":[{\"role\":\"user\"}]}", "{\"messages\":[]}"] { assert refusal(body).len() > 0 }
-    assert refusal("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"tools\":[{\"type\":\"function\"}]}").contains("tools")
-    assert refusal("{\"messages\":[{\"role\":\"tool\",\"content\":\"a\"}]}").contains("tool")
+    assert refusal("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"tools\":[{\"type\":\"web_search\"}]}").contains("tools")
+    assert refusal("{\"messages\":[{\"role\":\"robot\",\"content\":\"a\"}]}").contains("robot")
     assert refusal("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\"}]}]}").contains("text parts")
     assert refusal("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"temperature\":-1}").contains("temperature")
     assert refusal("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"n\":2}").contains("one reply")
+}
+
+test "a request with tools" {
+    let tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"look\",\"parameters\":{}}}]"
+    let calls = "{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"hm\",\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"look\",\"arguments\":\"{\\\"at\\\":\\\"x\\\",\\\"n\\\":[1,2]}\"}}]}"
+    let messages = "\"messages\":[{\"role\":\"user\",\"content\":\"a\"},$calls,{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"r\"}]"
+    let a = llm_serve.Ask.from_json(std.bytes.of_str("{$messages,$tools,\"parallel_tool_calls\":false}"))?
+    assert a.tools.len() == 1 && a.tools[0] == "{\"type\": \"function\", \"function\": {\"name\": \"look\", \"parameters\": {}}}"
+    assert a.must.is_none() && !a.several && a.turns[1].thoughts == "hm" && a.turns[1].text == "" && a.turns[2].role == "tool"
+    assert a.turns[1].calls == [llm.Call { name: "look", inputs: [llm.Input { name: "at", value: "x" }, llm.Input { name: "n", value: "[1, 2]" }] }]
+    let b = llm_serve.Ask.from_json(std.bytes.of_str("{$messages,$tools,\"tool_choice\":\"required\"}"))?
+    assert b.must == .Some("") && b.several
+    let c = llm_serve.Ask.from_json(std.bytes.of_str("{$messages,$tools,\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"look\"}}}"))?
+    assert c.must == .Some("look")
+    assert llm_serve.Ask.from_json(std.bytes.of_str("{$messages,$tools,\"tool_choice\":\"none\"}"))?.tools.len() == 0
+    assert refusal("{$messages,$tools,\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"other\"}}}").contains("other")
+    assert refusal("{$messages,$tools,\"tool_choice\":\"required\",\"reasoning_effort\":\"low\"}").contains("thinks")
+    let e = llm_serve.Ask.from_json(std.bytes.of_str("{$messages,\"reasoning_effort\":\"low\"}"))?
+    assert e.think && e.effort == "low"
 }
 
 /// Any text, cut into any pieces, ends where the first stop text starts.

@@ -1,0 +1,79 @@
+namespace llm.tests
+
+const TEMPLATE: str = "preserve_thinking reasoning_effort <function= <tool_response>"
+
+test "tools, calls and what came of them, written out" {
+    let s = llm.Style.of("qwen3_5", TEMPLATE)
+    assert s.calls && s.keeps && s.efforts && !llm.Style.of("qwen3", "<tool_call>").calls
+    let bytes = std.bytes.of_str("{\"type\":\"function\",\"function\":{\"name\":\"add\",\"about\":[1,2.50,true,null,\"\\u00e9\"]}}")
+    let tool = llm.plain_json(std.json.Cursor.new(bytes.view_of()))?
+    assert tool == "{\"type\": \"function\", \"function\": {\"name\": \"add\", \"about\": [1, 2.50, true, null, \"é\"]}}"
+    let calls: Vec<llm.Call> = [llm.Call { name: "add", inputs: [llm.Input { name: "a", value: "1" }, llm.Input { name: "b", value: "x\ny" }] }, llm.Call { name: "now", inputs: [] }]
+    let turns: Vec<llm.Turn> = [
+        llm.Turn { role: "system", text: " Be brief. " },
+        llm.Turn { role: "user", text: "go" },
+        llm.Turn { role: "assistant", text: "", thoughts: "hm", calls },
+        llm.Turn { role: "tool", text: "3" },
+        llm.Turn { role: "tool", text: "noon" },
+    ]
+    let how = llm.Script { tools: [tool.clone()] }
+    let all = s.prompt(turns.view_of(), how)
+    assert all.starts_with(s.preface(turns.view_of(), how))
+    assert all.starts_with("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n$tool\n</tools>\n\nIf you choose")
+    assert all.ends_with("</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\nhm\n</think>\n\n<tool_call>\n<function=add>\n<parameter=a>\n1\n</parameter>\n<parameter=b>\nx\ny\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=now>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n3\n</tool_response>\n<tool_response>\nnoon\n</tool_response><|im_end|>\n<|im_start|>assistant\n")
+    assert s.preface(turns.view_of(), llm.Script { think: true, effort: "low" }).contains("set to low") && s.preface(turns[1..2], llm.Script {}) == ""
+}
+
+fn draw(mut at: u64, n: u64) -> u64 {
+    at = (at * 1_103_515_245 + 12_345) % 2_147_483_648
+    at / 65_536 % n
+}
+
+/// Any calls after any text, written as a model writes them and cut into any pieces, come out as they went in, even
+/// with the marks of a call inside an input.
+test "calls are found across pieces" (seed: u64) {
+    let at = seed * 7919 + 17
+    let bits = ["a", " ", "\n", "é", "<", "</tool_call>", "</parameter>", "</function>", "<tool_call>", "{\"b\": 1}", "<parameter", ">", "=", "\n\n"]
+    for _ in 0..100u64 {
+        let text = ["", "I'll look.", "a < b", "<tool", "é\n\nx"][draw(mut at, 5)].clone()
+        let calls: Vec<llm.Call> = []
+        for i in 0..draw(mut at, 4) {
+            let inputs: Vec<llm.Input> = []
+            for j in 0..draw(mut at, 3) {
+                let value = ""
+                for _ in 0..draw(mut at, 6) { value.push(bits[draw(mut at, bits.len())]) }
+                // Marks that make sense where they are can't be told from the real ones.
+                let bare = value.replace(" ", "").replace("\n", "")
+                if bare.contains("</parameter></function></tool_call>") || bare.contains("</parameter><parameter=") { value = "z" }
+                if value.contains("</parameter>") && value.ends_with("\n") || value.trim().ends_with("</parameter>") { value.push("z") }
+                inputs.push(llm.Input { name: "p$j", value })
+            }
+            calls.push(llm.Call { name: "do_$i", inputs })
+        }
+        let whole = llm.Style.of("qwen3_5", TEMPLATE).prompt([llm.Turn { role: "assistant", text: text.clone(), calls: calls.clone() }], llm.Script {})
+        let from = whole.find("</think>\n\n")? + 10
+        let reply = whole[from..whole.find("<|im_end|>")?].clone()
+        let c = llm.Calls.new()
+        let got = ""
+        let done: u64 = 0
+        while done < reply.len() {
+            let to = reply.floor_char_boundary(std.num.min(reply.len(), done + 2 + draw(mut at, 9)))
+            got.push(c.feed(reply[done..to]))
+            done = to
+        }
+        got.push(c.finish())
+        assert got == text
+        assert c.found == calls
+    }
+}
+
+test "a call that isn't finished, and inputs as JSON" {
+    let c = llm.Calls.new()
+    assert c.feed("Well. <tool_call>\n<function=f>\n<parameter=a>\n1") == "Well." && c.found.len() == 0
+    assert c.finish() == "<tool_call>\n<function=f>\n<parameter=a>\n1" && c.found.len() == 0
+    let d = llm.Calls.new()
+    assert d.feed("<tool_call>\n<function=f>\n<parameter=n>\n12\n</parameter>\n<parameter=s>\n12\n</parameter>\n<parameter=o>\n{\"k\":[1]}\n</parameter>\n<parameter=t>\nnot json\n</parameter>\n</function>") == ""
+    assert d.finish() == "" && d.found.len() == 1
+    let tool = "{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"type\": \"object\", \"properties\": {\"n\": {\"type\": \"integer\"}, \"s\": {\"type\": \"string\"}}}}}"
+    assert d.found[0].to_json(tool) == "{\"n\": 12, \"s\": \"12\", \"o\": {\"k\": [1]}, \"t\": \"not json\"}"
+}

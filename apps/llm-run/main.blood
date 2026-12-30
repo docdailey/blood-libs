@@ -6,6 +6,7 @@ priv const USAGE: str = "usage: llm-run run MODEL [--max N] [--temp T] [--top-p 
        llm-run check MODEL FORWARD.json
        llm-run race MODEL HEAD CASES.json [TOKENS] [GUESSES] [WORTH...]
        llm-run profile MODEL [TOKENS] [TOGETHER]
+       llm-run read MODEL TOKENS [HEAD]
        llm-run check-tokens MODEL CASES.jsonl
 "
 
@@ -240,6 +241,34 @@ priv fn profile(dir: str, tokens: u64, together: u64) -> u8 needs { std.sys.Fs, 
     0
 }
 
+/// `read MODEL TOKENS [HEAD]`: how fast a long text goes in, for every 1024 tokens of it.
+priv fn reading(dir: str, tokens: u64, head: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fails { std.sys.IoError, llm.Error, metal.Error } {
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let e = llm_metal.Engine.open_with(g, dir, tokens + 8, llm_metal.Options { draft: head.clone() })?
+    let text: Vec<u32> = []
+    for i in 0..tokens { text.push(((i * 7919 + 13) % std.num.min(e.settings.vocabulary, 50_000)).to_u32()) }
+    // Brings the weights in.
+    e.read(g, text[0..std.num.min(tokens, 256)])?
+    e.rewind(0)?
+    let start = std.perf.now_ns()
+    let from: u64 = 0
+    while from < tokens {
+        let to = std.num.min(from + 1024, tokens)
+        let gpu = e.gpu_ns
+        let guess = e.guess_ns
+        let clock = std.perf.now_ns()
+        e.read(g, text[from..to])?
+        let took = std.perf.now_ns() - clock
+        say("  $from to $to: ${round1(per_second(to - from, took))} tokens a second, ${round1(ms(took))} ms by the clock, ${round1(ms(e.gpu_ns - gpu - (e.guess_ns - guess)))} on the GPU and ${round1(ms(e.guess_ns - guess))} for the draft head\n")?
+        from = to
+    }
+    let all = std.perf.now_ns() - start
+    say("$tokens tokens in ${round1(ms(all))} ms: ${round1(per_second(tokens, all))} a second\n")?
+    e.close(g)
+    0
+}
+
 priv struct Ask { dir: str, prompt: str, most: u64 = 256, room: u64 = 4096, how: llm.Sampling = llm.Sampling {}, think: bool = false, raw: bool = false, draft: str = "", guesses: u64 = 7 }
 
 /// `run MODEL PROMPT`: answers a prompt, writing the text as it comes.
@@ -253,7 +282,9 @@ priv fn run(a: Ask) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fail
     let e = llm_metal.Engine.open_with(g, a.dir, a.room, llm_metal.Options { draft: if greedy { a.draft.clone() } else { "" } })?
     let ready = std.perf.now_ns()
     let turns: Vec<llm.Turn> = [llm.Turn { role: "user", text: a.prompt.clone() }]
-    let ids = tok.encode(if a.raw { a.prompt.clone() } else { llm.chatml(turns, llm.opening(e.settings.family, a.think)) })
+    let template = std.path.join(a.dir, "chat_template.jinja")
+    let style = llm.Style.of(e.settings.family, if std.sys.Fs.exists(template)? { std.sys.Fs.read_text(template) catch { std.Malformed { .. } => "", _ => ? } } else { "" })
+    let ids = tok.encode(if a.raw { a.prompt.clone() } else { "${style.prompt(turns, llm.Script { think: a.think })}${style.opening(a.think)}" })
     if ids.len() == 0 { return 2 }
     let stop: Vec<u32> = e.settings.stop.clone()
     for name in ["<|im_end|>", "<|endoftext|>"] { if tok.mark(name) is .Some(id) && !stop.contains(id) { stop.push(id) } }
@@ -317,7 +348,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
     try {
         provide { metal.Driver } {
-            if args.len() == 3 && args[0] == "check-tokens" { check_tokens(args[1], args[2])? } else if args.len() == 3 && args[0] == "check" { check(args[1], args[2])? } else if args.len() >= 2 && args[0] == "profile" { profile(args[1], whole(args, 2, 100)?, whole(args, 3, 1)?)? } else if args.len() >= 4 && args[0] == "race" { race(args[1], args[2], args[3], whole(args, 4, 256)?, whole(args, 5, 7)?, if args.len() > 6 { [std.num.parse_f64(w)? for w in args.slice(6, args.len())] } else { [0.25] })? } else if args.len() >= 3 && args[0] == "run" && asked(args)? is .Some(a) { run(a)? } else {
+            if args.len() == 3 && args[0] == "check-tokens" { check_tokens(args[1], args[2])? } else if args.len() == 3 && args[0] == "check" { check(args[1], args[2])? } else if args.len() >= 2 && args[0] == "profile" { profile(args[1], whole(args, 2, 100)?, whole(args, 3, 1)?)? } else if args.len() >= 3 && args[0] == "read" { reading(args[1], whole(args, 2, 8192)?, if args.len() > 3 { args[3] } else { "" })? } else if args.len() >= 4 && args[0] == "race" { race(args[1], args[2], args[3], whole(args, 4, 256)?, whole(args, 5, 7)?, if args.len() > 6 { [std.num.parse_f64(w)? for w in args.slice(6, args.len())] } else { [0.25] })? } else if args.len() >= 3 && args[0] == "run" && asked(args)? is .Some(a) { run(a)? } else {
                 std.sys.Stdio.eprintln(USAGE)
                 2
             }

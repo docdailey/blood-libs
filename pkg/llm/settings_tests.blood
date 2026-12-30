@@ -49,11 +49,13 @@ test "picking the next token" {
 }
 
 // What Qwen 3's own template writes for these.
+fn write(turns: Vec<llm.Turn>, s: llm.Style, think: bool) -> str { "${s.prompt(turns, llm.Script { think })}${s.opening(think)}" }
 test "a conversation written out" {
+    let old = llm.Style.of("qwen3", "")
     let ask: Vec<llm.Turn> = [llm.Turn { role: "user", text: "What is 2 + 2? Answer with one word." }]
-    assert llm.chatml(ask, llm.opening("qwen3", false)) == "<|im_start|>user\nWhat is 2 + 2? Answer with one word.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    assert write(ask, old, false) == "<|im_start|>user\nWhat is 2 + 2? Answer with one word.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     let more: Vec<llm.Turn> = [llm.Turn { role: "system", text: "Be brief." }, llm.Turn { role: "user", text: "List three colors." }]
-    assert llm.chatml(more, llm.opening("qwen3", true)) == "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nList three colors.<|im_end|>\n<|im_start|>assistant\n"
+    assert write(more, old, true) == "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nList three colors.<|im_end|>\n<|im_start|>assistant\n"
     // Qwen 3.5 and later open the thinking block themselves.
-    assert llm.chatml(ask, llm.opening("qwen3_5", true)) == "<|im_start|>user\nWhat is 2 + 2? Answer with one word.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    assert write(ask, llm.Style.of("qwen3_5", ""), true) == "<|im_start|>user\nWhat is 2 + 2? Answer with one word.<|im_end|>\n<|im_start|>assistant\n<think>\n"
 }

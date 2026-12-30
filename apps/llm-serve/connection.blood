@@ -4,7 +4,7 @@ namespace llm_serve
 /// What every connection needs to know.
 pub struct Shop {
     pub name: str
-    pub family: str
+    pub style: llm.Style
     pub room: u64
     pub tok: llm.Tokenizer
     /// The mark that ends a model's thinking, if it has one.
@@ -93,6 +93,16 @@ priv fn usage(asked: u64, made: u64, reused: u64) -> str { "\"usage\":{\"prompt_
 /// What has become of a reply so far.
 priv struct Reply { text: str = "", thoughts: str = "", thinking: bool, made: u64 = 0, reused: u64 = 0, full: bool = false }
 
+/// The description of the tool called `name`, or "".
+priv fn tool_named(tools: Vec<str>, name: str) -> str {
+    for t in tools {
+        let bytes = std.bytes.of_str(t)
+        let same = try { std.json.Cursor.new(bytes.view_of()).field("function")?.field("name")?.as_str()? == name } catch { std.json.Bad { .. } => false }
+        if same { return t.clone() }
+    }
+    ""
+}
+
 priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>, id: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let ask = try { Ask.from_json(body)? } catch {
         Refused.Bad { why } => {
@@ -100,20 +110,30 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
             return
         },
     }
-    let opening = llm.opening(shop.family, ask.think)
-    let ids = shop.tok.encode(llm.chatml(ask.turns.view_of(), opening))
+    if ask.tools.len() > 0 && !shop.style.calls {
+        refuse(fd, 400, "this model wasn't trained to call tools in a way this server knows")
+        return
+    }
+    let how = llm.Script { think: ask.think, effort: ask.effort, tools: ask.tools.clone() }
+    let prompt = shop.style.prompt(ask.turns.view_of(), how)
+    // A reply that must call a tool gets the start of the call written for it.
+    let start = if ask.must is .Some(name) { "<tool_call>\n<function=$name${if name.is_empty() { "" } else { ">\n" }}" } else { "" }
+    let ids = shop.tok.encode("$prompt${shop.style.opening(ask.think)}$start")
     if ids.len() >= shop.room {
         refuse(fd, 400, "the conversation is ${ids.len()} tokens long; there is room for ${shop.room}")
         return
     }
-    // The next message comes with this conversation up to here, and then the reply without its opening.
-    let lasting = shop.tok.encode(llm.chatml(ask.turns.view_of(), "")).len()
+    // The next message comes with this conversation up to here, and then the reply. Some models see that with its
+    // opening, unless there were thoughts, and others without.
+    let lasting = if shop.style.keeps && !ask.think { ids.len() - 1 } else { shop.tok.encode(prompt).len() }
+    // Other conversations may start with the same tools and instructions.
+    let common = shop.tok.encode(shop.style.preface(ask.turns.view_of(), how)).len()
     let asked = ids.len()
     let said = std.sync.Channel.new<Said>(0)
     defer std.sync.Channel.release(move said)
     // Closing it tells the GPU's task that nobody listens any more.
     defer std.sync.Channel.close(said)
-    match jobs.send(move Job { ids, lasting, most: ask.most, how: ask.how, out: said.sink() }) {
+    match jobs.send(move Job { ids, lasting, common, most: ask.most, how: ask.how, out: said.sink() }) {
         .Ok(_) => {},
         .Err(e) => {
             let job = match move e {
@@ -139,6 +159,10 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
     let r = Reply { thinking: ask.think }
     let letters = llm.Stream.new()
     let ending = Ending.new(ask.stops)
+    let tools = ask.tools.len() > 0
+    let calls = llm.Calls.new()
+    let _ = calls.feed(start)
+    let called: Vec<str> = []
     let over = false
     while !over {
         let heard = said.recv() catch { std.sync.ChannelClosed { .. } => Said.Failed { why: "the model has stopped" } }
@@ -160,7 +184,7 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
                     if r.thinking {
                         r.thoughts.push(part)
                         if ask.stream { events.send(mut tx, piece(head, "reasoning_content", part)) }
-                    } else { new.push(ending.feed(part)) }
+                    } else { new.push(ending.feed(if tools { calls.feed(part) } else { part })) }
                 }
             },
             .Done { full, reused } => {
@@ -168,7 +192,8 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
                 r.reused = reused
                 over = true
                 if !r.thinking {
-                    new.push(ending.feed(letters.finish()))
+                    let last = letters.finish()
+                    new.push(ending.feed(if tools { "${calls.feed(last)}${calls.finish()}" } else { last }))
                     new.push(ending.finish())
                 }
             },
@@ -186,11 +211,22 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
         if ending.ended { over = true }
         if ask.stream {
             if new.len() > 0 { events.send(mut tx, piece(head, "content", new)) }
+        }
+        if tools {
+            while called.len() < calls.found.len() && (ask.several || called.len() == 0) {
+                let call = calls.found[called.len()]
+                let text = "\"id\":\"call_$born${id}_${called.len()}\",\"type\":\"function\",\"function\":{\"name\":${quoted(call.name)},\"arguments\":${quoted(call.to_json(tool_named(ask.tools, call.name)))}}"
+                if ask.stream { events.send(mut tx, "$head,\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":${called.len()},$text}]},\"finish_reason\":null}]}") }
+                called.push("{$text}")
+            }
+            if called.len() > 0 && !ask.several { over = true }
+        }
+        if ask.stream {
             if tx.len() > 0 && !send(fd, tx) { return }
             tx.clear()
         }
     }
-    let why = if r.full && !ending.ended { "length" } else { "stop" }
+    let why = if r.full && !ending.ended && (ask.several || called.len() == 0) { "length" } else if called.len() > 0 { "tool_calls" } else { "stop" }
     if ask.stream {
         events.send(mut tx, "$head,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"$why\"}]}")
         if ask.count { events.send(mut tx, "$head,\"choices\":[],${usage(asked, r.made, r.reused)}}") }
@@ -198,7 +234,8 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
         let _ = send(fd, tx)
     } else {
         let thoughts = if ask.think { ",\"reasoning_content\":${quoted(r.thoughts)}" } else { "" }
-        reply(fd, 200, "$head,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${quoted(r.text)}$thoughts},\"finish_reason\":\"$why\"}],${usage(asked, r.made, r.reused)}}")
+        let calling = if called.len() > 0 { ",\"tool_calls\":[${std.text.join(called, ",")}]" } else { "" }
+        reply(fd, 200, "$head,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${if called.len() > 0 && r.text.is_empty() { "null" } else { quoted(r.text) }}$thoughts$calling},\"finish_reason\":\"$why\"}],${usage(asked, r.made, r.reused)}}")
     }
 }
 

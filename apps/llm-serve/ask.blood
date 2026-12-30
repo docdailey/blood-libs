@@ -16,6 +16,14 @@ pub struct Ask {
     /// Texts that end the reply, and are not part of it.
     pub stops: Vec<str>
     pub think: bool
+    /// How hard to think: `low`, `medium` or `xhigh`.
+    pub effort: str
+    /// The tools the model may call, each described in JSON.
+    pub tools: Vec<str>
+    /// The reply must call a tool: this one, or any for "".
+    pub must: Option<str>
+    /// The reply may call several tools.
+    pub several: bool
 }
 
 priv fn bad(why: str) -> Refused { Refused.Bad { why: why.clone() } }
@@ -37,13 +45,70 @@ priv fn text_of(c: std.json.Cursor) -> str fails { std.json.Bad, Refused } {
     all
 }
 
+/// The tools a message from the assistant called.
+priv fn calls_of(m: std.json.Cursor) -> Vec<llm.Call> fails { std.json.Bad, Refused } {
+    let out: Vec<llm.Call> = []
+    let .Some(found) = m.opt_field("tool_calls")? else { return out }
+    let list = found
+    if list.kind()? == .Null { return out }
+    while list.next_elem()? is .Some(one) {
+        let f = one.field("function")?
+        let name = f.field("name")?.as_str()?
+        // The inputs are JSON within a string, though some send them as they are.
+        let given = f.opt_field("arguments")?
+        let text = ""
+        if given is .Some(a) { text = match a.kind()? {
+            .Str => a.as_str()?,
+            .Null => "",
+            _ => llm.plain_json(a)?,
+        } }
+        let inputs: Vec<llm.Input> = []
+        if !text.trim().is_empty() {
+            let bytes = std.bytes.of_str(text)
+            let all = std.json.Cursor.new(bytes.view_of())
+            if all.kind()? != .Object { fail bad("the arguments of a tool call must be a JSON object") }
+            while all.next_field()? is .Some(x) {
+                let value = if x.value.kind()? == .Str { x.value.as_str()? } else { llm.plain_json(x.value)? }
+                inputs.push(llm.Input { name: x.key_str()?, value })
+            }
+        }
+        out.push(llm.Call { name, inputs })
+    }
+    out
+}
+
+/// The tools a reply may call, and whether it has to.
+priv fn tools_of(c: std.json.Cursor) -> (Vec<str>, Option<str>) fails { std.json.Bad, Refused } {
+    let tools: Vec<str> = []
+    let names: Vec<str> = []
+    let .Some(found) = c.opt_field("tools")? else { return (tools, .None) }
+    let list = found
+    if list.kind()? == .Null { return (tools, .None) }
+    while list.next_elem()? is .Some(t) {
+        if t.str_or("type", "function")? != "function" { fail bad("only tools of type \"function\" are supported") }
+        names.push(t.field("function")?.field("name")?.as_str()?)
+        tools.push(llm.plain_json(t)?)
+    }
+    if tools.len() == 0 { return (tools, .None) }
+    let .Some(choice) = c.opt_field("tool_choice")? else { return (tools, .None) }
+    match choice.kind()? {
+        .Null => return (tools, .None),
+        .Str => match choice.as_str()? {
+            "none" => return ([], .None),
+            "auto" => return (tools, .None),
+            "required" => return (tools, .Some("")),
+            _ => fail bad("tool_choice must be none, auto, required or one of the tools"),
+        },
+        _ => {},
+    }
+    let name = choice.field("function")?.field("name")?.as_str()?
+    if !names.contains(name) { fail bad("tool_choice names a tool that isn't there: $name") }
+    (tools, .Some(name))
+}
+
 priv fn read(body: [u8]) -> Ask fails { std.json.Bad, Refused } {
     let c = std.json.Cursor.new(body)
     // Asked for but not done would be worse than refused.
-    if c.opt_field("tools")? is .Some(t) {
-        let some = t
-        if some.kind()? == .Array && some.next_elem()?.is_some() { fail bad("tools are not supported") }
-    }
     if c.u64_or("n", 1)? != 1 { fail bad("only one reply at a time (n = 1) is supported") }
     if c.opt_field("response_format")? is .Some(f) { if f.str_or("type", "text")? != "text" { fail bad("only plain text replies are supported") } }
     let turns: Vec<llm.Turn> = []
@@ -51,11 +116,16 @@ priv fn read(body: [u8]) -> Ask fails { std.json.Bad, Refused } {
     while list.next_elem()? is .Some(m) {
         let given = m.field("role")?.as_str()?
         let role = if given == "developer" { "system" } else { given }
-        if role != "system" && role != "user" && role != "assistant" { fail bad("messages from \"$role\" are not supported") }
+        if role != "system" && role != "user" && role != "assistant" && role != "tool" { fail bad("messages from \"$role\" are not supported") }
         if role == "system" && turns.len() > 0 { fail bad("a system message can only come first") }
-        turns.push(llm.Turn { role, text: text_of(m.field("content")?)? })
+        let calls = if role == "assistant" { calls_of(m)? } else { [] }
+        // A message that only calls tools needs no text.
+        let content: Option<std.json.Cursor> = if calls.len() > 0 { m.opt_field("content")? } else { .Some(m.field("content")?) }
+        let text = if content is .Some(found) { text_of(found)? } else { "" }
+        turns.push(llm.Turn { role, text, thoughts: if m.opt_field("reasoning_content")? is .Some(r) { text_of(r)? } else { "" }, calls })
     }
     if turns.len() == 0 { fail bad("there are no messages") }
+    let (tools, must) = tools_of(c)?
     let how = llm.Sampling { temperature: c.f64_or("temperature", 0.0)?, top_p: c.f64_or("top_p", 1.0)?, top_k: c.u64_or("top_k", 0)?, seed: c.u64_or("seed", 1)? }
     if !(how.temperature >= 0.0 && how.temperature <= 2.0) { fail bad("temperature must be from 0 to 2") }
     if !(how.top_p > 0.0 && how.top_p <= 1.0) { fail bad("top_p must be above 0 and at most 1") }
@@ -69,9 +139,21 @@ priv fn read(body: [u8]) -> Ask fails { std.json.Bad, Refused } {
         }
     }
     for s in stops { if s.is_empty() { fail bad("a stop text can't be empty") } }
-    let think = if c.opt_field("chat_template_kwargs")? is .Some(k) { k.bool_or("enable_thinking", false)? } else { false }
+    let effort = c.str_or("reasoning_effort", "")?
+    let think = effort != "" && effort != "none"
+    if c.opt_field("chat_template_kwargs")? is .Some(k) {
+        think = k.bool_or("enable_thinking", think)?
+        effort = k.str_or("reasoning_effort", effort)?
+    }
+    effort = match effort {
+        "low" => "low",
+        "minimal" => "low",
+        "medium" => "medium",
+        _ => "xhigh",
+    }
+    if think && must.is_some() { fail bad("a reply can't be made to call a tool while it thinks first") }
     let count = if c.opt_field("stream_options")? is .Some(o) { o.bool_or("include_usage", false)? } else { false }
-    Ask { turns, stream: c.bool_or("stream", false)?, count, most: c.u64_or("max_completion_tokens", c.u64_or("max_tokens", 0)?)?, how, stops, think }
+    Ask { turns, stream: c.bool_or("stream", false)?, count, most: c.u64_or("max_completion_tokens", c.u64_or("max_tokens", 0)?)?, how, stops, think, effort, tools, must, several: c.bool_or("parallel_tool_calls", true)? }
 }
 
 /// Reads a request's body.

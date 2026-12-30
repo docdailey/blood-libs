@@ -58,7 +58,14 @@ priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.
     let e = llm_metal.Engine.open_with(g, s.dir, s.room, llm_metal.Options { draft: s.draft.clone(), talks: s.talks, pool: std.num.max(s.memory, s.room) })?
     let stop: Vec<u32> = e.settings.stop.clone()
     for name in ["<|im_end|>", "<|endoftext|>"] { if tok.mark(name) is .Some(id) && !stop.contains(id) { stop.push(id) } }
-    let shop = Shop { name: s.name.clone(), family: e.settings.family.clone(), room: s.room, thought: tok.mark("</think>"), tok }
+    // How to write a conversation out is in a file beside the model, and in an older place for some.
+    let template = ""
+    for name in ["chat_template.jinja", "tokenizer_config.json"] {
+        let path = std.path.join(s.dir, name)
+        if template.is_empty() && std.sys.Fs.exists(path)? { template = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => "", _ => ? } }
+    }
+    let style = llm.Style.of(e.settings.family, template)
+    let shop = Shop { name: s.name.clone(), style, room: s.room, thought: tok.mark("</think>"), tok }
     // Bringing the weights in takes a while the first time, so do it before anyone waits.
     e.push(g, stop[0], true)?
     e.rewind(0)?

@@ -1,18 +1,288 @@
-/// A conversation written out the way a model was trained to read one.
+/// A conversation written out the way a model was trained to read one, and the tool calls in what it answers.
 namespace llm
 
-/// One message. `role` is `system`, `user` or `assistant`.
-pub struct Turn { pub role: str, pub text: str }
+/// One message. `role` is `system`, `user`, `assistant` or `tool`, for what a tool gave back.
+pub struct Turn {
+    pub role: str
+    pub text: str
+    /// What the assistant thought before its reply, if known.
+    pub thoughts: str = ""
+    /// The tools the assistant called.
+    pub calls: Vec<Call> = []
+}
 
-/// What a model of this `family` expects at the start of its reply, to think first or to answer directly.
-pub fn opening(family: str, think: bool) -> str { if !think { "<think>\n\n</think>\n\n" } else if family == "qwen3" { "" } else { "<think>\n" } }
+/// A call of a tool. Each input's `value` is as the model writes it: a text as it is, anything else as JSON.
+@derive(Eq, Show) pub struct Call { pub name: str, pub inputs: Vec<Input> }
+@derive(Eq, Show) pub struct Input { pub name: str, pub value: str }
 
-/// The conversation in ChatML, as Qwen and others read it, ending where the assistant's next reply starts.
-/// The reply then begins with `opening`, from [[opening]].
-pub fn chatml(turns: [Turn], opening: str) -> str {
-    let s = ""
-    for t in turns { s.push("<|im_start|>${t.role}\n${t.text}<|im_end|>\n") }
-    s.push("<|im_start|>assistant\n")
-    s.push(opening)
-    s
+/// How to write out a conversation. `effort`: how hard to think, `low`, `medium` or `xhigh`. `tools`: what the model
+/// can call, each described in JSON, as [[plain_json]] writes it.
+pub struct Script { pub think: bool = false, pub effort: str = "xhigh", pub tools: Vec<str> = [] }
+
+/// What a model's own chat template does that others don't.
+pub struct Style {
+    pub family: str
+    /// It is told how hard to think.
+    pub efforts: bool
+    /// It sees what it thought in earlier replies, not just in those since the last question.
+    pub keeps: bool
+    /// It was trained to call tools the way [[Style.prompt]] writes them.
+    pub calls: bool
+}
+
+/// The style of a model of this `family` with this chat template, in the Jinja language, or "" if it isn't known.
+pub fn Style.of(family: str, template: str) -> Style {
+    Style { family: family.clone(), efforts: template.contains("reasoning_effort"), keeps: template.contains("preserve_thinking"), calls: template.contains("<function=") && template.contains("<tool_response>") }
+}
+
+/// What a model is given of its reply: a place to think first, or a sign that it is to answer directly.
+pub fn Style.opening(s: Style, think: bool) -> str { if !think { "<think>\n\n</think>\n\n" } else if s.family == "qwen3" { "" } else { "<think>\n" } }
+
+priv const HARD: str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+priv const EASY: str = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
+/// What follows the list of tools. Models were trained on these very words.
+priv const HOW_TO_CALL: str = """
+If you choose to call a function ONLY reply in the following format with NO suffix:
+
+<tool_call>
+<function=example_function_name>
+<parameter=example_parameter_1>
+value_1
+</parameter>
+<parameter=example_parameter_2>
+This is the value for the second parameter
+that can span
+multiple lines
+</parameter>
+</function>
+</tool_call>
+
+<IMPORTANT>
+Reminder:
+- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags
+- Required parameters MUST be specified
+- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
+- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
+</IMPORTANT>
+"""
+
+/// What comes before the first question: how hard to think, the tools, and the system message. "" without any.
+pub fn Style.preface(s: Style, turns: [Turn], how: Script) -> str {
+    let parts: Vec<str> = []
+    if s.efforts && how.think {
+        if how.effort == "xhigh" { parts.push(HARD.clone()) }
+        if how.effort == "low" { parts.push(EASY.clone()) }
+    }
+    if how.tools.len() > 0 { parts.push("# Tools\n\nYou have access to the following functions:\n\n<tools>\n${std.text.join(how.tools, "\n")}\n</tools>\n\n${HOW_TO_CALL.trim()}") }
+    if turns.len() > 0 && turns[0].role == "system" && !turns[0].text.trim().is_empty() { parts.push(turns[0].text.trim()) }
+    if parts.len() == 0 { return "" }
+    "<|im_start|>system\n${std.text.join(parts, "\n\n")}<|im_end|>\n"
+}
+
+/// The conversation in ChatML, as Qwen's models read it, up to where the assistant's next reply starts. That then begins
+/// with [[Style.opening]].
+pub fn Style.prompt(s: Style, turns: [Turn], how: Script) -> str {
+    let out = s.preface(turns, how)
+    // Replies since the last question are one piece of work, whose thoughts every model gets to see.
+    let asked: u64 = 0
+    for i in 0..turns.len() { if turns[i].role == "user" { asked = i } }
+    for i in 0..turns.len() {
+        let t = turns[i]
+        let text = t.text.trim()
+        if t.role == "system" { continue }
+        if t.role == "tool" {
+            if i == 0 || turns[i - 1].role != "tool" { out.push("<|im_start|>user") }
+            out.push("\n<tool_response>\n$text\n</tool_response>")
+            if i + 1 == turns.len() || turns[i + 1].role != "tool" { out.push("<|im_end|>\n") }
+            continue
+        }
+        out.push("<|im_start|>${t.role}\n")
+        if t.role == "assistant" && (s.keeps || i > asked && (s.calls || !t.thoughts.trim().is_empty())) { out.push("<think>\n${t.thoughts.trim()}\n</think>\n\n") }
+        out.push(text)
+        for j in 0..t.calls.len() {
+            if j > 0 { out.push("\n") } else if !text.is_empty() { out.push("\n\n") }
+            out.push("<tool_call>\n<function=${t.calls[j].name}>\n")
+            for x in t.calls[j].inputs { out.push("<parameter=${x.name}>\n${x.value}\n</parameter>\n") }
+            out.push("</function>\n</tool_call>")
+        }
+        out.push("<|im_end|>\n")
+    }
+    out.push("<|im_start|>assistant\n")
+    out
+}
+
+/// A JSON value written out again with the spaces chat templates put in: one after each comma and colon.
+pub fn plain_json(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    // Goes over all of it first, which also refuses what is nested too deeply.
+    let _ = c.raw()?
+    let out = ""
+    put_plain(c, mut out)?
+    out
+}
+priv fn put_plain(c: std.json.Cursor, mut out: str) fails { std.json.Bad } {
+    let at = c
+    let first = true
+    match c.kind()? {
+        .Object => {
+            out.push("{")
+            while at.next_field()? is .Some(f) {
+                if !first { out.push(", ") }
+                first = false
+                out.push(std.json.encode(f.key_str()?))
+                out.push(": ")
+                put_plain(f.value, mut out)?
+            }
+            out.push("}")
+        },
+        .Array => {
+            out.push("[")
+            while at.next_elem()? is .Some(x) {
+                if !first { out.push(", ") }
+                first = false
+                put_plain(x, mut out)?
+            }
+            out.push("]")
+        },
+        .Str => out.push(std.json.encode(c.as_str()?)),
+        _ => out.push(try { std.text.from_utf8_slice(c.raw()?)? } catch { std.Malformed { .. } => "null", _ => ? }),
+    }
+}
+
+/// Finds tool calls in a reply that comes in pieces.
+pub struct Calls {
+    /// What has come and isn't settled: white space or the start of a call after text, or a call that isn't complete.
+    priv held: str
+    priv inside: bool
+    pub found: Vec<Call>
+}
+
+priv const CALL: str = "<tool_call>"
+priv const CALL_ENDS: str = "</tool_call>"
+
+pub fn Calls.new() -> Calls { Calls { held: "", inside: false, found: [] } }
+
+/// Takes in the next piece. Returns text that is certain to be no part of a call; calls go to `found` as they are
+/// complete. White space between text and a call belongs to neither.
+pub fn Calls.feed(mut c: Calls, piece: str) -> str {
+    c.held.push(piece)
+    let out = ""
+    loop {
+        if c.inside {
+            // The marks may also be within an input, so a call only ends where all of it makes sense.
+            let from: u64 = 0
+            let end: Option<u64> = .None
+            loop {
+                let at = c.held.find_from(CALL_ENDS, from) catch { std.NotFound { .. } => break }
+                if parse_call(c.held[0..at]) is .Some(call) {
+                    c.found.push(call)
+                    end = .Some(at + CALL_ENDS.len())
+                    break
+                }
+                from = at + 1
+            }
+            let .Some(e) = end else { return out }
+            c.held = c.held[e..c.held.len()].clone()
+            c.inside = false
+            continue
+        }
+        let at = try { c.held.find(CALL)? } catch { std.NotFound { .. } => c.held.len() }
+        if at < c.held.len() {
+            out.push(c.held[0..at].trim_end())
+            c.held = c.held[at + CALL.len()..c.held.len()].clone()
+            c.inside = true
+            continue
+        }
+        // Holds back the start of a mark, and white space, which counts only if text follows.
+        let keep = c.held.len()
+        for n in 1..std.num.min(CALL.len(), c.held.len() + 1) { if c.held.ends_with(CALL[0..n]) { keep = c.held.len() - n } }
+        keep = c.held[0..keep].trim_end().len()
+        out.push(c.held[0..keep])
+        c.held = c.held[keep..c.held.len()].clone()
+        return out
+    }
+}
+
+/// What was held back, once no more is coming: a call without its end counts if all else is there, and is text if not.
+pub fn Calls.finish(mut c: Calls) -> str {
+    let rest = std.mem.take(mut c.held)
+    if !c.inside { return if c.found.len() > 0 && rest.trim().is_empty() { "" } else { rest } }
+    c.inside = false
+    if parse_call(rest) is .Some(call) {
+        c.found.push(call)
+        return ""
+    }
+    "$CALL$rest"
+}
+
+/// What is between the marks of a call: the tool's name, and each input between marks of its own, on lines of its own.
+priv fn parse_call(text: str) -> Option<Call> {
+    let s = text.trim()
+    if !s.starts_with("<function=") || !s.ends_with("</function>") { return .None }
+    let from = "<function=".len()
+    let close = s.find(">") catch { std.NotFound { .. } => return .None }
+    let name = s[from..close].trim()
+    let to = s.len() - "</function>".len()
+    if name.is_empty() || close + 1 > to { return .None }
+    let inputs: Vec<Input> = []
+    let rest = s[close + 1..to].trim()
+    while !rest.is_empty() {
+        if !rest.starts_with("<parameter=") { return .None }
+        let shut = rest.find(">") catch { std.NotFound { .. } => return .None }
+        let key = rest["<parameter=".len()..shut].trim()
+        // An input ends at the first end mark that another input follows, or nothing.
+        let at = shut + 1
+        let next: Option<str> = .None
+        let value = ""
+        loop {
+            at = rest.find_from("</parameter>", at) catch { std.NotFound { .. } => return .None }
+            let after = rest[at + "</parameter>".len()..rest.len()].trim()
+            if after.is_empty() || after.starts_with("<parameter=") {
+                value = rest[shut + 1..at].clone()
+                next = .Some(after)
+                break
+            }
+            at += 1
+        }
+        if value.starts_with("\n") { value = value[1..value.len()].clone() }
+        if value.ends_with("\n") { value = value[0..value.len() - 1].clone() }
+        inputs.push(Input { name: key, value })
+        rest = next ?? ""
+    }
+    .Some(Call { name, inputs })
+}
+
+/// A call's inputs as one JSON object. A value is a text where `tool`, the tool's description, says so or where it isn't JSON by itself.
+pub fn Call.to_json(c: Call, tool: str) -> str {
+    let out = "{"
+    for i in 0..c.inputs.len() {
+        let x = c.inputs[i]
+        if i > 0 { out.push(", ") }
+        out.push(std.json.encode(x.name))
+        out.push(": ")
+        let plain = if is_text(tool, x.name) { "" } else { try { whole_json(x.value)? } catch { std.json.Bad { .. } => "" } }
+        out.push(if plain.is_empty() { std.json.encode(x.value) } else { plain })
+    }
+    out.push("}")
+    out
+}
+/// `text` if it is one JSON value and nothing more.
+priv fn whole_json(text: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let rest = c
+    rest.skip_value()?
+    if rest.at_end() { plain_json(c)? } else { "" }
+}
+/// Whether a tool's description says that this input is a text.
+priv fn is_text(tool: str, input: str) -> bool {
+    let bytes = std.bytes.of_str(tool)
+    try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let f = c.opt_field("function")? ?? c
+        let .Some(p) = f.opt_field("parameters")? else { return false }
+        let .Some(all) = p.opt_field("properties")? else { return false }
+        let .Some(x) = all.opt_field(input)? else { return false }
+        let .Some(kind) = x.opt_field("type")? else { return false }
+        kind.kind()? == .Str && kind.as_str()? == "string"
+    } catch { std.json.Bad { .. } => false }
 }

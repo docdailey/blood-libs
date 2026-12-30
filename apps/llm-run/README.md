@@ -14,6 +14,7 @@ blood build llm_run.main --release -o llm-run
 - `check-tokens MODEL CASES.jsonl` compares text-to-token results with a reference.
 - `race MODEL HEAD CASES.json [TOKENS] [GUESSES] [WORTH...]` writes the same texts with and without guessing, compares them and times both. Each case holds a `name` and the prompt's `ids`.
 - `profile MODEL [TOKENS] [TOGETHER]` shows how long a token, or TOGETHER tokens at once, take with that many before them, and what each kind of GPU pass costs.
+- `read MODEL [TOKENS] [HEAD]` times reading a text of that length, piece by piece.
 
 The reference files for `check` and `check-tokens` come from MLX and the `tokenizers` library: `python3 tools/reference.py MODEL OUT` writes them. They are made from a downloaded model, so they are not kept in this repository. `tools/mlx_speed.py MODEL` times MLX itself for comparison.
 
