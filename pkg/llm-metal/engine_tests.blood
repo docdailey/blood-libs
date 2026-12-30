@@ -459,23 +459,52 @@ test "a model with running layers and gates gives the scores worked out by hand"
     }
 }
 
-// Attention mixes 256 positions at a time, so this crosses from one lot into the next.
+/// Reads all but the last few of 262 tokens in lots, and checks the scores after each of those. Attention mixes 256
+/// positions at a time, so this crosses from one of its lots into the next.
+fn long_text(hybrid: bool, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("llm-metal")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    if hybrid { write_hybrid(dir.path(), small, false)? } else { write_model(dir.path(), small, false, "qwen3")? }
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let toy = Toy.new(hybrid)
+    let text: Vec<u32> = []
+    let want: Vec<Vec<f64>> = []
+    for at in 0..262u64 {
+        text.push(((at * 31 + 7) % VOCAB).to_u32())
+        want.push(toy.answer(text[at].to_u64(), at))
+    }
+    let one = llm_metal.Engine.open(g, dir.path(), 300)?
+    for at in 0..262u64 {
+        one.push(g, text[at], true)?
+        assert apart(one.scores(g)?, want[at]) < 0.0005 && one.best(g)? == llm.best(one.scores(g)?)
+    }
+    one.close(g)
+    let e = llm_metal.Engine.open_with(g, dir.path(), 300, llm_metal.Options { together: 8 })?
+    // Long lots of 128, of odd sizes, and across the 256 mark.
+    for cut in [259u64, 40, 12, 170] {
+        e.rewind(0)?
+        e.read(g, text[0..cut])?
+        assert e.filled == cut
+        for at in cut..cut + 3 {
+            e.push(g, text[at], true)?
+            assert apart(e.scores(g)?, want[at]) < 0.01
+        }
+    }
+    // Two readings, one after the other.
+    e.rewind(0)?
+    e.read(g, text[0..30])?
+    e.read(g, text[30..200])?
+    e.push(g, text[200], true)?
+    assert apart(e.scores(g)?, want[200]) < 0.01
+    e.close(g)
+}
+
 test "a longer text" {
     provide { metal.Driver, std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("llm-metal")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        write_model(dir.path(), .BF16, false, "qwen3")?
-        let g = metal.Gpu.open()?
-        defer metal.Gpu.close(move g)
-        let e = llm_metal.Engine.open(g, dir.path(), 300)?
-        let toy = Toy.new(false)
-        for at in 0..262u64 {
-            let token = (at * 31 + 7) % VOCAB
-            let want = toy.answer(token, at)
-            e.push(g, token.to_u32(), true)?
-            assert apart(e.scores(g)?, want) < 0.0005 && e.best(g)? == llm.best(e.scores(g)?)
-        }
-        e.close(g)
+        long_text(false, .BF16)?
+        long_text(true, .F16)?
+        long_text(true, .BF16)?
     }
 }
 
@@ -590,9 +619,10 @@ fn drafts(hybrid: bool, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.s
     // However unlikely, so that every guess is made.
     e.worth = 0.0
     let toy = Toy.new(hybrid)
-    // Six go in as four and then two, so the first guess follows the second row of a pass.
+    // Four go in and then two, so the first guess follows the second row of a pass.
     let start: Vec<u32> = [7, 70, 12, 33, 5, 61, 18]
-    e.read(g, start[0..6])?
+    e.read(g, start[0..4])?
+    e.read(g, start[4..6])?
     let next: u32 = start[6]
     // What the head was told at every position settled so far.
     let done: u64 = 0

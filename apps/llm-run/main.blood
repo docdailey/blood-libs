@@ -70,16 +70,25 @@ priv fn check_tokens(dir: str, cases: str) -> u8 needs { std.sys.Fs, std.sys.Std
     if wrong + wrong_back == 0 { 0 } else { 1 }
 }
 
+/// How many of the tokens in `want` the model writes, always taking the best, before it writes another.
+priv fn follows(mut e: llm_metal.Engine, g: metal.Gpu, want: Vec<u32>) -> u64 needs { metal.Driver } fails { llm.Error, metal.Error } {
+    for i in 0..want.len() {
+        if e.best(g)? != want[i] { return i }
+        e.push(g, want[i], true)?
+    }
+    want.len()
+}
+
 /// `check MODEL FORWARD.json`: FORWARD holds `cases`, each with `ids` and, under `exact`, the five best next
 /// tokens and their scores after every one of them (`top_ids`, `top_vals`) and the tokens that follow when the
-/// best is always taken (`greedy`).
+/// best is always taken (`greedy`). The text goes in a token at a time, and then again in lots.
 priv fn check(dir: str, cases: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fails { std.sys.IoError, llm.Error, metal.Error, std.json.Bad } {
     let data = std.sys.Fs.read(cases)?
     let list = std.json.Cursor.new(data).field("cases")?
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
     let from = std.perf.now_ns()
-    let e = llm_metal.Engine.open(g, dir, 1024)?
+    let e = llm_metal.Engine.open_with(g, dir, 1024, llm_metal.Options { together: 0 })?
     say("${g.info().name}: ${e.settings.layers} layers, ${e.weight_bytes / 1_000_000} MB of weights, ready in ${round1(ms(std.perf.now_ns() - from))} ms\n")?
     let bad: u64 = 0
     let n: u64 = 0
@@ -118,20 +127,20 @@ priv fn check(dir: str, cases: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, met
             whole = ", and by $off at most over all ${scores.len()} scores after the last"
         }
         let want = numbers(exact.field("greedy")?)?
-        let same = want.len()
-        for i in 0..want.len() {
-            let t = llm.best(scores)
-            if t != want[i] {
-                same = i
-                break
-            }
-            e.push(g, t, true)?
-            scores = e.scores(g)?
-        }
+        let same = follows(mut e, g, want)?
         pushes += e.filled
-        let ok = other_choice == 0 && same == want.len()
+        // The same text again, read in lots.
+        e.rewind(0)?
+        e.read(g, ids[0..ids.len() - 1])?
+        e.push(g, ids[ids.len() - 1], true)?
+        let read = e.scores(g)?
+        let moved = 0.0
+        for i in 0..scores.len() { moved = std.num.max(moved, (read[i] - scores[i]).abs().to_f64()) }
+        let same_read = follows(mut e, g, want)?
+        pushes += e.filled
+        let ok = other_choice == 0 && same == want.len() && same_read == want.len()
         if !ok { bad += 1 }
-        say("case $n: ${ids.len()} tokens in, best next token the same after ${ids.len() - other_choice} of them, top-5 scores differ by $furthest at most$whole; then the same ${same} of ${want.len()} tokens out${if ok { "" } else { "  <-- DIFFERS" }}\n")?
+        say("case $n: ${ids.len()} tokens in, best next token the same after ${ids.len() - other_choice} of them, top-5 scores differ by $furthest at most$whole; then the same ${same} of ${want.len()} tokens out. Read in lots: scores after the last move by $moved at most, then the same ${same_read} of ${want.len()}${if ok { "" } else { "  <-- DIFFERS" }}\n")?
         n += 1
     }
     let took = std.perf.now_ns() - started
@@ -147,7 +156,8 @@ priv fn race(dir: str, head: str, cases: str, most: u64, guesses: u64, worths: V
     let list = std.json.Cursor.new(data).field("cases")?
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
-    let plain = llm_metal.Engine.open(g, dir, 8192)?
+    // Both read the prompt in the same way, so only the guessing differs.
+    let plain = llm_metal.Engine.open_with(g, dir, 8192, llm_metal.Options { together: 0 })?
     let e = llm_metal.Engine.open_with(g, dir, 8192, llm_metal.Options { draft: head.clone() })?
     let bad: u64 = 0
     let made: u64 = 0
@@ -214,10 +224,10 @@ priv fn race(dir: str, head: str, cases: str, most: u64, guesses: u64, worths: V
 priv fn profile(dir: str, tokens: u64, together: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fails { std.sys.IoError, llm.Error, metal.Error } {
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
-    let rounds: u64 = 40
-    let e = llm_metal.Engine.open_with(g, dir, tokens + rounds * together, llm_metal.Options { together })?
+    let rounds: u64 = if together > 8 { 10 } else { 40 }
+    let e = llm_metal.Engine.open_with(g, dir, tokens + rounds * together, llm_metal.Options { together: if together > 8 { 0 } else { together } })?
     // The first few run slower, while the system brings the weights in.
-    let _ = e.pace_of(g, tokens, 10, together)?
+    let _ = e.pace_of(g, tokens, rounds / 4, together)?
     let (gpu, clock) = e.pace_of(g, tokens, rounds, together)?
     say("$together at once with $tokens before: ${round1(ms(gpu) * 1000.0)} us on the GPU, ${round1(ms(clock) * 1000.0)} by the clock (${round1(per_second(together, clock))} tokens a second)\n")?
     let sum: u64 = 0

@@ -23,9 +23,9 @@ using namespace metal;
 #define SETTLED 2
 #define SETTLE 3
 #define PICK 12
-#define TOKENS 16
-#define BEST 32
-#define SURE 48
+#define TOKENS 64
+#define BEST 16
+#define SURE 32
 
 #if SMALL == 0
 typedef ushort small_t;
@@ -39,6 +39,7 @@ typedef float small_t;
 inline float sm(const device small_t *p, ulong i) { return p[i]; }
 #endif
 
+struct Attend { uint width; uint slot; uint room; float scale; uint heads; uint gated; };
 struct Linear { uint cols; uint rows; uint group; uint step; uint add; uint ring; uint last; };
 // Where token `t`'s row of the result goes: with `step`, that many numbers further on for each position (a slot in
 // the cache), starting over every `ring` positions if that is set.
@@ -180,7 +181,6 @@ kernel void turn(device const float *x [[buffer(0)]], device const small_t *weig
   }
 }
 
-struct Attend { uint width; uint slot; uint room; float scale; uint heads; uint gated; };
 // Chunks of positions there is room for.
 inline uint most_chunks(constant Attend &d) { return (d.room + 255u) / 256u; }
 // Positions mixed by one SIMD group, and how many numbers of a head (in fours) it makes.
@@ -265,10 +265,13 @@ kernel void gather(device const packed_float4 *part [[buffer(0)]], device const 
   y[tg.y * quads + tg.x] = acc;
 }
 
-struct Run { uint width; uint keys; uint heads; uint reach; float floor; };
+struct Run { uint width; uint keys; uint heads; uint reach; float floor; uint lot; };
+// A layer keeps rows for its last RING positions. With `lot`, more tokens than that go in, and their rows are in
+// buffers of their own that start with the first of them.
+inline uint row_of(constant Run &d, const device uint *state, uint p) { return d.lot != 0u ? p - state[AT] : p % RING; }
 // The last `reach` positions blended, each number by its own weights, then through silu. A SIMD group makes one
 // block of `width` numbers for one token: queries come first, then keys, both brought to a fixed length, then values.
-kernel void recent(device const float *past [[buffer(0)]], device const small_t *weight [[buffer(1)]], device float *y [[buffer(2)]], device const uint *state [[buffer(3)]],
+kernel void recent(device const float *past [[buffer(0)]], device const small_t *weight [[buffer(1)]], device float *y [[buffer(2)]], device const uint *state [[buffer(3)]], device const float *fresh [[buffer(4)]],
                    constant Run &d [[buffer(29)]], uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
   if (tg.y >= state[COUNT]) return;
   const uint at = state[AT] + tg.y, all = (2u * d.keys + d.heads) * d.width;
@@ -279,7 +282,9 @@ kernel void recent(device const float *past [[buffer(0)]], device const small_t 
     float s = 0.0f;
     for (uint j = 0u; j < d.reach; j++) {
       const uint age = d.reach - 1u - j;
-      if (at >= age) s += sm(weight, c * d.reach + j) * past[((at - age) % RING) * all + c];
+      if (at < age) continue;
+      const uint p = at - age;
+      s += sm(weight, c * d.reach + j) * (d.lot != 0u && p >= state[AT] ? fresh[(p - state[AT]) * all + c] : past[(p % RING) * all + c]);
     }
     v[k] = s / (1.0f + exp(-s));
     sum += v[k] * v[k];
@@ -290,38 +295,53 @@ kernel void recent(device const float *past [[buffer(0)]], device const small_t 
     if (tg.x < d.keys) by *= rsqrt(float(d.width));
   }
   k = 0;
-  for (uint i = lane; i < d.width; i += 32u, k++) y[(at % RING) * all + tg.x * d.width + i] = v[k] * by;
+  for (uint i = lane; i < d.width; i += 32u, k++) y[row_of(d, state, at) * all + tg.x * d.width + i] = v[k] * by;
+}
+
+// After a lot: the rows the next positions will blend, put where they look for them.
+kernel void hold(device const float *fresh [[buffer(0)]], device float *past [[buffer(1)]], device const uint *state [[buffer(2)]], constant Run &d [[buffer(29)]], uint2 at [[thread_position_in_grid]]) {
+  const uint all = (2u * d.keys + d.heads) * d.width;
+  if (at.y >= state[COUNT]) return;
+  const uint t = state[COUNT] - 1u - at.y;
+  past[((state[AT] + t) % RING) * all + at.x] = fresh[t * all + at.x];
 }
 
 // The running memory: for each position every head's memory fades, takes in what its key was missing, and answers
-// its query. A SIMD group has one row of one head's memory. The memory in the buffer holds the first SETTLED
+// its query. A SIMD group has 8 rows of one head's memory. The memory in the buffer holds the first SETTLED
 // positions. The ones after that are taken in again from what the layer was told, so tokens that turned out wrong
 // need no undoing; the buffer is brought up to SETTLE positions on the way.
 kernel void recall(device const float *told [[buffer(0)]], device float *memory [[buffer(1)]], device const float *fade [[buffer(2)]], device const float *take [[buffer(3)]],
                    device const small_t *rate [[buffer(4)]], device const small_t *lean [[buffer(5)]], device float *y [[buffer(6)]], device const uint *state [[buffer(7)]],
                    constant Run &d [[buffer(29)]], uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
-  const uint head = tg.y, from = head / (d.heads / d.keys), row = head * d.width + tg.x, all = (2u * d.keys + d.heads) * d.width;
+  typedef float2x4 rows_t; // one number for each of 8 rows
+  const uint head = tg.y, from = head / (d.heads / d.keys), row = head * d.width + tg.x * 8u, all = (2u * d.keys + d.heads) * d.width;
   const uint at = state[AT], end = at + state[COUNT], settle = state[SETTLE];
   device float *kept = memory + ulong(row) * d.width;
   const float speed = exp(sm(rate, head)), start = sm(lean, head);
-  float m[8];
+  rows_t m[8];
   int n = 0;
-  for (uint i = lane; i < d.width; i += 32u, n++) m[n] = state[SETTLED] == 0u ? 0.0f : kept[i];
+  for (uint i = lane; i < d.width; i += 32u, n++) for (uint r = 0u; r < 8u; r++) m[n][r / 4u][r % 4u] = state[SETTLED] == 0u ? 0.0f : kept[r * d.width + i];
   for (uint p = state[SETTLED]; p < end; p++) {
-    const device float *x = told + (p % RING) * all, *q = x + from * d.width, *k = x + (d.keys + from) * d.width;
-    const float a = fade[(p % RING) * d.heads + head] + start;
+    const uint now = row_of(d, state, p);
+    const device float *x = told + now * all, *q = x + from * d.width, *k = x + (d.keys + from) * d.width;
+    const device packed_float4 *v = (const device packed_float4 *)(x + 2u * d.keys * d.width + row);
+    const float a = fade[now * d.heads + head] + start;
     // exp(-exp(rate) * log(1 + exp(a)))
     const float keep = exp(-speed * (max(a, 0.0f) + log(1.0f + exp(-abs(a)))));
-    float known = 0.0f;
+    const float gate = 1.0f / (1.0f + exp(-take[now * d.heads + head]));
+    float4 known0 = 0.0f, known1 = 0.0f;
     n = 0;
-    for (uint i = lane; i < d.width; i += 32u, n++) { m[n] *= keep; known += m[n] * k[i]; }
-    known = simd_sum(known);
-    const float missing = (x[2u * d.keys * d.width + row] - known) / (1.0f + exp(-take[(p % RING) * d.heads + head]));
-    float out = 0.0f;
+    for (uint i = lane; i < d.width; i += 32u, n++) { const float ki = k[i]; m[n][0] *= keep; m[n][1] *= keep; known0 += m[n][0] * ki; known1 += m[n][1] * ki; }
+    const float4 missing0 = (float4(v[0]) - simd_sum(known0)) * gate, missing1 = (float4(v[1]) - simd_sum(known1)) * gate;
+    float4 out0 = 0.0f, out1 = 0.0f;
     n = 0;
-    for (uint i = lane; i < d.width; i += 32u, n++) { m[n] += k[i] * missing; out += m[n] * q[i]; }
-    if (p >= at) { out = simd_sum(out); if (lane == 0) y[(p - at) * d.heads * d.width + row] = out; }
-    if (p + 1u == settle) { n = 0; for (uint i = lane; i < d.width; i += 32u, n++) kept[i] = m[n]; }
+    for (uint i = lane; i < d.width; i += 32u, n++) { const float ki = k[i], qi = q[i]; m[n][0] += ki * missing0; m[n][1] += ki * missing1; out0 += m[n][0] * qi; out1 += m[n][1] * qi; }
+    if (p >= at) {
+      out0 = simd_sum(out0); out1 = simd_sum(out1);
+      device packed_float4 *to = (device packed_float4 *)(y + (p - at) * d.heads * d.width + row);
+      if (lane == 0) { to[0] = out0; to[1] = out1; }
+    }
+    if (p + 1u == settle) { n = 0; for (uint i = lane; i < d.width; i += 32u, n++) for (uint r = 0u; r < 8u; r++) kept[r * d.width + i] = m[n][r / 4u][r % 4u]; }
   }
 }
 
@@ -369,13 +389,20 @@ kernel void crown(device const packed_float2 *top [[buffer(0)]], device const ui
 
 /// The kernels that put several tokens through a matrix in one reading of it. Compiled after [[SHARED]] and lines
 /// that set `MOST`, how many tokens, `TILE`, how many rows a threadgroup takes, `CREW`, how many SIMD groups it has,
-/// and `GROUP`, how many weights share a scale.
+/// `GROUP`, how many weights share a scale, and `HEAD`, how many numbers an attention head has.
 ///
 /// Metal's tensor multiply reads packed weights as they lie, but only next to halves. So every number goes in as a
 /// half and as what that half left out, another half, which together are nearly as exact as a float.
 priv const TOGETHER: str = r#"
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
+#if SMALL == 0
+typedef bfloat tensor_t;
+#elif SMALL == 1
+typedef half tensor_t;
+#else
+typedef float tensor_t;
+#endif
 #define UNROLL _Pragma("clang loop unroll(full)")
 
 inline half2 in_two(float x) { const half most = half(clamp(x, -65504.0f, 65504.0f)); return half2(most, half(clamp(x - float(most), -65504.0f, 65504.0f))); }
@@ -441,4 +468,167 @@ kernel void NAME(device uchar *w [[buffer(0)]], device const small_t *sc [[buffe
 }
 WIDE(wide4, uint4b_format, 4)
 WIDE(wide8, uint8_t, 8)
+
+// For long lots, as when reading a prompt, the work itself is the limit rather than memory, so numbers go in as
+// single halves. A threadgroup makes 32 rows for 32 tokens; its LOT_CREW SIMD groups each take a run of the columns.
+#define LOT_CREW 4
+#define LOT_SPLIT(NAME, INPUTS, NUMBER) \
+kernel void NAME(INPUTS, device half *y [[buffer(2)]], device float *sums [[buffer(3)]], device const uint *state [[buffer(4)]], constant uint &cols [[buffer(29)]], \
+                 uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) { \
+  if (tg.y >= state[COUNT]) return; \
+  const ulong row = ulong(tg.y) * cols; float sum = 0.0f; \
+  for (uint c = tg.x * GROUP + lane; c < (tg.x + 1u) * GROUP; c += 32u) { const ulong i = row + c; const float v = NUMBER; sum += v; y[i] = in_two(v).x; } \
+  sum = simd_sum(sum); \
+  if (lane == 0) sums[tg.y * (cols / GROUP) + tg.x] = sum; \
+}
+LOT_SPLIT(lot_split, ONE, x[i])
+LOT_SPLIT(lot_split_pair, TWO, a[i] / (1.0f + exp(-a[i])) * b[i])
+
+#define LOT(NAME, PACKED, BITS) \
+kernel void NAME(device uchar *w [[buffer(0)]], device small_t *sc [[buffer(1)]], device small_t *of [[buffer(2)]], device half *x [[buffer(3)]], device float *sums [[buffer(4)]], \
+                 device float *y [[buffer(5)]], device const float *plus [[buffer(6)]], device const uint *state [[buffer(7)]], \
+                 constant Linear &d [[buffer(29)]], uint3 tg [[threadgroup_position_in_grid]], ushort crew [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort me [[thread_index_in_threadgroup]]) { \
+  threadgroup float all[LOT_CREW][32 * 32]; \
+  const uint first = tg.y * 32u; \
+  if (first >= state[COUNT]) return; \
+  const int K = d.cols, G = K / GROUP, run = (G + LOT_CREW - 1) / LOT_CREW, from = min(G, crew * run), to = min(G, from + run); \
+  const ulong own = ulong(tg.x) * 32u, n0 = min(own, ulong(d.rows - 32u)); \
+  constexpr auto one = matmul2d_descriptor(32, 32, GROUP, false, true, false, matmul2d_descriptor::mode::multiply); \
+  matmul2d<one, execution_simdgroup> op; \
+  typedef tensor<device half, extents<int, GROUP, 32>, tensor_inline> left_t; \
+  typedef tensor<device PACKED, extents<int, GROUP, 32>, tensor_inline> right_t; \
+  auto part = op.template get_destination_cooperative_tensor<left_t, right_t, float>(); \
+  float acc[128]; ushort row[128], token[128]; bool real[128]; \
+  UNROLL for (ushort i = 0; i < part.get_capacity(); i++) { \
+    acc[i] = 0.0f; real[i] = part.is_valid_element(i); \
+    const auto at = part.get_multidimensional_index(i); row[i] = real[i] ? at[0] : 0; token[i] = real[i] ? at[1] : 0; \
+  } \
+  for (int g = from; g < to; g++) { \
+    /* Each thread reads one row's scale, and they are passed around. */ \
+    const float scale = sm(sc, (n0 + lane) * G + g); \
+    left_t A(x + ulong(first) * K + g * GROUP, extents<int, GROUP, 32>(), array<int, 2>{1, K}); \
+    right_t B(w + (n0 * ulong(K) + ulong(g * GROUP)) * BITS / 8u, extents<int, GROUP, 32>(), array<int, 2>{1, K}); \
+    op.run(A, B, part); \
+    UNROLL for (ushort i = 0; i < part.get_capacity(); i++) acc[i] += simd_shuffle(scale, row[i]) * part[i]; \
+  } \
+  if (to <= from) { for (uint i = lane; i < 32u * 32u; i += 32u) all[crew][i] = 0.0f; } \
+  else { \
+    /* The offsets, times the sums of each group of numbers, as one small multiply. */ \
+    constexpr auto rest = matmul2d_descriptor(32, 32, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply); \
+    matmul2d<rest, execution_simdgroup> last; \
+    tensor<device float, dextents<int, 2>, tensor_inline> S(sums + first * G + from, dextents<int, 2>{to - from, 32}, array<int, 2>{1, G}); \
+    tensor<device tensor_t, dextents<int, 2>, tensor_inline> O((device tensor_t *)(of + n0 * G + from), dextents<int, 2>{to - from, 32}, array<int, 2>{1, G}); \
+    auto more = last.template get_destination_cooperative_tensor<decltype(S), decltype(O), float>(); \
+    last.run(S, O, more); \
+    /* This result may be spread over the threads in another way than the ones above. */ \
+    UNROLL for (ushort i = 0; i < more.get_capacity(); i++) if (more.is_valid_element(i)) { const auto at = more.get_multidimensional_index(i); all[crew][at[1] * 32 + at[0]] = more[i]; } \
+  } \
+  simdgroup_barrier(mem_flags::mem_threadgroup); \
+  UNROLL for (ushort i = 0; i < part.get_capacity(); i++) if (real[i]) all[crew][token[i] * 32 + row[i]] += acc[i]; \
+  threadgroup_barrier(mem_flags::mem_threadgroup); \
+  for (uint i = me; i < 32u * 32u; i += 32 * LOT_CREW) { \
+    const uint t = first + i / 32u; const ulong r = n0 + i % 32u; \
+    if (t >= state[COUNT] || r < own) continue; \
+    float v = 0.0f; \
+    for (int c = 0; c < LOT_CREW; c++) v += all[c][i]; \
+    y[slot(d, state, t) + r] = d.add != 0u ? plus[ulong(t) * d.rows + r] + v : v; \
+  } \
+}
+LOT(lot4, uint4b_format, 4)
+LOT(lot8, uint8_t, 8)
+
+// Attention for a lot: how well 32 tokens' queries match each key so far, and the values mixed by softmax of that,
+// for one head and one chunk of LOT_CHUNK positions. The four SIMD groups each match a quarter of 128 positions at a
+// time, then each mix a quarter of the values' numbers. As in `mix`, sums are left undivided, relative to the best
+// match, for `gather_lot` to put together. when a better match turns up, what was summed before shrinks to suit.
+#define LOT_CHUNK 1024u
+#define SLICE (HEAD >= 64 ? HEAD / 4 : 16)
+inline uint lot_chunks(constant Attend &d) { return (d.room + LOT_CHUNK - 1u) / LOT_CHUNK; }
+kernel void attend(device float *q [[buffer(0)]], device float *keys [[buffer(1)]], device float *vals [[buffer(2)]], device float *part [[buffer(3)]], device packed_float2 *tops [[buffer(4)]],
+                   device const uint *state [[buffer(5)]], constant Attend &d [[buffer(29)]], uint3 tg [[threadgroup_position_in_grid]], ushort crew [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float share[32 * 128];
+  threadgroup float some[4][32], top[32], total[32], shrink[32];
+  const uint first = tg.x * 32u, head = tg.y, count = state[COUNT], from = tg.z * LOT_CHUNK, end = min(state[AT] + count, from + LOT_CHUNK);
+  if (first >= count) return;
+  if (crew == 0) { top[lane] = -INFINITY; total[lane] = 0.0f; }
+  const ulong set = (head / SHARE) * HEAD;
+  const uint reach = state[AT] + first + lane; // the last position this thread's token may look at
+
+  constexpr auto matching = matmul2d_descriptor(32, 32, HEAD, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<matching, execution_simdgroup> match;
+  typedef tensor<device float, extents<int, HEAD, 32>, tensor_inline> asked_t;
+  asked_t Q(q + (ulong(first) * d.heads + head) * HEAD, extents<int, HEAD, 32>(), array<int, 2>{1, int(d.heads * HEAD)});
+  auto s = match.template get_destination_cooperative_tensor<asked_t, asked_t, float>();
+
+  constexpr auto mixing = matmul2d_descriptor(32, SLICE, 128, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<mixing, execution_simdgroup> mixer;
+  typedef tensor<threadgroup float, extents<int, 128, 32>, tensor_inline> share_t;
+  typedef tensor<device float, extents<int, SLICE, 128>, tensor_inline> value_t;
+  auto sum = mixer.template get_destination_cooperative_tensor<share_t, value_t, float>();
+  UNROLL for (ushort i = 0; i < sum.get_capacity(); i++) sum[i] = 0.0f;
+  const bool mixes = crew * SLICE < HEAD;
+
+  for (uint k = from; k < end; k += 128u) {
+    asked_t K(keys + ulong(k + crew * 32u) * d.slot + set, extents<int, HEAD, 32>(), array<int, 2>{1, int(d.slot)});
+    match.run(Q, K, s);
+    UNROLL for (ushort i = 0; i < s.get_capacity(); i++) if (s.is_valid_element(i)) { const auto at = s.get_multidimensional_index(i); share[at[1] * 128 + crew * 32 + at[0]] = s[i] * d.scale; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Now each thread has 32 positions of one token.
+    const uint mine = lane * 128 + crew * 32;
+    const uint seen = k + crew * 32u > reach ? 0u : min(32u, reach - (k + crew * 32u) + 1u);
+    float best = -INFINITY;
+    for (uint j = 0; j < seen; j++) best = max(best, share[mine + j]);
+    some[crew][lane] = best;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float before = top[lane];
+    best = max(before, max(max(some[0][lane], some[1][lane]), max(some[2][lane], some[3][lane])));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float all = 0.0f;
+    for (uint j = 0; j < 32u; j++) { const float e = j < seen ? exp(share[mine + j] - best) : 0.0f; share[mine + j] = e; all += e; }
+    some[crew][lane] = all;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (crew == 0) {
+      const float by = before == -INFINITY ? 0.0f : exp(before - best);
+      shrink[lane] = by; top[lane] = best;
+      total[lane] = total[lane] * by + some[0][lane] + some[1][lane] + some[2][lane] + some[3][lane];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (mixes) {
+      UNROLL for (ushort i = 0; i < sum.get_capacity(); i++) if (sum.is_valid_element(i)) sum[i] *= shrink[sum.get_multidimensional_index(i)[1]];
+      share_t W(share, extents<int, 128, 32>(), array<int, 2>{1, 128});
+      value_t V(vals + ulong(k) * d.slot + set + crew * SLICE, extents<int, SLICE, 128>(), array<int, 2>{1, int(d.slot)});
+      mixer.run(W, V, sum);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (mixes) UNROLL for (ushort i = 0; i < sum.get_capacity(); i++) if (sum.is_valid_element(i)) {
+    const auto at = sum.get_multidimensional_index(i); const uint token = first + at[1];
+    const ulong to = (ulong(token * lot_chunks(d) + tg.z) * d.heads + head) * HEAD + crew * SLICE;
+    if (token < count) part[to + at[0]] = sum[i];
+  }
+  if (crew == 0 && first + lane < count) tops[ulong((first + lane) * lot_chunks(d) + tg.z) * d.heads + head] = float2(top[lane], total[lane]);
+}
+
+// The chunks put together, and gated, as in `gather`: here a SIMD group makes all of one head's result.
+kernel void gather_lot(device const packed_float4 *part [[buffer(0)]], device const packed_float2 *tops [[buffer(1)]], device const packed_float4 *q [[buffer(2)]], device packed_float4 *y [[buffer(3)]],
+                       device const uint *state [[buffer(4)]], constant Attend &d [[buffer(29)]], uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+  if (tg.y >= state[COUNT]) return;
+  const uint chunks = (state[AT] + tg.y) / LOT_CHUNK + 1u, quads = HEAD / 4u;
+  const ulong base = ulong(tg.y * lot_chunks(d)) * d.heads + tg.x, to = tg.y * d.heads + tg.x;
+  float top = -INFINITY;
+  for (uint c = 0; c < chunks; c++) top = max(top, tops[base + ulong(c) * d.heads][0]);
+  for (uint i = lane; i < quads; i += 32u) {
+    float4 acc = float4(0.0f); float sum = 0.0f;
+    for (uint c = 0; c < chunks; c++) {
+      const ulong row = base + ulong(c) * d.heads;
+      const float2 at = float2(tops[row]);
+      const float e = exp(at.x - top);
+      sum += e * at.y;
+      acc += e * float4(part[row * quads + i]);
+    }
+    acc /= sum;
+    if (d.gated != 0u) acc /= 1.0f + exp(-float4(q[(to * 2u + 1u) * quads + i]));
+    y[to * quads + i] = acc;
+  }
+}
 "#

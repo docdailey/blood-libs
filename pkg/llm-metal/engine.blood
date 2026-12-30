@@ -102,11 +102,11 @@ priv fn Shelf.packed(mut s: Shelf, g: metal.Gpu, name: str, rows: u64, cols: u64
     Packed { w, scales, offsets, rows, cols, bits, group }
 }
 
-priv struct Kit { embed4: metal.Kernel, embed8: metal.Kernel, norm: metal.Kernel, linear4: metal.Kernel, linear8: metal.Kernel, pair4: metal.Kernel, pair8: metal.Kernel, turn: metal.Kernel, scores: metal.Kernel, mix: metal.Kernel, gather: metal.Kernel, recent: metal.Kernel, recall: metal.Kernel, answer: metal.Kernel, peaks: metal.Kernel, crown: metal.Kernel, norm_threads: u64, wide: Option<Wide> }
+priv struct Kit { embed4: metal.Kernel, embed8: metal.Kernel, norm: metal.Kernel, linear4: metal.Kernel, linear8: metal.Kernel, pair4: metal.Kernel, pair8: metal.Kernel, turn: metal.Kernel, scores: metal.Kernel, mix: metal.Kernel, gather: metal.Kernel, recent: metal.Kernel, hold: metal.Kernel, recall: metal.Kernel, answer: metal.Kernel, peaks: metal.Kernel, crown: metal.Kernel, norm_threads: u64, wide: Option<Wide> }
 
 /// The kernels for several tokens, and what they were compiled for: as in the kernels, `most` tokens, `tile` rows
 /// for a threadgroup of `crew` SIMD groups, and `group` weights to a scale.
-@derive(Copy) priv struct Wide { split: metal.Kernel, split_pair: metal.Kernel, wide4: metal.Kernel, wide8: metal.Kernel, most: u64, tile: u64, crew: u64, group: u64 }
+priv struct Wide { split: metal.Kernel, split_pair: metal.Kernel, wide4: metal.Kernel, wide8: metal.Kernel, lot_split: metal.Kernel, lot_split_pair: metal.Kernel, lot4: metal.Kernel, lot8: metal.Kernel, attend: metal.Kernel, gather: metal.Kernel, most: u64, tile: u64, crew: u64, group: u64 }
 
 priv const LANES: u64 = 32
 priv fn groups(n: u64, rows: u64) -> metal.Grid { metal.Grid { x: n * LANES, y: rows } }
@@ -122,10 +122,11 @@ priv struct Steps { passes: Vec<metal.Pass>, kinds: Vec<str>, sized: Vec<u64>, b
 priv const SCORES_SIZE: u64 = 4
 priv const MIX_SIZE: u64 = 8
 priv const PICK: u64 = 12
-priv const TOKENS: u64 = 16
-priv const BEST: u64 = 32
-priv const SURE: u64 = 48
-priv const STATE: u64 = 64
+priv const LOT_SIZE: u64 = 13
+priv const TOKENS: u64 = 64
+priv const BEST: u64 = 16
+priv const SURE: u64 = 32
+priv const STATE: u64 = 192
 /// As in the kernels: positions one SIMD group mixes, and how many of a head's numbers it makes.
 priv const CHUNK: u64 = 256
 priv const MADE: u64 = 8
@@ -136,8 +137,15 @@ priv const PAIR_ROWS: u64 = 1
 /// How many positions back a running layer keeps what it was told. It must hold the positions it blends and, after
 /// them, two lots of tokens: those not yet settled and those coming in.
 priv const RING: u64 = 32
-/// The most tokens that can go through at once.
+/// The most tokens that can go through at once and have the next one scored after each.
 priv const MOST: u64 = 8
+/// How many go through at once when a long text is read.
+priv const LOT: u64 = 128
+/// Rows and tokens in a tile of the kernels for that.
+priv const LOT_TILE: u64 = 32
+priv const LOT_CREW: u64 = 4
+/// Positions one threadgroup looks through for a lot.
+priv const LOT_CHUNK: u64 = 1024
 
 priv fn Steps.new(state: metal.Buffer, lots: u64) -> Steps { Steps { passes: [], kinds: [], sized: [], beside: [], state, lots } }
 priv fn Steps.add(mut s: Steps, kind: str, pass: metal.Pass) {
@@ -180,7 +188,7 @@ priv fn Program.run(mut p: Program, g: metal.Gpu) -> u64 needs { metal.Driver } 
 }
 
 /// Buffers that hold numbers only until a later pass has used them, with a row for each token.
-priv struct Scratch { xn: metal.Buffer, q: metal.Buffer, turned: metal.Buffer, key: metal.Buffer, match_: metal.Buffer, parts: metal.Buffer, tops: metal.Buffer, inner: metal.Buffer, up: metal.Buffer, drawn: metal.Buffer, said: metal.Buffer, gate: metal.Buffer, halves: metal.Buffer, sums: metal.Buffer, peak: metal.Buffer, where_: metal.Buffer }
+priv struct Scratch { xn: metal.Buffer, q: metal.Buffer, turned: metal.Buffer, key: metal.Buffer, match_: metal.Buffer, parts: metal.Buffer, tops: metal.Buffer, inner: metal.Buffer, up: metal.Buffer, drawn: metal.Buffer, said: metal.Buffer, gate: metal.Buffer, halves: metal.Buffer, sums: metal.Buffer, fresh: metal.Buffer, told: metal.Buffer, fade: metal.Buffer, take: metal.Buffer, peak: metal.Buffer, where_: metal.Buffer }
 
 /// What one layer keeps. Attention: every position's keys and values. A running layer: what went into the blend,
 /// what came out, how fast the memory was to fade and take in, all for the last `RING` positions, and the memory.
@@ -197,7 +205,7 @@ priv fn Maker.split(m: Maker, mut p: Steps, x: metal.Buffer, n: u64) {
     if p.lots == 1 { return }
     let .Some(w) = m.k.wide else { return }
     if n % w.group != 0 { return }
-    p.add("split", metal.Pass { kernel: w.split, threads: groups(n / w.group, p.lots), group: lanes(), buffers: [x, x, m.scratch.halves, m.scratch.sums, p.state], values: [n.to_u32()] })
+    p.add("split", metal.Pass { kernel: if p.lots > MOST { w.lot_split } else { w.split }, threads: groups(n / w.group, p.lots), group: lanes(), buffers: [x, x, m.scratch.halves, m.scratch.sums, p.state], values: [n.to_u32()] })
 }
 
 /// Where a matrix's result goes: `step` numbers further on for each position, starting over every `ring` if that
@@ -209,7 +217,11 @@ priv fn Maker.split(m: Maker, mut p: Steps, x: metal.Buffer, n: u64) {
 priv fn Maker.matrix(m: Maker, mut p: Steps, kind: str, w: Packed, x: metal.Buffer, o: Out) {
     let values: Vec<u32> = [w.cols.to_u32(), w.rows.to_u32(), w.group.to_u32(), o.step.to_u32(), if o.plus is .Some(_) { 1u32 } else { 0u32 }, o.ring.to_u32(), if o.last { 1u32 } else { 0u32 }]
     let offsets: Vec<u64> = [w.w.from, w.scales.from, w.offsets.from]
-    if p.lots > 1 && !o.last && m.k.wide is .Some(k) && w.group == k.group && w.rows >= k.tile {
+    if p.lots > MOST && !o.last && m.k.wide is .Some(k) && w.group == k.group && w.rows >= LOT_TILE {
+        p.add(kind, metal.Pass { kernel: if w.bits == 4 { k.lot4 } else { k.lot8 }, threads: groups((w.rows + LOT_TILE - 1) / LOT_TILE * LOT_CREW, p.lots / LOT_TILE), group: metal.Grid { x: LANES * LOT_CREW, y: 1, z: 1 }, buffers: [w.w.buffer, w.scales.buffer, w.offsets.buffer, m.scratch.halves, m.scratch.sums, o.y, o.plus ?? x, p.state], offsets, values })
+        return
+    }
+    if p.lots > 1 && p.lots <= MOST && !o.last && m.k.wide is .Some(k) && w.group == k.group && w.rows >= k.tile {
         p.add(kind, metal.Pass { kernel: if w.bits == 4 { k.wide4 } else { k.wide8 }, threads: groups((w.rows + k.tile - 1) / k.tile * k.crew, 1), group: metal.Grid { x: LANES * k.crew, y: 1, z: 1 }, buffers: [w.w.buffer, w.scales.buffer, w.offsets.buffer, m.scratch.halves, m.scratch.sums, o.y, o.plus ?? x, p.state], offsets, values })
         return
     }
@@ -241,8 +253,10 @@ priv fn Maker.store(m: Maker, g: metal.Gpu, l: u64, mut owned: Vec<metal.Buffer>
     let c = m.c
     if l >= c.layers || !c.runs[l] {
         let slot = c.shared_heads * c.head_width
-        let keys = g.hidden(m.room * slot)?
-        let vals = g.hidden(m.room * slot)?
+        // Whole lots of positions are read at once, so there is always room for a whole number of them.
+        let keep = (m.room + LOT_CHUNK - 1) / LOT_CHUNK * LOT_CHUNK
+        let keys = g.hidden(keep * slot)?
+        let vals = g.hidden(keep * slot)?
         for b in [keys, vals] { owned.push(b) }
         return .Attention { keys, vals }
     }
@@ -262,24 +276,32 @@ priv fn Maker.store(m: Maker, g: metal.Gpu, l: u64, mut owned: Vec<metal.Buffer>
 priv fn Maker.running(mut m: Maker, mut p: Steps, g: metal.Gpu, at: str, x: metal.Buffer, past: metal.Buffer, told: metal.Buffer, fade: metal.Buffer, take: metal.Buffer, memory: metal.Buffer) needs { metal.Driver } fails { llm.Error, metal.Error } {
     let c = m.c.clone()
     let w = c.running
+    // A long lot doesn't fit in the layer's own rows.
+    let lot = p.lots > MOST
     let k = m.k.clone()
     let t = m.scratch.clone()
     let answers = w.heads * w.value_width
     let blended = 2 * w.key_heads * w.key_width + answers
-    let run: Vec<u32> = [w.key_width.to_u32(), w.key_heads.to_u32(), w.heads.to_u32(), w.reach.to_u32(), float_bits(c.norm_floor)]
+    let run: Vec<u32> = [w.key_width.to_u32(), w.key_heads.to_u32(), w.heads.to_u32(), w.reach.to_u32(), float_bits(c.norm_floor), if lot { 1u32 } else { 0u32 }]
+    let (ins, outs, fades, takes) = if lot { (t.fresh, t.told, t.fade, t.take) } else { (past, told, fade, take) }
+    let ring: u64 = if lot { 0 } else { RING }
     m.split(mut p, t.xn, c.width)
-    m.matrix(mut p, "running in", m.shelf.packed(g, "$at.in_proj_qkv", blended, c.width)?, t.xn, Out { y: past, step: blended, ring: RING })
-    m.matrix(mut p, "running rates", m.shelf.packed(g, "$at.in_proj_a", w.heads, c.width)?, t.xn, Out { y: fade, step: w.heads, ring: RING })
+    m.matrix(mut p, "running in", m.shelf.packed(g, "$at.in_proj_qkv", blended, c.width)?, t.xn, Out { y: ins, step: if lot { 0 } else { blended }, ring })
+    m.matrix(mut p, "running rates", m.shelf.packed(g, "$at.in_proj_a", w.heads, c.width)?, t.xn, Out { y: fades, step: if lot { 0 } else { w.heads }, ring })
     p.overlap()
-    m.matrix(mut p, "running rates", m.shelf.packed(g, "$at.in_proj_b", w.heads, c.width)?, t.xn, Out { y: take, step: w.heads, ring: RING })
+    m.matrix(mut p, "running rates", m.shelf.packed(g, "$at.in_proj_b", w.heads, c.width)?, t.xn, Out { y: takes, step: if lot { 0 } else { w.heads }, ring })
     p.overlap()
     let blend = m.shelf.blend(g, "$at.conv1d.weight", blended, w.reach)?
-    p.add("recent", metal.Pass { kernel: k.recent, threads: groups(2 * w.key_heads + w.heads, p.lots), group: lanes(), buffers: [past, blend.buffer, told, p.state], offsets: [0u64, blend.from], values: run.clone() })
+    p.add("recent", metal.Pass { kernel: k.recent, threads: groups(2 * w.key_heads + w.heads, p.lots), group: lanes(), buffers: [past, blend.buffer, outs, p.state, ins], offsets: [0u64, blend.from], values: run.clone() })
     m.matrix(mut p, "running gate", m.shelf.packed(g, "$at.in_proj_z", answers, c.width)?, t.xn, Out { y: t.gate })
     p.overlap()
     let rate = m.shelf.weights(g, "$at.A_log", w.heads)?
     let lean = m.shelf.weights(g, "$at.dt_bias", w.heads)?
-    p.add("recall", metal.Pass { kernel: k.recall, threads: groups(w.value_width, w.heads), group: lanes(), buffers: [told, memory, fade, take, rate.buffer, lean.buffer, t.said, p.state], offsets: [0u64, 0, 0, 0, rate.from, lean.from], values: run.clone() })
+    p.add("recall", metal.Pass { kernel: k.recall, threads: groups(w.value_width / 8, w.heads), group: lanes(), buffers: [outs, memory, fades, takes, rate.buffer, lean.buffer, t.said, p.state], offsets: [0u64, 0, 0, 0, rate.from, lean.from], values: run.clone() })
+    if lot {
+        p.add("hold", metal.Pass { kernel: k.hold, threads: metal.Grid { x: blended, y: w.reach }, buffers: [ins, past, p.state], values: run.clone() })
+        p.overlap()
+    }
     let weight = m.shelf.weights(g, "$at.norm.weight", w.value_width)?
     p.add("answer", metal.Pass { kernel: k.answer, threads: groups(w.heads, p.lots), group: lanes(), buffers: [t.said, weight.buffer, t.gate, t.drawn, p.state], offsets: [0u64, weight.from], values: run })
     m.split(mut p, t.drawn, answers)
@@ -310,9 +332,14 @@ priv fn Maker.attention(mut m: Maker, mut p: Steps, g: metal.Gpu, at: str, x: me
     p.add("turn key", metal.Pass { kernel: k.turn, threads: groups(c.shared_heads, p.lots), group: lanes(), buffers: [t.key, k_weight.buffer, keys, p.state], offsets: [0u64, k_weight.from], values: turn })
     p.overlap()
     let attend: Vec<u32> = [c.head_width.to_u32(), slot.to_u32(), m.room.to_u32(), float_bits(1.0 / std.f64.sqrt(c.head_width.to_f64())), c.heads.to_u32(), if c.gated { 1u32 } else { 0u32 }]
-    p.add_sized("match", metal.Pass { kernel: k.scores, threads: groups(1, 1), group: lanes(), buffers: [t.turned, keys, t.match_, p.state], values: attend.clone() }, SCORES_SIZE)
-    p.add_sized("mix", metal.Pass { kernel: k.mix, threads: groups(1, 1), group: lanes(), buffers: [t.match_, vals, t.parts, t.tops, p.state], values: attend.clone() }, MIX_SIZE)
-    p.add("gather", metal.Pass { kernel: k.gather, threads: groups(c.head_width / 4, c.heads * p.lots), group: lanes(), buffers: [t.parts, t.tops, t.q, t.drawn, p.state], values: attend })
+    if p.lots > MOST && k.wide is .Some(w) {
+        p.add_sized("attend", metal.Pass { kernel: w.attend, threads: groups(1, 1), group: metal.Grid { x: LANES * LOT_CREW, y: 1, z: 1 }, buffers: [t.turned, keys, vals, t.parts, t.tops, p.state], values: attend.clone() }, LOT_SIZE)
+        p.add("gather", metal.Pass { kernel: w.gather, threads: groups(c.heads, p.lots), group: lanes(), buffers: [t.parts, t.tops, t.q, t.drawn, p.state], values: attend })
+    } else {
+        p.add_sized("match", metal.Pass { kernel: k.scores, threads: groups(1, 1), group: lanes(), buffers: [t.turned, keys, t.match_, p.state], values: attend.clone() }, SCORES_SIZE)
+        p.add_sized("mix", metal.Pass { kernel: k.mix, threads: groups(1, 1), group: lanes(), buffers: [t.match_, vals, t.parts, t.tops, p.state], values: attend.clone() }, MIX_SIZE)
+        p.add("gather", metal.Pass { kernel: k.gather, threads: groups(c.head_width / 4, c.heads * p.lots), group: lanes(), buffers: [t.parts, t.tops, t.q, t.drawn, p.state], values: attend })
+    }
     m.split(mut p, t.drawn, wide)
     m.matrix(mut p, "attention out", m.shelf.packed(g, "$at.o_proj", c.width, wide)?, t.drawn, Out { y: x, plus: .Some(x) })
 }
@@ -337,7 +364,7 @@ priv fn Maker.layer(mut m: Maker, mut p: Steps, g: metal.Gpu, at: str, x: metal.
         m.matrix(mut p, "feed-forward in", door, t.xn, Out { y: t.inner })
         m.matrix(mut p, "feed-forward in", up, t.xn, Out { y: t.up })
         p.overlap()
-        p.add("split", metal.Pass { kernel: w.split_pair, threads: groups(c.inner / w.group, p.lots), group: lanes(), buffers: [t.inner, t.up, t.halves, t.sums, p.state], values: [c.inner.to_u32()] })
+        p.add("split", metal.Pass { kernel: if p.lots > MOST { w.lot_split_pair } else { w.split_pair }, threads: groups(c.inner / w.group, p.lots), group: lanes(), buffers: [t.inner, t.up, t.halves, t.sums, p.state], values: [c.inner.to_u32()] })
     } else {
         p.add("feed-forward in", metal.Pass {
             kernel: if door.bits == 4 { k.pair4 } else { k.pair8 },
@@ -373,6 +400,7 @@ priv struct Drafter {
     state: metal.Buffer
     /// Takes in tokens that are settled, for the head's own keys and values.
     quiet: Program
+    long: Program
     /// The same, and then guesses what follows the last of them.
     first: Program
     /// Takes in its own last guess and guesses again.
@@ -413,6 +441,8 @@ pub struct Engine {
     /// The same for several tokens.
     priv quiet_lot: Option<Program>
     priv full_lot: Option<Program>
+    /// Many tokens in at once, for reading.
+    priv long_lot: Option<Program>
     priv drafter: Option<Drafter>
     priv owned: Vec<metal.Buffer>
 }
@@ -436,6 +466,7 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
     let c = llm.Settings.from_json(std.sys.Fs.read(std.path.join(dir, "config.json"))?)?
     if c.family != "qwen3" && c.family != "qwen3_5" { fail .BadSettings { why: "this engine knows models of the qwen3 and qwen3_5 families so far, not ${c.family}" } }
     if room == 0 || room > 0xFFFF_FFFF / (c.shared_heads * c.head_width) { fail .BadSettings { why: "no room for $room tokens" } }
+    if options.together == 1 && options.draft.len() > 0 { fail .BadSettings { why: "guesses are checked several at a time, so a draft head is no use to an engine that takes one" } }
     if options.together > MOST { fail .BadSettings { why: "${options.together} tokens at once; this engine takes $MOST at most" } }
     let shelf = Shelf.open(g, dir)?
     // The language half of a larger model has its tensors under a name of its own.
@@ -457,7 +488,7 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
     if c.head_width % 16 != 0 { fail .BadSettings { why: "heads of ${c.head_width} numbers; this engine needs a multiple of 16" } }
     let shared = "#define SMALL $small\n#define SHARE $share\n#define ROWS $ROWS\n#define PAIR_ROWS $PAIR_ROWS\n#define RING $RING\n$SHARED"
     g.compile("$shared$KERNELS")?
-    let k = Kit { embed4: g.kernel("embed4")?, embed8: g.kernel("embed8")?, norm: g.kernel("norm")?, linear4: g.kernel("linear4")?, linear8: g.kernel("linear8")?, pair4: g.kernel("pair4")?, pair8: g.kernel("pair8")?, turn: g.kernel("turn")?, scores: g.kernel("scores")?, mix: g.kernel("mix")?, gather: g.kernel("gather")?, recent: g.kernel("recent")?, recall: g.kernel("recall")?, answer: g.kernel("answer")?, peaks: g.kernel("peaks")?, crown: g.kernel("crown")?, norm_threads: 0, wide: .None }
+    let k = Kit { embed4: g.kernel("embed4")?, embed8: g.kernel("embed8")?, norm: g.kernel("norm")?, linear4: g.kernel("linear4")?, linear8: g.kernel("linear8")?, pair4: g.kernel("pair4")?, pair8: g.kernel("pair8")?, turn: g.kernel("turn")?, scores: g.kernel("scores")?, mix: g.kernel("mix")?, gather: g.kernel("gather")?, recent: g.kernel("recent")?, hold: g.kernel("hold")?, recall: g.kernel("recall")?, answer: g.kernel("answer")?, peaks: g.kernel("peaks")?, crown: g.kernel("crown")?, norm_threads: 0, wide: .None }
     k.norm_threads = std.num.min(g.most_threads(k.norm), 1024) / LANES * LANES
     if g.simd_width(k.norm) != LANES || k.norm_threads == 0 { fail .Failed { why: "this GPU runs ${g.simd_width(k.norm)} threads in step; the kernels are written for $LANES" } }
     let table = shelf.packed(g, "${root}model.embed_tokens", c.vocabulary, c.width)?
@@ -471,8 +502,8 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
         let most: u64 = if fast || lots > 4 { 8 } else { 4 }
         let tile: u64 = if fast { 16 } else { 32 }
         let crew: u64 = if fast { 4 } else { 8 }
-        g.compile("$shared#define MOST $most\n#define TILE $tile\n#define CREW $crew\n#define GROUP ${table.group}\n$TOGETHER")?
-        k.wide = .Some(Wide { split: g.kernel("split")?, split_pair: g.kernel("split_pair")?, wide4: g.kernel("wide4")?, wide8: g.kernel("wide8")?, most, tile, crew, group: table.group })
+        g.compile("$shared#define MOST $most\n#define TILE $tile\n#define CREW $crew\n#define GROUP ${table.group}\n#define HEAD ${c.head_width}\n$TOGETHER")?
+        k.wide = .Some(Wide { split: g.kernel("split")?, split_pair: g.kernel("split_pair")?, wide4: g.kernel("wide4")?, wide8: g.kernel("wide8")?, lot_split: g.kernel("lot_split")?, lot_split_pair: g.kernel("lot_split_pair")?, lot4: g.kernel("lot4")?, lot8: g.kernel("lot8")?, attend: g.kernel("attend")?, gather: g.kernel("gather_lot")?, most, tile, crew, group: table.group })
     }
     let rows: u64 = if k.wide is .Some(made) { made.most } else { 1 }
 
@@ -480,33 +511,40 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
     let wide = c.heads * c.head_width
     let state = g.buffer(STATE)?
     let logits = g.buffer(rows * c.vocabulary)?
+    let scored = rows
+    let rows: u64 = if scored == 1 { 1 } else { LOT }
     let x = g.hidden(rows * c.width)?
     let chunks = (room + CHUNK - 1) / CHUNK
+    let long_rows = if scored == 1 { 0 } else { LOT * ((room + LOT_CHUNK - 1) / LOT_CHUNK) }
     // A running layer blends queries, keys and values together, and its values are as wide as what it answers.
     let answers = if runs { w.heads * w.value_width } else { 0 }
     let drawn = std.num.max(wide, answers)
-    let split = if rows == 1 { 0 } else { 2 * rows * std.num.max(2 * c.width, std.num.max(c.inner, drawn)) }
-    let peaks = rows * ((c.vocabulary + 1023) / 1024)
+    let split = if rows == 1 { 0 } else { rows * std.num.max(2 * c.width, std.num.max(c.inner, drawn)) }
+    let peaks = scored * ((c.vocabulary + 1023) / 1024)
     let scratch = Scratch {
         xn: g.hidden(rows * 2 * c.width)?,
         // With gates, each head's follow its query.
         q: g.hidden(rows * (if c.gated { 2 * wide } else { wide }))?,
         turned: g.hidden(rows * wide)?,
         key: g.hidden(rows * slot)?,
-        match_: g.hidden(rows * c.heads * room)?,
-        parts: g.hidden(rows * chunks * wide)?,
-        tops: g.hidden(rows * chunks * c.heads * 2)?,
+        match_: g.hidden(scored * c.heads * room)?,
+        parts: g.hidden(std.num.max(scored * chunks, long_rows) * wide)?,
+        tops: g.hidden(std.num.max(scored * chunks, long_rows) * c.heads * 2)?,
         inner: g.hidden(rows * c.inner)?,
         up: g.hidden(if rows == 1 { 0 } else { rows * c.inner })?,
         drawn: g.hidden(rows * drawn)?,
         said: g.hidden(rows * answers)?,
         gate: g.hidden(rows * answers)?,
         halves: g.hidden(split / 2)?,
-        sums: g.hidden(split / 2 / table.group)?,
+        sums: g.hidden(split / table.group)?,
+        fresh: g.hidden(if rows == 1 { 0 } else { rows * (2 * w.key_heads * w.key_width + answers) })?,
+        told: g.hidden(if rows == 1 { 0 } else { rows * (2 * w.key_heads * w.key_width + answers) })?,
+        fade: g.hidden(rows * w.heads)?,
+        take: g.hidden(rows * w.heads)?,
         peak: g.hidden(2 * peaks)?,
         where_: g.hidden(peaks)?,
     }
-    let owned: Vec<metal.Buffer> = [state, logits, x, scratch.xn, scratch.q, scratch.turned, scratch.key, scratch.match_, scratch.parts, scratch.tops, scratch.inner, scratch.up, scratch.drawn, scratch.said, scratch.gate, scratch.halves, scratch.sums, scratch.peak, scratch.where_]
+    let owned: Vec<metal.Buffer> = [state, logits, x, scratch.xn, scratch.q, scratch.turned, scratch.key, scratch.match_, scratch.parts, scratch.tops, scratch.inner, scratch.up, scratch.drawn, scratch.said, scratch.gate, scratch.halves, scratch.sums, scratch.fresh, scratch.told, scratch.fade, scratch.take, scratch.peak, scratch.where_]
     let xn = scratch.xn
     let m = Maker { c: c.clone(), k, room, shelf, scratch }
     let stores: Vec<Store> = []
@@ -514,18 +552,19 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
     let head = if c.tied { table } else { m.shelf.packed(g, "${root}lm_head", c.vocabulary, c.width)? }
 
     let made: Vec<Program> = []
-    for n in [1u64, rows] {
+    for n in [1u64, scored, LOT] {
         let p = Steps.new(state, n)
         m.embed(mut p, table, x)
         for l in 0..c.layers { m.layer(mut p, g, "${root}model.layers.$l", x, stores[l])? }
         made.push(p.program())
+        if n == LOT { break }
         // A score for every token: the table again, as a matrix, unless the model has a separate one.
         m.norm(mut p, g, "${root}model.norm.weight", x, xn)?
         m.split(mut p, xn, c.width)
         m.matrix(mut p, "scores", head, xn, Out { y: logits })
         m.best(mut p, logits, n)
         made.push(p.program())
-        if rows == 1 { break }
+        if scored == 1 { break }
     }
     let weight_bytes: u64 = 0
     for f in m.shelf.files {
@@ -546,8 +585,10 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
         for b in [mine, h, hn, e] { owned.push(b) }
         let store = m.store(g, c.layers, mut owned)?
         let programs: Vec<Program> = []
-        for again in [false, true] {
-            let p = Steps.new(mine, if again { 1 } else { rows })
+        for n in [LOT, scored, 1u64] {
+            if n == LOT && scored == 1 { continue }
+            let again = programs.len() > 1
+            let p = Steps.new(mine, n)
             m.embed(mut p, table, e)
             // The token and what the model, or the head itself, made of the one before, side by side.
             m.norm_to(mut p, g, "mtp.pre_fc_norm_embedding.weight", e, xn, 2 * c.width, 0, false)?
@@ -557,6 +598,7 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
             m.matrix(mut p, "join", m.shelf.packed(g, "mtp.fc", c.width, 2 * c.width)?, xn, Out { y: h })
             m.layer(mut p, g, "mtp.layers.0", h, store)?
             if !again { programs.push(p.program()) }
+            if n == LOT { continue }
             m.norm(mut p, g, "mtp.norm.weight", h, hn)?
             m.matrix(mut p, "scores", head, hn, Out { y: logits, last: true })
             m.best(mut p, logits, 1)
@@ -567,7 +609,7 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
             owned.push(f)
         }
         for b in m.shelf.copies { owned.push(b) }
-        drafter = .Some(Drafter { state: mine, quiet: programs[0].clone(), first: programs[1].clone(), again: programs[2].clone() })
+        drafter = .Some(Drafter { state: mine, long: programs[0].clone(), quiet: programs[1].clone(), first: programs[2].clone(), again: programs[3].clone() })
     }
     Engine {
         settings: c, room, filled: 0, together: lots, gpu_ns: 0, guess_ns: 0, weight_bytes, guessed: 0, kept: 0, worth: 0.25, settled: 0, recent: [], state, logits,
@@ -575,6 +617,7 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
         full: made[1].clone(),
         quiet_lot: made.get_cloned(2),
         full_lot: made.get_cloned(3),
+        long_lot: made.get_cloned(4),
         drafter,
         owned,
     }
@@ -585,7 +628,7 @@ priv fn aim(g: metal.Gpu, state: metal.Buffer, c: llm.Settings, tokens: [u32], a
     let n = tokens.len()
     let last = at + n - 1
     // How many threadgroups match queries against every key so far (8 positions each) and mix the values (a chunk each).
-    let now: Vec<u32> = [n.to_u32(), at.to_u32(), settled.to_u32(), settle.to_u32(), (last / 8 + 1).to_u32(), c.shared_heads.to_u32(), n.to_u32(), 0u32, (c.head_width / MADE).to_u32(), (c.shared_heads * n).to_u32(), (last / CHUNK + 1).to_u32(), 0u32, pick.to_u32()]
+    let now: Vec<u32> = [n.to_u32(), at.to_u32(), settled.to_u32(), settle.to_u32(), (last / 8 + 1).to_u32(), c.shared_heads.to_u32(), n.to_u32(), 0u32, (c.head_width / MADE).to_u32(), (c.shared_heads * n).to_u32(), (last / CHUNK + 1).to_u32(), 0u32, pick.to_u32(), ((n + LOT_TILE - 1) / LOT_TILE).to_u32(), c.heads.to_u32(), (last / LOT_CHUNK + 1).to_u32()]
     g.write_u32(state, 0, now)?
     g.write_u32(state, TOKENS, tokens)?
 }
@@ -599,7 +642,7 @@ priv fn Engine.brief(mut e: Engine, g: metal.Gpu, next: u32, guess: bool) needs 
     let tokens = e.recent.slice(1, n)
     tokens.push(next)
     aim(g, d.state, e.settings, tokens.view_of(), e.filled - n, 0, 0, 0)?
-    let ns = if guess { d.first.run(g)? } else { d.quiet.run(g)? }
+    let ns = if n > MOST { d.long.run(g)? } else if guess { d.first.run(g)? } else { d.quiet.run(g)? }
     e.gpu_ns += ns
     e.guess_ns += ns
     e.drafter = .Some(d)
@@ -615,10 +658,11 @@ priv fn Engine.pass(mut e: Engine, g: metal.Gpu, tokens: [u32], scores: bool, su
     let settle = if sure { e.filled + n } else { e.filled }
     aim(g, e.state, e.settings, tokens, e.filled, e.settled, settle, 0)?
     e.gpu_ns += if n == 1 { if scores { e.full.run(g)? } else { e.quiet.run(g)? } } else {
-        let program = if scores { std.mem.take(mut e.full_lot) } else { std.mem.take(mut e.quiet_lot) }
+        let long = n > e.together
+        let program = if long { std.mem.take(mut e.long_lot) } else if scores { std.mem.take(mut e.full_lot) } else { std.mem.take(mut e.quiet_lot) }
         let .Some(p) = program else { fail .TooLong { most: 1 } }
         let ns = p.run(g)?
-        if scores { e.full_lot = .Some(p) } else { e.quiet_lot = .Some(p) }
+        if long { e.long_lot = .Some(p) } else if scores { e.full_lot = .Some(p) } else { e.quiet_lot = .Some(p) }
         ns
     }
     e.settled = settle
@@ -638,7 +682,10 @@ pub fn Engine.push(mut e: Engine, g: metal.Gpu, token: u32, scores: bool) needs 
 pub fn Engine.read(mut e: Engine, g: metal.Gpu, tokens: [u32]) needs { metal.Driver } fails { llm.Error, metal.Error } {
     let from: u64 = 0
     while from < tokens.len() {
-        let to = std.num.min(from + e.together, tokens.len())
+        // Tokens that a guess brought in are settled by a short lot first, since a long one has no place for them.
+        let left = tokens.len() - from
+        let most = if left > e.together && e.together > 1 && e.settled == e.filled { LOT } else { e.together }
+        let to = std.num.min(from + most, tokens.len())
         e.pass(g, tokens[from..to], false, true)?
         e.filled += to - from
         if e.drafter is .Some(_) { e.recent = std.slice.to_vec(tokens[from..to]) }
@@ -675,13 +722,13 @@ pub fn Engine.advance(mut e: Engine, g: metal.Gpu, next: u32, most: u64) -> Vec<
 }
 
 /// What the draft head guesses will follow `next`, for [[Engine.verify]]: `most` tokens, or fewer where they get too
-/// unlikely. The tokens before `next` must be in, and at least one.
+/// unlikely. The tokens before `next` must be in, and at least one. None straight after a long [[Engine.read]].
 pub fn Engine.guess(mut e: Engine, g: metal.Gpu, next: u32, most: u64) -> Vec<u32> needs { metal.Driver } fails { llm.Error, metal.Error } {
     let out: Vec<u32> = []
     if e.filled >= e.room { return out }
     let n = std.num.min(std.num.min(most, e.together - 1), e.room - e.filled - 1)
     let rows = e.recent.len()
-    if n == 0 || rows == 0 || e.drafter.is_none() { return out }
+    if n == 0 || rows == 0 || rows > e.together || e.drafter.is_none() { return out }
     if next.to_u64() >= e.settings.vocabulary { fail .NoSuchToken { id: next } }
     e.brief(g, next, true)?
     let .Some(d) = std.mem.take(mut e.drafter) else { return out }
@@ -743,7 +790,7 @@ pub fn Engine.pace_of(mut e: Engine, g: metal.Gpu, at: u64, rounds: u64, n: u64)
     let from = std.perf.now_ns()
     for i in 0..rounds {
         let tokens: Vec<u32> = Vec.filled(n, (i % e.settings.vocabulary).to_u32())
-        e.pass(g, tokens.view_of(), true, true)?
+        e.pass(g, tokens.view_of(), n <= e.together, true)?
         e.filled += n
     }
     let clock = std.perf.now_ns() - from
@@ -759,7 +806,7 @@ pub fn Engine.timings(mut e: Engine, g: metal.Gpu, at: u64, rounds: u64, n: u64)
     if at + n > e.room { fail .TooLong { most: e.room } }
     let tokens: Vec<u32> = Vec.filled(n, 0u32)
     aim(g, e.state, e.settings, tokens.view_of(), at, at, at + n, 0)?
-    let steps = if n > 1 && e.full_lot is .Some(p) { p.steps.clone() } else { e.full.steps.clone() }
+    let steps = if n > e.together && e.long_lot is .Some(p) { p.steps.clone() } else if n > 1 && e.full_lot is .Some(p) { p.steps.clone() } else { e.full.steps.clone() }
     let out: Vec<Timing> = []
     for i in 0..steps.kinds.len() {
         let kind = steps.kinds[i]
@@ -786,7 +833,8 @@ pub fn Engine.close(e: Engine, g: metal.Gpu) needs { metal.Driver } {
     let made: Vec<Option<metal.Ready>> = [e.quiet.next, e.full.next]
     if e.quiet_lot is .Some(p) { made.push(p.next) }
     if e.full_lot is .Some(p) { made.push(p.next) }
-    if e.drafter is .Some(d) { for r in [d.quiet.next, d.first.next, d.again.next] { made.push(r) } }
+    if e.long_lot is .Some(p) { made.push(p.next) }
+    if e.drafter is .Some(d) { for r in [d.long.next, d.quiet.next, d.first.next, d.again.next] { made.push(r) } }
     for r in made { if r is .Some(job) { g.drop(job) } }
     for b in e.owned { g.free(b) }
 }
