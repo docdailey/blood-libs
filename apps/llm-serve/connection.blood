@@ -1,0 +1,217 @@
+/// One request on one connection: read it, pass it to the GPU's task, and send back what that says.
+namespace llm_serve
+
+/// What every connection needs to know.
+pub struct Shop {
+    pub name: str
+    pub family: str
+    pub room: u64
+    pub tok: llm.Tokenizer
+    /// The mark that ends a model's thinking, if it has one.
+    pub thought: Option<u32>
+}
+
+/// The request a connection sent, once it is all there.
+priv struct Inbox { got: bool = false, post: bool = false, path: str = "", host: str = "", body: Vec<u8> = [] }
+
+impl http.Handler for Inbox {
+    fn check_head(mut h: Inbox, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut h: Inbox, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let from = req.head.target.off.to_u64()
+        h.path = try { http.text(rx, from, from + req.head.path_len.to_u64())? } catch { std.Malformed { .. } => "" }
+        h.post = req.head.method == .Post
+        let host = http.header(rx, req.head, "Host") catch { std.NotFound { .. } => std.bytes.Span { off: 0, len: 0 } }
+        h.host = try { http.text(rx, host.off.to_u64(), host.off.to_u64() + host.len.to_u64())? } catch { std.Malformed { .. } => "" }
+        h.body = std.slice.to_vec(rx[req.body.off.to_u64()..req.body.off.to_u64() + req.body.len.to_u64()])
+        h.got = true
+    }
+}
+
+/// How many seconds a request may take to arrive, and a piece of a reply to be taken.
+priv const PATIENCE: i64 = 30
+
+/// Whether a request names this machine as its host. A web page elsewhere can make a browser send requests here
+/// under a name of its own, and has no business with the model.
+pub fn is_local(host: str) -> bool {
+    let name = if host.starts_with("[") { host.clone() } else { host.split(":")[0].clone() }
+    name == "localhost" || name == "127.0.0.1" || name == "[::1]" || name.starts_with("[::1]:")
+}
+
+/// A JSON string, quotes and all.
+priv fn quoted(s: str) -> str { std.json.encode(s) }
+
+/// Sends all of `tx`; false if the other side has gone or doesn't read.
+priv fn send(fd: std.os.Fd, tx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    try {
+        with_timeout(std.time.seconds(PATIENCE)) { std.sys.Net.send(fd, tx.view_of())? }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.tasks.Timeout { .. } => false,
+    }
+}
+
+priv fn reply(fd: std.os.Fd, status: u16, json: str) needs { std.sys.Net, std.tasks.Tasks } {
+    let tx = std.bytes.Bytes.new()
+    http.write_bytes_response(mut tx, status, "application/json", std.bytes.of_str(json).view_of(), [], true)
+    let _ = send(fd, tx)
+}
+
+priv fn refuse(fd: std.os.Fd, status: u16, why: str) needs { std.sys.Net, std.tasks.Tasks } {
+    reply(fd, status, "{\"error\":{\"message\":${quoted(why)},\"type\":\"${if status == 503 { "server_error" } else { "invalid_request_error" }}\"}}")
+}
+
+/// Reads until a whole request is there, or the parser has written why it won't have it.
+priv fn gather(fd: std.os.Fd) -> (Inbox, std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let config = http.Config { max_body: 16 * 1024 * 1024, max_requests: 1 }
+    let cache = http.DateCache.new()
+    let c = http.Conn.open(config, cache.now().ms)
+    let inbox = Inbox {}
+    while !inbox.got && c.tx.len() == 0 {
+        if std.sys.Net.recv_upto(fd, mut c.rx, 65_536)? == 0 { break }
+        http.received_with(mut c, mut inbox, config, cache.now())
+    }
+    (inbox, c.tx)
+}
+
+/// Waits for a whole request. None if it didn't come, or was refused already.
+priv fn receive(fd: std.os.Fd) -> Option<Inbox> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let (inbox, refusal) = try { with_timeout(std.time.seconds(PATIENCE)) { gather(fd)? } } catch {
+        std.sys.IoError { .. } => return .None,
+        std.tasks.Timeout { .. } => return .None,
+    }
+    if inbox.got { return .Some(inbox) }
+    if refusal.len() > 0 { let _ = send(fd, refusal) }
+    .None
+}
+
+/// A piece of a reply, as one event of a stream. `field` is `content`, or `reasoning_content` for thinking.
+priv fn piece(head: str, field: str, text: str) -> str { "$head,\"choices\":[{\"index\":0,\"delta\":{\"$field\":${quoted(text)}},\"finish_reason\":null}]}" }
+
+priv fn usage(asked: u64, made: u64, reused: u64) -> str { "\"usage\":{\"prompt_tokens\":$asked,\"completion_tokens\":$made,\"total_tokens\":${asked + made},\"prompt_tokens_details\":{\"cached_tokens\":$reused}}" }
+
+/// What has become of a reply so far.
+priv struct Reply { text: str = "", thoughts: str = "", thinking: bool, made: u64 = 0, reused: u64 = 0, full: bool = false }
+
+priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>, id: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let ask = try { Ask.from_json(body)? } catch {
+        Refused.Bad { why } => {
+            refuse(fd, 400, why)
+            return
+        },
+    }
+    let opening = llm.opening(shop.family, ask.think)
+    let ids = shop.tok.encode(llm.chatml(ask.turns.view_of(), opening))
+    if ids.len() >= shop.room {
+        refuse(fd, 400, "the conversation is ${ids.len()} tokens long; there is room for ${shop.room}")
+        return
+    }
+    // The next message comes with this conversation up to here, and then the reply without its opening.
+    let lasting = shop.tok.encode(llm.chatml(ask.turns.view_of(), "")).len()
+    let asked = ids.len()
+    let said = std.sync.Channel.new<Said>(0)
+    defer std.sync.Channel.release(move said)
+    // Closing it tells the GPU's task that nobody listens any more.
+    defer std.sync.Channel.close(said)
+    match jobs.send(move Job { ids, lasting, most: ask.most, how: ask.how, out: said.sink() }) {
+        .Ok(_) => {},
+        .Err(e) => {
+            let job = match move e {
+                .Full { item } => item,
+                .Closed { item } => item,
+            }
+            let Job { out, .. } = move job
+            std.sync.Sink.release(move out)
+            refuse(fd, 503, "the model has stopped")
+            return
+        },
+    }
+    let born = std.sys.Clock.wall().ns / 1_000_000_000
+    let head = "{\"id\":\"chatcmpl-$born-$id\",\"object\":\"${if ask.stream { "chat.completion.chunk" } else { "chat.completion" }}\",\"created\":$born,\"model\":${quoted(shop.name)}"
+    let tx = std.bytes.Bytes.new()
+    let events = http.SseWriter.begin(mut tx, 200, [])
+    defer http.SseWriter.finish(move events)
+    if ask.stream {
+        events.send(mut tx, "$head,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}")
+        if !send(fd, tx) { return }
+    }
+    tx.clear()
+    let r = Reply { thinking: ask.think }
+    let letters = llm.Stream.new()
+    let ending = Ending.new(ask.stops)
+    let over = false
+    while !over {
+        let heard = said.recv() catch { std.sync.ChannelClosed { .. } => Said.Failed { why: "the model has stopped" } }
+        let new = ""
+        match heard {
+            .Tokens { ids } => {
+                // Nothing yet: a sign of life, which also finds out whether the client is still there.
+                if ids.len() == 0 && ask.stream { events.keepalive(mut tx) }
+                for t in ids {
+                    r.made += 1
+                    if r.thinking && shop.thought == .Some(t) {
+                        r.thinking = false
+                        r.thoughts.push(letters.finish())
+                        letters = llm.Stream.new()
+                        continue
+                    }
+                    let part = shop.tok.feed(mut letters, t)
+                    if part.is_empty() { continue }
+                    if r.thinking {
+                        r.thoughts.push(part)
+                        if ask.stream { events.send(mut tx, piece(head, "reasoning_content", part)) }
+                    } else { new.push(ending.feed(part)) }
+                }
+            },
+            .Done { full, reused } => {
+                r.full = full
+                r.reused = reused
+                over = true
+                if !r.thinking {
+                    new.push(ending.feed(letters.finish()))
+                    new.push(ending.finish())
+                }
+            },
+            .Failed { why } => {
+                if ask.stream {
+                    events.send(mut tx, "{\"error\":{\"message\":${quoted(why)},\"type\":\"server_error\"}}")
+                    let _ = send(fd, tx)
+                } else { refuse(fd, 503, why) }
+                return
+            },
+        }
+        // The model puts an empty line between its thinking and its reply.
+        if ask.think && r.text.is_empty() { while new.starts_with("\n") { new = new[1..new.len()].clone() } }
+        r.text.push(new)
+        if ending.ended { over = true }
+        if ask.stream {
+            if new.len() > 0 { events.send(mut tx, piece(head, "content", new)) }
+            if tx.len() > 0 && !send(fd, tx) { return }
+            tx.clear()
+        }
+    }
+    let why = if r.full && !ending.ended { "length" } else { "stop" }
+    if ask.stream {
+        events.send(mut tx, "$head,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"$why\"}]}")
+        if ask.count { events.send(mut tx, "$head,\"choices\":[],${usage(asked, r.made, r.reused)}}") }
+        events.send(mut tx, "[DONE]")
+        let _ = send(fd, tx)
+    } else {
+        let thoughts = if ask.think { ",\"reasoning_content\":${quoted(r.thoughts)}" } else { "" }
+        reply(fd, 200, "$head,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${quoted(r.text)}$thoughts},\"finish_reason\":\"$why\"}],${usage(asked, r.made, r.reused)}}")
+    }
+}
+
+/// Answers the one request on `fd`.
+pub fn converse(shop: Shop, fd: std.os.Fd, jobs: std.sync.Channel<Job>, id: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(r) = receive(fd) else { return }
+    if !is_local(r.host) {
+        refuse(fd, 403, "this server only answers requests to localhost")
+        return
+    }
+    if r.path == "/v1/chat/completions" {
+        if r.post { chat(shop, fd, r.body.view_of(), jobs, id) } else { refuse(fd, 405, "send a POST request") }
+    } else if r.path == "/v1/models" {
+        reply(fd, 200, "{\"object\":\"list\",\"data\":[{\"id\":${quoted(shop.name)},\"object\":\"model\",\"owned_by\":\"local\",\"context_length\":${shop.room}}]}")
+    } else if r.path == "/health" { reply(fd, 200, "{\"status\":\"ok\"}") } else { refuse(fd, 404, "there is nothing at ${r.path}") }
+}

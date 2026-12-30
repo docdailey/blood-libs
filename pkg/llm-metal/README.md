@@ -26,9 +26,10 @@ provide { metal.Driver } {
 - `Engine.advance(g, next, most)` puts `next` through together with up to `most` guesses from the draft head, and returns the tokens that follow. They are always the ones that taking the best token each time would give: guesses only save time.
 - `Engine.verify(g, next, guesses)` does the same with guesses from anywhere.
 - `Engine.rewind(keep)` forgets the tokens after the first `keep`, so a shared start is not worked out twice. A model with running layers can only go back to nothing, or among the tokens the last `verify` kept.
+- `Engine.mark(g)` remembers the present point, and `Engine.back_to(g, keep)` returns to the last point it can reach with at most `keep` tokens in. A model with running layers needs marks for that, each a copy of its running memories (about 280 MB for the 27B); the last 4 are kept.
 - `Engine.pace(g, at, rounds)` is how long a token takes with `at` tokens before it, and `Engine.timings` splits that by kind of pass.
 
-[`llm-run`](../../apps/llm-run) is a small program on top of this.
+[`llm-run`](../../apps/llm-run) is a small program on top of this, and [`llm-serve`](../../apps/llm-serve) a server.
 
 ## Guessing ahead
 
@@ -125,5 +126,5 @@ The M5 Max slows by up to a tenth as it warms up, which is why its one-at-a-time
 - **Guessing** only works with always taking the best token, not with a temperature.
 - **Choosing by chance** (a temperature above 0) happens on the processor and costs about 2 ms a token. Always taking the best costs nothing extra.
 - **Memory:** keys and values are kept as 32-bit floats: 229 KB a token for Qwen3-0.6B, 131 KB for the 27B, plus about 280 MB for its running layers.
-- One conversation at a time, and no server.
+- One conversation at a time. [`llm-serve`](../../apps/llm-serve) puts others in line.
 - Not yet in a tagged release, so expect the API to change.

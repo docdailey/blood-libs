@@ -298,6 +298,8 @@ kernel void recent(device const float *past [[buffer(0)]], device const small_t 
   for (uint i = lane; i < d.width; i += 32u, k++) y[row_of(d, state, at) * all + tg.x * d.width + i] = v[k] * by;
 }
 
+kernel void copy(device const uint *from [[buffer(0)]], device uint *to [[buffer(1)]], uint i [[thread_position_in_grid]]) { to[i] = from[i]; }
+
 // After a lot: the rows the next positions will blend, put where they look for them.
 kernel void hold(device const float *fresh [[buffer(0)]], device float *past [[buffer(1)]], device const uint *state [[buffer(2)]], constant Run &d [[buffer(29)]], uint2 at [[thread_position_in_grid]]) {
   const uint all = (2u * d.keys + d.heads) * d.width;

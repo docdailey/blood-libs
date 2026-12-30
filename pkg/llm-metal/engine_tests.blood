@@ -508,6 +508,91 @@ test "a longer text" {
     }
 }
 
+/// Goes back to points in a text and on from there, and checks the scores against the same text worked out by hand.
+fn returns(hybrid: bool) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("llm-metal")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    if hybrid { write_hybrid(dir.path(), .BF16, false)? } else { write_model(dir.path(), .BF16, false, "qwen3")? }
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let toy = Toy.new(hybrid)
+    let text: Vec<u32> = []
+    let want: Vec<Vec<f64>> = []
+    for at in 0..200u64 {
+        text.push(((at * 31 + 7) % VOCAB).to_u32())
+        want.push(toy.answer(text[at].to_u64(), at))
+    }
+    let e = llm_metal.Engine.open_with(g, dir.path(), 220, llm_metal.Options { together: 8 })?
+    e.read(g, text[0..60])?
+    e.mark(g)?
+    // A point just after a check of guesses, whose tokens haven't settled yet.
+    let after = e.verify(g, text[60], text[61..64])?
+    let checked = e.filled
+    assert checked > 60 && after.len() == checked - 60
+    e.back_to(g, 61)?
+    assert e.filled == 61
+    e.mark(g)?
+    e.read(g, text[61..150])?
+    e.mark(g)?
+    e.read(g, text[150..199])?
+    for (keep, reached) in [(170u64, 150u64), (149, 61), (60, 60), (199, 60)] {
+        let at = e.back_to(g, keep)?
+        assert at == (if hybrid { reached } else { std.num.min(keep, e.filled) })
+        // Something else in between, then back again.
+        if at < 199 {
+            let other: Vec<u32> = [text[3], text[1], text[4], text[1], text[5]]
+            e.mark(g)?
+            e.read(g, other)?
+            assert e.back_to(g, at)? == at
+        }
+        for i in at..at + 3 {
+            e.push(g, text[i], true)?
+            assert apart(e.scores(g)?, want[i]) < 0.01
+        }
+        assert e.back_to(g, at)? == at
+        if keep == 170 { e.read(g, text[at..199])? }
+    }
+    // Nothing saved that early.
+    let start = e.back_to(g, 20)?
+    assert start == (if hybrid { 0 } else { 20 })
+    e.read(g, text[start..100])?
+    e.push(g, text[100], true)?
+    assert apart(e.scores(g)?, want[100]) < 0.01
+    // More points than are kept: the last one still works.
+    for i in 101..110u64 {
+        e.push(g, text[i], false)?
+        e.mark(g)?
+    }
+    e.read(g, text[110..140])?
+    assert e.back_to(g, 110)? == 110
+    e.push(g, text[110], true)?
+    assert apart(e.scores(g)?, want[110]) < 0.01
+    // A point in a text that has since been replaced is gone, however the engine went back.
+    for start_over in [false, true] {
+        e.rewind(0)?
+        e.read(g, text[0..60])?
+        e.mark(g)?
+        e.read(g, text[60..90])?
+        e.mark(g)?
+        e.read(g, text[90..95])?
+        if start_over { e.rewind(0)? } else { assert e.back_to(g, 70)? == (if hybrid { 60 } else { 70 }) }
+        let from = e.filled
+        // The same tokens as before, but other ones in the places the forgotten points were at.
+        let other = text.slice(100 - from, 200 - 2 * from)
+        e.read(g, other.view_of())?
+        let kept = e.back_to(g, 92)?
+        assert kept == (if !hybrid { 92 } else if start_over { 0 } else { 60 })
+    }
+    e.close(g)
+}
+
+test "going back to an earlier point" {
+    provide { metal.Driver, std.sys.Host } {
+        returns(false)?
+        returns(true)?
+    }
+}
+
 test "models this engine doesn't know are refused" {
     provide { metal.Driver, std.sys.Host } {
         let g = metal.Gpu.open()?

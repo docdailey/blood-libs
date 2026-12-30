@@ -1,0 +1,107 @@
+/// Serves a language model over HTTP, in the form of OpenAI's chat completions, to programs on this machine.
+namespace llm_serve
+
+priv const USAGE: str = "usage: llm-serve MODEL [--port N] [--room N] [--draft HEAD] [--guesses N] [--name NAME]"
+/// How many connections are looked after at a time. More wait their turn.
+priv const CLERKS: u64 = 64
+
+priv struct Setup { dir: str, port: u16 = 8080, room: u64 = 32_768, draft: str = "", guesses: u64 = 0, name: str = "" }
+
+priv fn setup(args: Vec<str>) -> Option<Setup> {
+    if args.len() == 0 || args.len() % 2 == 0 || args[0].starts_with("--") { return .None }
+    let s = Setup { dir: args[0].clone() }
+    let i: u64 = 1
+    while i < args.len() {
+        let value = args[i + 1]
+        let n = std.num.parse_u64(value) catch { _ => std.u64.MAX }
+        match args[i] {
+            "--port" => { if n == 0 || n > 65_535 { return .None }; s.port = n.to_u16() },
+            "--room" => { if n < 2 || n == std.u64.MAX { return .None }; s.room = n },
+            "--guesses" => { if n > 7 { return .None }; s.guesses = n },
+            "--draft" => s.draft = value.clone(),
+            "--name" => s.name = value.clone(),
+            _ => return .None,
+        }
+        i += 2
+    }
+    if s.name.is_empty() {
+        let parts = std.path.normalize(s.dir).split("/")
+        s.name = parts[parts.len() - 1].clone()
+    }
+    .Some(s)
+}
+
+priv fn ms(ns: u64) -> u64 { ns / 1_000_000 }
+
+/// Takes connections one after the other for as long as the server runs.
+priv fn clerk(shop: Shop, listener: std.os.Fd, jobs: std.sync.Channel<Job>, count: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    while !jobs.is_closed() {
+        let fd = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { .. } => {
+                // Too many open files, say: that may pass.
+                std.tasks.sleep(std.time.millis(100)) catch { std.tasks.Cancelled { .. } => return }
+                continue
+            },
+        }
+        converse(shop, fd, jobs, count.fetch_add(1, .Relaxed))
+        std.sys.Net.close(move fd) catch { std.sys.IoError { .. } => () }
+    }
+}
+
+priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, metal.Driver } fails { std.sys.IoError, llm.Error, metal.Error } {
+    let from = std.perf.now_ns()
+    let tok = llm.Tokenizer.from_json(std.sys.Fs.read(std.path.join(s.dir, "tokenizer.json"))?)?
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let e = llm_metal.Engine.open_with(g, s.dir, s.room, llm_metal.Options { draft: s.draft.clone() })?
+    let stop: Vec<u32> = e.settings.stop.clone()
+    for name in ["<|im_end|>", "<|endoftext|>"] { if tok.mark(name) is .Some(id) && !stop.contains(id) { stop.push(id) } }
+    let shop = Shop { name: s.name.clone(), family: e.settings.family.clone(), room: s.room, thought: tok.mark("</think>"), tok }
+    // Bringing the weights in takes a while the first time, so do it before anyone waits.
+    e.push(g, stop[0], true)?
+    e.rewind(0)?
+    let w = Worker { engine: e, stop, guesses: if s.draft.is_empty() { 0 } else if s.guesses > 0 { s.guesses } else if g.info().tensors { 5 } else { 3 }, held: [] }
+    let listener = http.listen(s.port)?
+    defer { std.sys.Net.close(move listener) catch { std.sys.IoError { .. } => () } }
+    std.sys.Stdio.eprintln("${s.name} is ready after ${ms(std.perf.now_ns() - from)} ms: http://localhost:${s.port}/v1")
+    let jobs = std.sync.Channel.new<Job>(0)
+    // Anyone still in line when the model stops hears of it from the end of their channel.
+    defer std.sync.Channel.close_drain(move jobs) { move job =>
+        let Job { out, .. } = move job
+        std.sync.Sink.release(move out)
+    }
+    let count = std.sync.Atomic.new(0u64)
+    scope {
+        let clerks = fork { std.tasks.for_n_unordered(CLERKS, CLERKS, { _ => clerk(shop, listener, jobs, count) }) }
+        defer std.tasks.Task.cancel(move clerks)
+        defer std.sync.Channel.close(jobs)
+        w.run(g, jobs)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, metal.Driver } {
+        let .Some(s) = setup(std.os.args()) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        try {
+            serve(s)?
+            0
+        } catch {
+            llm.Error.BadWeights { why } => { std.sys.Stdio.eprintln("llm-serve: the weights are not usable: $why"); 1 },
+            llm.Error.BadSettings { why } => { std.sys.Stdio.eprintln("llm-serve: the settings are not usable: $why"); 1 },
+            llm.Error.BadVocabulary { why } => { std.sys.Stdio.eprintln("llm-serve: the vocabulary is not usable: $why"); 1 },
+            llm.Error.TooLong { most } => { std.sys.Stdio.eprintln("llm-serve: more than the $most tokens there is room for; raise --room"); 1 },
+            llm.Error.NoSuchToken { id } => { std.sys.Stdio.eprintln("llm-serve: the model has no token $id"); 1 },
+            llm.Error.Blended { kept } => { std.sys.Stdio.eprintln("llm-serve: this model can't go back to its first $kept tokens"); 1 },
+            metal.Error.Compile { why } => { std.sys.Stdio.eprintln("llm-serve: a kernel didn't compile: $why"); 1 },
+            metal.Error.Failed { why } => { std.sys.Stdio.eprintln("llm-serve: the GPU stopped: $why"); 1 },
+            metal.Error.NoGpu => { std.sys.Stdio.eprintln("llm-serve: this machine has no GPU that Metal can use"); 1 },
+            metal.Error.OutOfMemory => { std.sys.Stdio.eprintln("llm-serve: the GPU is out of memory"); 1 },
+            metal.Error.BadBuffer => { std.sys.Stdio.eprintln("llm-serve: a read or write fell outside its GPU buffer"); 1 },
+            metal.Error.NoSuchKernel { name } => { std.sys.Stdio.eprintln("llm-serve: no kernel called $name"); 1 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("llm-serve: can't read $path"); 1 },
+        }
+    }
+}

@@ -14,7 +14,7 @@ Libraries written in [Blood](https://blood-lang.org/). `milp`, `routing` and `ll
 
 [Benchmarks](BENCHMARKS.md) compare five GPUs, cuOpt and HiGHS.
 
-Programs that use them live in `apps/`. [`milp-solve`](apps/milp-solve) solves a problem in MPS format and prints one line of JSON. [`lp-solve`](apps/lp-solve) solves large linear programs on an NVIDIA GPU and reports the errors. [`vrp-solve`](apps/vrp-solve) plans routes for a VRPLIB file and can compare strategies. [`llm-run`](apps/llm-run) answers a prompt with a model in MLX's file format and checks the engine against reference answers.
+Programs that use them live in `apps/`. [`milp-solve`](apps/milp-solve) solves a problem in MPS format and prints one line of JSON. [`lp-solve`](apps/lp-solve) solves large linear programs on an NVIDIA GPU and reports the errors. [`vrp-solve`](apps/vrp-solve) plans routes for a VRPLIB file and can compare strategies. [`llm-run`](apps/llm-run) answers a prompt with a model in MLX's file format and checks the engine against reference answers. [`llm-serve`](apps/llm-serve) serves such a model over HTTP to other programs on the same machine.
 
 ## Use a library
 

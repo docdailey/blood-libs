@@ -1,0 +1,117 @@
+/// What a chat request asks for, in the form OpenAI's chat completions take.
+namespace llm_serve
+
+/// Why a request can't be answered, for the one who sent it.
+@derive(Eq, Show) pub enum Refused { Bad { why: str } }
+
+pub struct Ask {
+    pub turns: Vec<llm.Turn>
+    /// Send the reply as it is written.
+    pub stream: bool
+    /// With `stream`: end with a count of tokens.
+    pub count: bool
+    /// The most tokens to write; 0 for as many as fit.
+    pub most: u64
+    pub how: llm.Sampling
+    /// Texts that end the reply, and are not part of it.
+    pub stops: Vec<str>
+    pub think: bool
+}
+
+priv fn bad(why: str) -> Refused { Refused.Bad { why: why.clone() } }
+
+/// A message's text: a string, or a list of parts that must all be text.
+priv fn text_of(c: std.json.Cursor) -> str fails { std.json.Bad, Refused } {
+    match c.kind()? {
+        .Str => return c.as_str()?,
+        .Null => return "",
+        .Array => {},
+        _ => fail bad("a message's content must be a string or a list of parts"),
+    }
+    let all = ""
+    let parts = c
+    while parts.next_elem()? is .Some(part) {
+        if part.str_or("type", "")? != "text" { fail bad("only text parts are supported") }
+        all.push(part.field("text")?.as_str()?)
+    }
+    all
+}
+
+priv fn read(body: [u8]) -> Ask fails { std.json.Bad, Refused } {
+    let c = std.json.Cursor.new(body)
+    // Asked for but not done would be worse than refused.
+    if c.opt_field("tools")? is .Some(t) {
+        let some = t
+        if some.kind()? == .Array && some.next_elem()?.is_some() { fail bad("tools are not supported") }
+    }
+    if c.u64_or("n", 1)? != 1 { fail bad("only one reply at a time (n = 1) is supported") }
+    if c.opt_field("response_format")? is .Some(f) { if f.str_or("type", "text")? != "text" { fail bad("only plain text replies are supported") } }
+    let turns: Vec<llm.Turn> = []
+    let list = c.field("messages")?
+    while list.next_elem()? is .Some(m) {
+        let given = m.field("role")?.as_str()?
+        let role = if given == "developer" { "system" } else { given }
+        if role != "system" && role != "user" && role != "assistant" { fail bad("messages from \"$role\" are not supported") }
+        if role == "system" && turns.len() > 0 { fail bad("a system message can only come first") }
+        turns.push(llm.Turn { role, text: text_of(m.field("content")?)? })
+    }
+    if turns.len() == 0 { fail bad("there are no messages") }
+    let how = llm.Sampling { temperature: c.f64_or("temperature", 0.0)?, top_p: c.f64_or("top_p", 1.0)?, top_k: c.u64_or("top_k", 0)?, seed: c.u64_or("seed", 1)? }
+    if !(how.temperature >= 0.0 && how.temperature <= 2.0) { fail bad("temperature must be from 0 to 2") }
+    if !(how.top_p > 0.0 && how.top_p <= 1.0) { fail bad("top_p must be above 0 and at most 1") }
+    let stops: Vec<str> = []
+    if c.opt_field("stop")? is .Some(found) {
+        let s = found
+        match s.kind()? {
+            .Null => {},
+            .Str => stops.push(s.as_str()?),
+            _ => while s.next_elem()? is .Some(one) { stops.push(one.as_str()?) },
+        }
+    }
+    for s in stops { if s.is_empty() { fail bad("a stop text can't be empty") } }
+    let think = if c.opt_field("chat_template_kwargs")? is .Some(k) { k.bool_or("enable_thinking", false)? } else { false }
+    let count = if c.opt_field("stream_options")? is .Some(o) { o.bool_or("include_usage", false)? } else { false }
+    Ask { turns, stream: c.bool_or("stream", false)?, count, most: c.u64_or("max_completion_tokens", c.u64_or("max_tokens", 0)?)?, how, stops, think }
+}
+
+/// Reads a request's body.
+pub fn Ask.from_json(body: [u8]) -> Ask fails { Refused } {
+    try { read(body)? } catch {
+        Refused.Bad { why } => fail bad(why),
+        std.json.Bad { .. } => fail bad("the body isn't the JSON of a chat request"),
+    }
+}
+
+/// Finds texts that end a reply in one that comes in pieces, holding back what may be the start of one.
+pub struct Ending { priv stops: Vec<str>, priv held: str, pub ended: bool }
+
+pub fn Ending.new(stops: Vec<str>) -> Ending { Ending { stops: stops.clone(), held: "", ended: false } }
+
+/// Takes in the next piece and returns what is certain to be part of the reply.
+pub fn Ending.feed(mut e: Ending, piece: str) -> str {
+    if e.ended { return "" }
+    e.held.push(piece)
+    let cut = e.held.len()
+    for s in e.stops {
+        let at = try { e.held.find(s)? } catch { std.NotFound { .. } => e.held.len() }
+        if at < cut {
+            cut = at
+            e.ended = true
+        }
+    }
+    if !e.ended {
+        // The longest end of the text that a stop text starts with.
+        for s in e.stops {
+            for n in 1..std.num.min(s.len(), e.held.len() + 1) {
+                let from = e.held.len() - n
+                if from < cut && e.held.is_char_boundary(from) && s.is_char_boundary(n) && e.held[from..e.held.len()] == s[0..n] { cut = from }
+            }
+        }
+    }
+    let out = e.held[0..cut].clone()
+    e.held = if e.ended { "" } else { e.held[cut..e.held.len()].clone() }
+    out
+}
+
+/// What was held back, once no more is coming.
+pub fn Ending.finish(mut e: Ending) -> str { std.mem.take(mut e.held) }

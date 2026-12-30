@@ -1,0 +1,51 @@
+namespace llm_serve.tests
+
+fn refusal(body: str) -> str { try { let _ = llm_serve.Ask.from_json(std.bytes.of_str(body))?; "" } catch { llm_serve.Refused.Bad { why } => why.clone() } }
+
+test "a chat request" {
+    let a = llm_serve.Ask.from_json(std.bytes.of_str("{\"model\":\"m\",\"messages\":[{\"role\":\"system\",\"content\":\"be \\u00e9 brief\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"b\"}]}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":7,\"temperature\":0.5,\"stop\":[\"x\",\"yz\"],\"chat_template_kwargs\":{\"enable_thinking\":true}}"))?
+    assert a.turns.len() == 2 && a.turns[0].text == "be é brief" && a.turns[1].role == "user" && a.turns[1].text == "ab"
+    assert a.stream && a.count && a.most == 7 && a.how.temperature == 0.5 && a.think
+    assert a.stops.len() == 2 && a.stops[1] == "yz"
+    let b = llm_serve.Ask.from_json(std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stop\":null,\"tools\":[],\"max_completion_tokens\":3}"))?
+    assert !b.stream && !b.think && b.most == 3 && b.how.temperature == 0.0 && b.stops.len() == 0
+}
+
+test "requests that can't be answered say why" {
+    for body in ["", "[]", "{", "{}", "{\"messages\":3}", "{\"messages\":[{\"role\":\"user\"}]}", "{\"messages\":[]}"] { assert refusal(body).len() > 0 }
+    assert refusal("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"tools\":[{\"type\":\"function\"}]}").contains("tools")
+    assert refusal("{\"messages\":[{\"role\":\"tool\",\"content\":\"a\"}]}").contains("tool")
+    assert refusal("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\"}]}]}").contains("text parts")
+    assert refusal("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"temperature\":-1}").contains("temperature")
+    assert refusal("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"n\":2}").contains("one reply")
+}
+
+/// Any text, cut into any pieces, ends where the first stop text starts.
+test "stop texts are found across pieces" (seed: u64) {
+    let at = seed * 7919 + 17
+    let below: u64 = 0
+    for round in 0..200u64 {
+        let text = ""
+        for i in 0..12u64 {
+            at = (at * 1_103_515_245 + 12_345) % 2_147_483_648
+            text.push(["a", "b", "é"][at / 65_536 % 3])
+        }
+        let stops: Vec<str> = [["ab", "aab", "éb", "bbbb"][round % 4].clone(), "ébé"]
+        let want = text.len()
+        for s in stops { want = std.num.min(want, try { text.find(s)? } catch { std.NotFound { .. } => want }) }
+        let e = llm_serve.Ending.new(stops)
+        let got = ""
+        let from: u64 = 0
+        while from < text.len() {
+            at = (at * 1_103_515_245 + 12_345) % 2_147_483_648
+            let to = text.floor_char_boundary(std.num.min(text.len(), from + 2 + at / 65_536 % 4))
+            got.push(e.feed(text[from..to]))
+            from = to
+        }
+        assert e.ended == (want < text.len())
+        got.push(e.finish())
+        assert got == text[0..want]
+        below += want
+    }
+    assert below > 0
+}

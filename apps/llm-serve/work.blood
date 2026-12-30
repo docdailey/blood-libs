@@ -1,0 +1,114 @@
+/// The one task that owns the GPU: it answers requests in the order they came.
+namespace llm_serve
+
+/// One thing a request hears back.
+pub enum Said {
+    /// Tokens of the reply, in order.
+    Tokens { ids: Vec<u32> }
+    /// The reply is over. `full`: it reached its limit rather than its own end. `reused`: tokens of the prompt that
+    /// were still in the model.
+    Done { full: bool, reused: u64 }
+    Failed { why: str }
+}
+
+/// A request on its way to the GPU.
+pub linear struct Job {
+    pub ids: Vec<u32>
+    /// How many of `ids` a follow-up is likely to start with again.
+    pub lasting: u64
+    pub most: u64
+    pub how: llm.Sampling
+    pub out: std.sync.Sink<Said>
+}
+
+/// The model, and the tokens that are in it.
+pub struct Worker {
+    pub engine: llm_metal.Engine
+    pub stop: Vec<u32>
+    /// How many tokens the draft head may guess at a time; 0 without one.
+    pub guesses: u64
+    pub held: Vec<u32>
+}
+
+/// Tokens read before looking whether anyone still waits for the answer.
+priv const STRETCH: u64 = 1024
+
+/// How many tokens two texts have in common at the start.
+pub fn shared(a: [u32], b: [u32]) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a[n] == b[n] { n += 1 }
+    n
+}
+
+priv fn Worker.read(mut w: Worker, g: metal.Gpu, ids: Vec<u32>, to: u64, out: std.sync.Sink<Said>) -> bool needs { metal.Driver } fails { llm.Error, metal.Error } {
+    while w.held.len() < to {
+        // An empty piece finds out whether the other side has gone.
+        if out.try_send(.Tokens { ids: [] }).is_err() { return false }
+        let from = w.held.len()
+        let end = std.num.min(from + STRETCH, to)
+        w.engine.read(g, ids[from..end])?
+        for t in ids[from..end] { w.held.push(t) }
+    }
+    true
+}
+
+/// Writes the answer to one request into `out`, until it ends or nobody listens any more.
+pub fn Worker.answer(mut w: Worker, g: metal.Gpu, ids: Vec<u32>, lasting: u64, most: u64, how: llm.Sampling, out: std.sync.Sink<Said>) needs { metal.Driver } fails { llm.Error, metal.Error } {
+    let last = ids.len() - 1
+    // The last token always goes through again: its scores are what the reply starts from.
+    let reused = w.engine.back_to(g, std.num.min(shared(w.held.view_of(), ids.view_of()), last))?
+    w.held.truncate(reused)
+    if lasting > reused && lasting <= last {
+        if !w.read(g, ids, lasting, out)? { return }
+        w.engine.mark(g)?
+    }
+    if !w.read(g, ids, last, out)? { return }
+    w.engine.push(g, ids[last], true)?
+    w.held.push(ids[last])
+
+    // Guesses can only stand in for the best-scoring token, not for one drawn at random.
+    let greedy = how.temperature <= 0.0
+    let sampler = llm.Sampler.new(how)
+    let ahead: Vec<u32> = [if greedy { w.engine.best(g)? } else { sampler.pick(w.engine.scores(g)?) }]
+    let made: u64 = 0
+    let limit = std.num.min(if most == 0 { std.u64.MAX } else { most }, w.engine.room - ids.len())
+    loop {
+        let ended = false
+        let send: Vec<u32> = []
+        for t in ahead {
+            if made == limit || w.stop.contains(t) {
+                ended = true
+                break
+            }
+            send.push(t)
+            made += 1
+        }
+        let full = made == limit
+        if send.len() > 0 && out.try_send(.Tokens { ids: send }).is_err() { return }
+        if ended || full {
+            let _ = out.try_send(.Done { full, reused })
+            return
+        }
+        let next = ahead[ahead.len() - 1]
+        if greedy && w.guesses > 0 {
+            ahead = w.engine.advance(g, next, w.guesses)?
+            w.held.push(next)
+            for t in ahead[0..ahead.len() - 1] { w.held.push(t) }
+        } else {
+            w.engine.push(g, next, true)?
+            w.held.push(next)
+            ahead = [if greedy { w.engine.best(g)? } else { sampler.pick(w.engine.scores(g)?) }]
+        }
+    }
+}
+
+/// Answers jobs until there are no more. A GPU that fails ends it, after telling the one who was waiting.
+pub fn Worker.run(mut w: Worker, g: metal.Gpu, jobs: std.sync.Channel<Job>) needs { metal.Driver } fails { llm.Error, metal.Error } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let Job { ids, lasting, most, how, out } = move job
+        defer std.sync.Sink.release(move out)
+        errdefer { let _ = out.try_send(.Failed { why: "the model stopped working" }) }
+        w.answer(g, ids, lasting, most, how, out)?
+    }
+}
