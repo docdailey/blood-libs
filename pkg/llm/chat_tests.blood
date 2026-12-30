@@ -49,7 +49,7 @@ test "the fourth generation's way" {
     for (asked, said) in [("", "high"), ("medium", "high"), ("high", "high"), ("low", "low"), ("xhigh", "xhigh")] {
         assert s.prompt(turns[1..2], llm.Script { think: true, effort: asked.clone() }).text == "<|im_start|>system\nReasoning effort is set to $said.<|im_end|>\n<|im_start|>user\n go<|im_end|>\n<|im_start|>assistant\n"
     }
-    assert s.preface(turns[1..2], llm.Script { answer: .Some("") }).text == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nAnswer with one JSON object and nothing else.<|im_end|>\n"
+    assert s.preface(turns[1..2], llm.Script { answer: .Some("") }).text == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nReply with a JSON object only.<|im_end|>\n"
 }
 
 fn draw(mut at: u64, n: u64) -> u64 {

@@ -145,7 +145,7 @@ pub fn Style.preface(s: Style, turns: [Turn], how: Script) -> Written {
 /// What kind of JSON the reply has to be, if any, after `next`.
 priv fn Written.answer(mut w: Written, how: Script, next: str) {
     let .Some(schema) = how.answer else { return }
-    if schema.is_empty() { w.ours("${next}Answer with one JSON object and nothing else.") } else {
+    if schema.is_empty() { w.ours("${next}Reply with a JSON object only.") } else {
         w.ours("${next}Answer with JSON that follows this JSON Schema, and nothing else:\n")
         w.theirs(schema)
     }

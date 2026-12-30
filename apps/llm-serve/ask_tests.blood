@@ -89,7 +89,7 @@ fn form_asked(format: str) -> str {
 
 test "asking for JSON" {
     assert form_asked("null") == "free " && form_asked("{\"type\":\"text\"}") == "free "
-    assert form_asked("{\"type\":\"json_object\"}") == "held <|im_start|>system\nAnswer with one JSON object and nothing else.<|im_end|>\n"
+    assert form_asked("{\"type\":\"json_object\"}") == "held <|im_start|>system\nReply with a JSON object only.<|im_end|>\n"
     assert form_asked("{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"a\",\"schema\":{\"type\":\"object\"}}}").ends_with("and nothing else:\n{\"type\": \"object\"}<|im_end|>\n")
     assert form_asked("{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"a\",\"schema\":{\"type\":\"string\",\"pattern\":\"a\"}}}") == "response_format: \"pattern\" in a schema is not supported"
     assert form_asked("{\"type\":\"xml\"}").contains("must be of type")

@@ -37,7 +37,7 @@ A request can offer `tools` of type `function`. Calls come back as `tool_calls`,
 - It follows `type`, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `minimum`, `maximum`, their exclusive forms, `enum`, `const`, `anyOf`, `oneOf` and `$ref` within the schema. Anything it can't hold a reply to, such as `pattern`, is refused by name. `format` and `description` are only remarks to the model.
 - It is stricter than a schema in places: fields come in the order they are listed, none are added to those, `oneOf` is read as `anyOf`, and a number with bounds has at most 15 digits.
 - The schema is also put into the instructions, so the model knows what is wanted.
-- Thinking comes first, as ever. With `tools`, the model may call one instead.
+- Thinking comes first, as ever. With `tools`, the model may call one instead. If it starts a block of code, that counts as having chosen JSON. Models still make needless calls here: over 6 questions that needed no tool, asked 8 times each, Qwen 4 35B-A3B made 3 in 48 and Qwen 3.8 27B 25. Leave out tools a question can't need.
 - It costs no speed worth measuring: 70 tokens a second for a table of 25 rows on an M3 Ultra, the same as without. In a trial with 4,500 made-up schemas, all 26,784 texts written at random within the rules were valid by an independent checker.
 
 ## How it works

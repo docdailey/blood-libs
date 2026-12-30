@@ -675,7 +675,7 @@ pub fn Filling.narrow(mut f: Filling, t: Tokenizer, stop: Vec<u32>, mut scores: 
 }
 
 /// The token to come next, picked from `scores` by `sampler`, or without one the best, among those allowed.
-/// None if nothing is.
+/// None if nothing is. If the model would rather open a block of code, the form it is: nothing may come in its place.
 pub fn Filling.pick(mut f: Filling, t: Tokenizer, stop: Vec<u32>, mut scores: Vec<f32>, mut sampler: Option<Sampler>) -> Option<u32> {
     // What the model wants mostly fits. Going over every token takes longer, so that is only for when it keeps failing.
     for tries in 0..6u64 {
@@ -687,6 +687,9 @@ pub fn Filling.pick(mut f: Filling, t: Tokenizer, stop: Vec<u32>, mut scores: Ve
             sampler = .Some(own)
         }
         if f.allows(t, stop, id) { return .Some(id) }
+        // A block of code is how a model starts JSON it was going to write anyway. What may come instead of the form
+        // would only win now because the block is ruled out.
+        if id.to_u64() < t.pieces.len() && t.pieces[id.to_u64()].len() > 0 && t.pieces[id.to_u64()][0] == '`' && f.untouched() { f.instead = .None }
         scores[id.to_u64()] = std.f32.NEG_INFINITY
     }
     .None

@@ -138,3 +138,23 @@ test "tokens that fit, and when the form starts" {
     late.follow(t, '{')
     assert !late.allows(t, [], 259) && late.allows(t, [], '}')
 }
+
+test "a block of code means JSON, not a call" {
+    let t = Tokenizer.from_json(test_vocabulary(SPLIT, 256))?
+    let starts: Vec<u8> = ['`', 'L']
+    for first in starts {
+        let f = Filling.new(Form.object(), .None, .Some(259))
+        // Best first: how the model would start, then the call, then the form.
+        let scores: Vec<f32> = Vec.filled(400, 0.0)
+        scores[first.to_u64()] = 9.0
+        scores[259] = 8.0
+        scores['{'] = 7.0
+        assert f.pick(t, [300], mut scores, mut .None) == .Some(if first == '`' { '{' } else { 259 })
+    }
+    // Not if the call is what it wants first.
+    let f = Filling.new(Form.object(), .None, .Some(259))
+    let scores: Vec<f32> = Vec.filled(400, 0.0)
+    scores[259] = 9.0
+    scores['`'] = 8.0
+    assert f.pick(t, [300], mut scores, mut .None) == .Some(259)
+}
