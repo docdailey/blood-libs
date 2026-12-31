@@ -92,3 +92,23 @@ test "a conversation written out" {
     // Qwen 3.5 and later open the thinking block themselves.
     assert write(ask, llm.Style.of("qwen3_5", ""), true) == "<|im_start|>user\nWhat is 2 + 2? Answer with one word.<|im_end|>\n<|im_start|>assistant\n<think>\n"
 }
+
+test "the best score is found wherever it is" (seed: u64) {
+    let dice = seed * 7919 + 1
+    for n in [1u64, 3, 63, 64, 65, 128, 1000] {
+        let scores: Vec<f32> = []
+        for _ in 0..n {
+            dice = (dice * 1_103_515_245 + 12_345) % 2_147_483_648
+            // Few values, so that some tie.
+            scores.push((dice / 65_536 % 97).to_f64().to_f32() - 50.0f32)
+        }
+        let want: u64 = 0
+        for i in 1..n { if scores[i] > scores[want] { want = i } }
+        std.testing.assert_eq("the first of the best of $n", llm.best(scores).to_u64(), want)
+        // Held to one, or this cold, only a best one can come up.
+        let one = llm.Sampler.new(llm.Sampling { temperature: 1.0, top_k: 1 })
+        assert scores[one.pick(scores).to_u64()] == scores[want]
+        let cold = llm.Sampler.new(llm.Sampling { temperature: 0.01, seed })
+        assert scores[cold.pick(scores).to_u64()] == scores[want]
+    }
+}

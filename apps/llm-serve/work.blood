@@ -60,18 +60,20 @@ priv fn Seat.writing(s: Seat) -> bool { s.busy && s.held.len() + 1 >= s.ids.len(
 pub struct Worker {
     pub engine: llm_metal.Engine
     pub stop: Vec<u32>
-    /// How many tokens the draft head may guess at a time; 0 without one.
-    pub guesses: u64
+    /// How many tokens the draft head may guess at a time, and how many are worth it.
+    pub bets: Bets
     pub seats: Vec<Seat>
     /// Counts requests, passes and lots.
     priv clock: u64 = 0
+    /// The scores a token is picked from.
+    priv scores: Vec<f32> = []
     priv passes: u64 = 0
     priv lots: u64 = 0
 }
 
 /// Tokens read before others get a pass, and the same while nobody is writing, when larger lots save time.
 priv const STRETCH: u64 = 128
-priv const LONG_STRETCH: u64 = 512
+priv const LONG_STRETCH: u64 = 2048
 /// Memory comes in pieces for this many tokens.
 priv const PAGE: u64 = 1024
 /// While some read and some write, how much of the time goes to writing, in percent of the time spent reading.
@@ -256,20 +258,21 @@ priv fn Worker.formed(mut w: Worker, g: metal.Gpu, tok: llm.Tokenizer, t: llm_me
 /// One pass for the replies in `group`, no more than fit in one. Places left over go to guesses.
 /// Returns what follows for each.
 priv fn Worker.write(mut w: Worker, g: metal.Gpu, tok: llm.Tokenizer, group: Vec<u64>) -> Vec<Vec<u32>> needs { metal.Driver } fails { llm.Error, metal.Error } {
-    // A few share a quick pass. For more, a longer one with many more places does better, if guesses can fill them.
+    let from = std.perf.now_ns()
     let k = group.len()
-    let most = if k > w.engine.together || w.guesses > 0 && 2 * k > w.engine.together { w.engine.crowd } else { w.engine.together }
+    let places = std.num.max(w.engine.crowd, w.engine.together) / k
+    let asked = w.bets.pick(k, std.num.min(places, w.engine.together) - 1)
     let turns: Vec<llm_metal.Turn> = []
     for i in 0..group.len() {
-        let places = most / k + (if i < most % k { 1 } else { 0 })
         let s = w.seats[group[i]]
-        turns.push(llm_metal.Turn { talk: group[i], next: s.next, most: std.num.min(std.num.min(places - 1, w.guesses), s.limit - s.made) })
+        turns.push(llm_metal.Turn { talk: group[i], next: s.next, most: std.num.min(asked, s.limit - s.made) })
     }
-    if w.guesses > 0 {
+    if asked > 0 {
         let guesses = w.engine.guess_all(g, turns)?
         for i in 0..turns.len() { turns[i].guesses = guesses[i].clone() }
     }
     let out = w.engine.offer(g, turns)?
+    let came: Vec<(u64, u64)> = []
     for i in 0..turns.len() {
         let t = turns[i]
         let seat = t.talk
@@ -282,7 +285,9 @@ priv fn Worker.write(mut w: Worker, g: metal.Gpu, tok: llm.Tokenizer, group: Vec
                 token = w.formed(g, tok, t, at, token)?
             } else if w.seats[seat].sampler is .Some(sampler) {
                 let own = sampler
-                token = own.pick(w.engine.scores_at(g, t, at)?)
+                if w.scores.len() == 0 { w.scores = Vec.filled(w.engine.settings.vocabulary, 0.0f32) }
+                w.engine.scores_into(g, t, at, mut w.scores)?
+                token = own.pick(w.scores)
                 w.seats[seat].sampler = .Some(own)
             }
             ahead.push(token)
@@ -290,11 +295,13 @@ priv fn Worker.write(mut w: Worker, g: metal.Gpu, tok: llm.Tokenizer, group: Vec
         }
         let right = ahead.len() - 1
         w.engine.accept(t, right, ahead[right])
+        came.push((t.guesses.len(), right))
         w.seats[seat].held.push(t.next)
         for j in 0..right { w.seats[seat].held.push(ahead[j]) }
         w.seats[seat].next = ahead[right]
         out[i] = ahead
     }
+    w.bets.learn(k, asked, std.perf.now_ns() - from, came)
     out
 }
 

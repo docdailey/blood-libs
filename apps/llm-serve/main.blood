@@ -70,7 +70,7 @@ priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.
     // Bringing the weights in takes a while the first time, so do it before anyone waits.
     e.push(g, stop[0], true)?
     e.rewind(0)?
-    let w = Worker { engine: e, stop, guesses: if s.draft.is_empty() { 0 } else if s.guesses > 0 { s.guesses } else if g.info().tensors { 5 } else { 3 }, seats: [] }
+    let w = Worker { engine: e, stop, bets: Bets.up_to(if s.draft.is_empty() { 0 } else if s.guesses > 0 { s.guesses } else if g.info().tensors { 5 } else { 3 }), seats: [] }
     for _ in 0..s.talks { w.seats.push(Seat {}) }
     let listener = http.listen(s.port)?
     defer { std.sys.Net.close(move listener) catch { std.sys.IoError { .. } => () } }

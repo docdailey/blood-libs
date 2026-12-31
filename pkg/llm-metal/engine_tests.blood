@@ -1223,13 +1223,30 @@ test "conversations side by side with experts go as they do alone" (seed: u64) {
     provide { metal.Driver, std.sys.Host } { side_by_side(seed, .Experts)? }
 }
 
-fn close(got: Vec<f32>, want: Vec<f32>) { for i in 0..got.len() { assert (got[i] - want[i]).abs() < 0.01f32 } }
+/// Texts cut into other lots go through other kernels, which round differently. That moves scores very little, unless two
+/// positions are so close that the index picks the other one: `jumps` counts those.
+fn close(got: Vec<f32>, want: Vec<f32>, mut jumps: u64) {
+    let most: f32 = 0.0
+    for i in 0..got.len() { most = std.num.max(most, (got[i] - want[i]).abs()) }
+    assert most < 0.2f32
+    if most > 0.003f32 { jumps += 1 }
+}
 
 /// Conversations that start with the same text take it over from one another, and then go their own ways.
-fn sharing(seed: u64, made: Made) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+fn sharing(seed: u64, made: Made) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError, std.Malformed } {
     let dir = std.r#test.TempDir.with_prefix("llm-metal")?
     defer std.r#test.TempDir.close_quiet(move dir)
     write(dir.path(), .BF16, false, made)?
+    // Half the time the index has room for every position, and then there is nothing to choose.
+    let sure = seed % 2 == 1 || !made.streams()
+    if sure && made.streams() {
+        let config = std.path.join(dir.path(), "config.json")
+        let text = std.sys.Fs.read_text(config)?
+        let whole = text.replace("\"indexer_budget\":${SEEN * BLOCK}", "\"indexer_budget\":4096")
+        assert whole != text
+        std.sys.write_text(config, whole)?
+    }
+    let jumps: u64 = 0
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
     let dice = Dice { at: seed * 7919 + 17 }
@@ -1275,7 +1292,7 @@ fn sharing(seed: u64, made: Made) needs { metal.Driver, std.sys.Fs, std.sys.Env 
     e.mark(g)?
     e.read(g, texts[0][common..n0 - steps])?
     e.push(g, texts[0][n0 - steps], true)?
-    close(e.scores(g)?, want[0])
+    close(e.scores(g)?, want[0], mut jumps)
     let before = e.free()
     e.choose(1)
     assert e.share(g, 1, common)? == 0 && e.share(g, 2, common)? == 0
@@ -1292,27 +1309,27 @@ fn sharing(seed: u64, made: Made) needs { metal.Driver, std.sys.Fs, std.sys.Env 
     for t in 1..3u64 {
         e.choose(t)
         e.push(g, texts[t][common], true)?
-        close(e.scores(g)?, parting[t])
+        close(e.scores(g)?, parting[t], mut jumps)
         e.read(g, texts[t][common + 1..texts[t].len() - steps])?
     }
     for i in 1..steps / 2 {
         e.choose(0)
         e.push(g, texts[0][n0 - steps + i], true)?
-        close(e.scores(g)?, want[i])
+        close(e.scores(g)?, want[i], mut jumps)
     }
     // The first goes back into what the others still read, and writes something else there.
     e.choose(0)
     assert e.back_to(g, early)? == early
     let last = texts[3].len()
     e.push(g, texts[3][early], true)?
-    close(e.scores(g)?, parting[3])
+    close(e.scores(g)?, parting[3], mut jumps)
     e.read(g, texts[3][early + 1..last - steps])?
     for i in 0..steps {
         for t in [1u64, 0, 2] {
             let text = texts[if t == 0 { 3 } else { t }]
             e.choose(t)
             e.push(g, text[text.len() - steps + i], true)?
-            close(e.scores(g)?, want[(if t == 0 { 3 } else { t }) * steps + i])
+            close(e.scores(g)?, want[(if t == 0 { 3 } else { t }) * steps + i], mut jumps)
         }
     }
     // What the first forgot is still a point the others can go back to.
@@ -1326,6 +1343,7 @@ fn sharing(seed: u64, made: Made) needs { metal.Driver, std.sys.Fs, std.sys.Env 
     // Nor is there anything left to share.
     assert e.share(g, 0, common)? == 0
     e.close(g)
+    assert jumps <= (if sure { 0 } else { 3 })
 }
 
 test "conversations share how they start" (seed: u64) {

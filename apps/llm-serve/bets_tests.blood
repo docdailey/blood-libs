@@ -1,0 +1,58 @@
+namespace llm_serve.tests
+
+/// Plays `passes` passes for `replies` replies in a world where a pass takes `fixed` and `each` more for every token, and
+/// a guess is right `chance` percent of the time. Returns how often each number of guesses was picked in the last half.
+fn play(mut b: llm_serve.Bets, replies: u64, passes: u64, fixed: u64, each: u64, chance: u64) -> Vec<u64> {
+    let picked: Vec<u64> = Vec.filled(b.most + 1, 0u64)
+    let dice: u64 = 12_345
+    for i in 0..passes {
+        let n = b.pick(replies, b.most)
+        if i >= passes / 2 { picked[n] += 1 }
+        let came: Vec<(u64, u64)> = []
+        for _ in 0..replies {
+            let right: u64 = 0
+            while right < n {
+                dice = (dice * 1_103_515_245 + 12_345) % 2_147_483_648
+                if dice / 65_536 % 100 >= chance { break }
+                right += 1
+            }
+            came.push((n, right))
+        }
+        b.learn(replies, n, fixed + each * replies * (n + 1), came)
+    }
+    picked
+}
+
+fn mostly(picked: Vec<u64>) -> u64 {
+    let best: u64 = 0
+    for i in 0..picked.len() { if picked[i] > picked[best] { best = i } }
+    best
+}
+
+test "good guesses are worth their time, and bad ones are not" {
+    // Alone: 1 token takes 11, 4 take 14.
+    let b = llm_serve.Bets.up_to(3)
+    std.testing.assert_eq("right nine times in ten", mostly(play(mut b, 1, 1000, 10_000, 1000, 90)), 3)
+    let b = llm_serve.Bets.up_to(3)
+    std.testing.assert_eq("hardly ever right", mostly(play(mut b, 1, 1000, 10_000, 1000, 3)), 0)
+    // With 16 replies the tokens themselves are what takes time.
+    let b = llm_serve.Bets.up_to(3)
+    std.testing.assert_eq("right half the time, with many replies", mostly(play(mut b, 16, 1000, 10_000, 1200, 50)), 0)
+}
+
+test "it notices when the text changes" {
+    let b = llm_serve.Bets.up_to(3)
+    std.testing.assert_eq("at first", mostly(play(mut b, 1, 1000, 10_000, 1000, 3)), 0)
+    std.testing.assert_eq("later", mostly(play(mut b, 1, 2000, 10_000, 1000, 90)), 3)
+}
+
+test "it never asks for more than there is room for" {
+    let b = llm_serve.Bets.up_to(7)
+    for i in 0..200u64 {
+        let n = b.pick(5, i % 3)
+        assert n <= i % 3
+        b.learn(5, n, 1000, [(n, n)])
+    }
+    let none = llm_serve.Bets.up_to(0)
+    std.testing.assert_eq("without a head", none.pick(1, 7), 0)
+}

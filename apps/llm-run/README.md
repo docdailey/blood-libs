@@ -11,6 +11,9 @@ blood build llm_run.main --release -o llm-run
 
 - `run MODEL PROMPT` writes the answer as it comes, then how fast it went. `--max N` limits the tokens written (256). `--temp`, `--top-p`, `--top-k` and `--seed` choose how the next token is picked; without them the best one is always taken. `--think` lets a Qwen 3 model think first. `--raw` continues the text as given instead of treating it as a question. `--room N` sets how many tokens fit (4096). `--draft HEAD` guesses ahead with the draft head in folder HEAD, which writes the same text sooner, and `--guesses N` limits how many at a time (7).
 - `check MODEL FORWARD.json` puts each case's tokens through the model and compares, after every token, the best next tokens and their scores with the reference, then the tokens that follow when the best is always taken. Then it reads the same text in lots, as a prompt is read, and compares the tokens that follow again.
+- `drift MODEL FORWARD.json KEPT` measures how far reading in lots moves the scores: 40 beginnings of the longest text there, against the same text a token at a time and against the reference. It keeps the scores of the slow way in the file `KEPT`.
+- `crowd MODEL TOKENS TALKS EACH` times a pass that serves several conversations, and each kind of step in it. `profile` does that for one.
+- `read MODEL TOKENS [HEAD] [FILE]` times reading a long text, a real one if there is a `FILE`.
 - `check-tokens MODEL CASES.jsonl` compares text-to-token results with a reference.
 - `race MODEL HEAD CASES.json [TOKENS] [GUESSES] [WORTH...]` writes the same texts with and without guessing, compares them and times both. Each case holds a `name` and the prompt's `ids`.
 - `profile MODEL [TOKENS] [TOGETHER]` shows how long a token, or TOGETHER tokens at once, take with that many before them, and what each kind of GPU pass costs.

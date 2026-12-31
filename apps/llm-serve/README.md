@@ -42,7 +42,7 @@ A request can offer `tools` of type `function`. Calls come back as `tool_calls`,
 
 ## How it works
 
-- **Replies are written side by side.** One task owns the GPU. Each pass takes every reply a token further, up to 32 tokens in all, and places left over go to guesses.
+- **Replies are written side by side.** One task owns the GPU. Each pass takes every reply a token further, up to 32 tokens in all, guesses included. How many guesses are worth their time depends on the text and on how many replies share the pass, so the server learns that as it goes: with many replies it soon stops guessing.
 - **Prompts are read in between,** 128 tokens at a time (512 while nobody is writing), so a long one doesn't hold up the replies being written. The shortest goes first, mostly.
 - **Conversations stay in the model.** A request that goes on from one of them only has its new part read. After a 2,900-token conversation on an M3 Ultra, the first text came after 0.29 seconds instead of 7.6. When places or memory run out, the one unused the longest makes way.
 - **Conversations share how they start.** One that begins with the same tools and instructions as another takes that part over from it. With 5,000 tokens of instructions on an M3 Ultra, the first text of a second conversation came after 0.25 seconds instead of 12.9.

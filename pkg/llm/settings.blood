@@ -226,9 +226,32 @@ pub struct Sampler { priv how: Sampling, priv state: u64 }
 pub fn Sampler.new(how: Sampling) -> Sampler { Sampler { how, state: how.seed * 0x9E37_79B9 + 0x2545_F491_4F6C_DD1D } }
 
 /// The best-scoring token, the first of them if several tie.
-pub fn best(scores: [f32]) -> u32 {
+pub fn best(scores: [f32]) -> u32 { best_by(scores, peaks(scores)) }
+
+/// Scores are looked through this many at a time: there are a few hundred thousand, and hardly any matter.
+priv const SPAN: u64 = 64
+
+/// The best score of every whole span.
+priv fn peaks(scores: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(scores.len() / SPAN)
+    for s in 0..scores.len() / SPAN {
+        let a = std.simd.f32x4.load_slice(scores, s * SPAN)
+        let b = std.simd.f32x4.load_slice(scores, s * SPAN + 4)
+        for i in 1..SPAN / 8 {
+            a = std.simd.f32x4.max(a, std.simd.f32x4.load_slice(scores, s * SPAN + 8 * i))
+            b = std.simd.f32x4.max(b, std.simd.f32x4.load_slice(scores, s * SPAN + 8 * i + 4))
+        }
+        out.push(std.simd.f32x4.reduce_max(std.simd.f32x4.max(a, b)))
+    }
+    out
+}
+
+priv fn best_by(scores: [f32], tops: Vec<f32>) -> u32 {
     let at: u64 = 0
-    for i in 1..scores.len() { if scores[i] > scores[at] { at = i } }
+    for s in 0..=tops.len() {
+        if s < tops.len() && tops[s] <= scores[at] { continue }
+        for i in s * SPAN..std.num.min((s + 1) * SPAN, scores.len()) { if scores[i] > scores[at] { at = i } }
+    }
     at.to_u32()
 }
 
@@ -245,12 +268,16 @@ priv fn Sampler.next(mut s: Sampler) -> f64 {
 
 /// Picks the next token from `scores`, one score per token.
 pub fn Sampler.pick(mut s: Sampler, scores: [f32]) -> u32 {
-    let top = best(scores)
+    let tops = peaks(scores)
+    let top = best_by(scores, tops)
     if s.how.temperature <= 0.0 || s.how.top_k == 1 { return top }
     // Tokens too unlikely to ever come up are left out before sorting: a trillionth of the best one's chance.
     let floor = scores[top.to_u64()].to_f64() - 27.6 * s.how.temperature
     let kept: Vec<(f64, u32)> = []
-    for i in 0..scores.len() { if scores[i].to_f64() >= floor { kept.push((scores[i].to_f64(), i.to_u32())) } }
+    for s in 0..=tops.len() {
+        if s < tops.len() && tops[s].to_f64() < floor { continue }
+        for i in s * SPAN..std.num.min((s + 1) * SPAN, scores.len()) { if scores[i].to_f64() >= floor { kept.push((scores[i].to_f64(), i.to_u32())) } }
+    }
     kept.sort_by { a, b => if b.0 > a.0 { Ordering.Greater } else if b.0 < a.0 { Ordering.Less } else { a.1.cmp(b.1) } }
     if s.how.top_k > 0 && kept.len() > s.how.top_k { kept.truncate(s.how.top_k) }
     let total = 0.0

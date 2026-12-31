@@ -138,7 +138,8 @@ Qwen 4 35B-A3B at 4 bits is larger, but a token only goes through a small part o
 | code | 164 | 196 |
 | after 4,024 tokens | 141 | 173 |
 | 32 tokens in one pass | 589 | 776 |
-| reading 8,192 tokens | 1,646 | 2,626 |
+| reading 8,192 tokens | 2,484 | 4,812 |
+| reading 20,480 tokens | | 4,415 |
 
 All seven texts came out the same with guesses and without, on both.
 

@@ -1,0 +1,75 @@
+/// How many tokens to let the draft head guess. Every guess makes a pass longer, and only some turn out right. How that
+/// comes out depends on the model, the GPU, the text and how many replies share the pass, so it is learned on the way.
+namespace llm_serve
+
+/// What is known about passes with some number of guesses for some number of replies.
+@derive(Copy) priv struct Tried { ns: f64 = 0.0, times: u64 = 0 }
+
+pub struct Bets {
+    /// The most guesses for one reply.
+    pub most: u64
+    /// By number of replies, then by number of guesses.
+    priv tried: Vec<Vec<Tried>> = []
+    /// Passes so far, by number of replies.
+    priv turns: Vec<u64> = []
+    /// How often guess number `i` was right, of the times that all before it were and it was asked for.
+    priv right: Vec<f64> = []
+}
+
+pub fn Bets.up_to(most: u64) -> Bets { Bets { most } }
+
+/// One pass in so many tries another number than the best, each in its turn, since texts change.
+priv const CURIOUS: u64 = 24
+/// How much a new pass counts against what was known before.
+priv const NEW: f64 = 0.1
+
+/// How many guesses to ask for each of `replies`, at most `most` of them.
+pub fn Bets.pick(mut b: Bets, replies: u64, most: u64) -> u64 {
+    let most = std.num.min(b.most, most)
+    while b.tried.len() <= replies {
+        b.tried.push([])
+        b.turns.push(0)
+    }
+    while b.tried[replies].len() <= b.most { b.tried[replies].push(Tried {}) }
+    while b.right.len() < b.most { b.right.push(0.5) }
+    b.turns[replies] += 1
+    // First each of them twice: the first time can be slow for other reasons.
+    for n in 0..=most { if b.tried[replies][most - n].times < 2 { return most - n } }
+    let turn = b.turns[replies]
+    if turn % CURIOUS == 0 { return turn / CURIOUS % (most + 1) }
+    let best: u64 = 0
+    let rate = 0.0
+    // What a reply can count on: the next token, and each guess if it and all before it are right.
+    let tokens = 1.0
+    let chance = 1.0
+    for n in 0..=most {
+        if n > 0 {
+            chance *= b.right[n - 1]
+            tokens += chance
+        }
+        let this = tokens / b.tried[replies][n].ns
+        if this > rate {
+            rate = this
+            best = n
+        }
+    }
+    best
+}
+
+/// Learns from a pass that took `ns`, guessing included. `asked`: the guesses [[Bets.pick]] said. `came`: for every reply,
+/// how many guesses there were and how many were right.
+pub fn Bets.learn(mut b: Bets, replies: u64, asked: u64, ns: u64, came: Vec<(u64, u64)>) {
+    let t = b.tried[replies][asked]
+    let took = ns.to_f64()
+    // The second time counts alone. Later on, one slow pass doesn't mean much.
+    t.ns = if t.times < 2 { took } else { t.ns + (std.num.min(took, 2.0 * t.ns) - t.ns) * NEW }
+    t.times += 1
+    b.tried[replies][asked] = t
+    for (guessed, right) in came {
+        // Where the head itself stopped, the next one counts as wrong: asking for more brings no more.
+        for i in 0..std.num.min(right + 1, asked) {
+            let hit = if i < right && i < guessed { 1.0 } else { 0.0 }
+            b.right[i] += (hit - b.right[i]) * NEW / came.len().to_f64()
+        }
+    }
+}
