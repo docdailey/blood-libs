@@ -43,10 +43,25 @@ A request can offer `tools` of type `function`. Calls come back as `tool_calls`,
 ## How it works
 
 - **Replies are written side by side.** One task owns the GPU. Each pass takes every reply a token further, up to 32 tokens in all, guesses included. How many guesses are worth their time depends on the text and on how many replies share the pass, so the server learns that as it goes: with many replies it soon stops guessing.
-- **Prompts are read in between,** 128 tokens at a time (512 while nobody is writing), so a long one doesn't hold up the replies being written. The shortest goes first, mostly.
+- **Prompts are read in between,** 512 tokens at a time (2,048 while nobody is writing), so a long one doesn't hold up the replies being written for long: 0.15 seconds at most with Qwen 4 35B-A3B on an M5 Max. The shortest goes first, mostly, and others that fit go along in the same pass.
 - **Conversations stay in the model.** A request that goes on from one of them only has its new part read. After a 2,900-token conversation on an M3 Ultra, the first text came after 0.29 seconds instead of 7.6. When places or memory run out, the one unused the longest makes way.
 - **Conversations share how they start.** One that begins with the same tools and instructions as another takes that part over from it. With 5,000 tokens of instructions on an M3 Ultra, the first text of a second conversation came after 0.25 seconds instead of 12.9.
 - **A client that hangs up** stops its reply if it was streaming. Otherwise the reply is still written to its end, so set `max_tokens`.
+
+## How fast
+
+Qwen 4 35B-A3B at 4 bits on an M5 Max, with its draft head, `--guesses 3` and a temperature of 0.7. Everyone asks for about 600 words at the same moment, and the reading of the questions counts too. Two rounds, with pauses to let the chip cool: a warm one is up to 15% slower.
+
+| replies at once | tokens a second in all | first text after |
+|---|---|---|
+| 1 | 174 to 182 | 0.07 s |
+| 1, writing code | 233 to 239 | |
+| 2 | 253 to 255 | 0.1 s |
+| 4 | 365 to 373 | 0.2 s |
+| 8 | 412 to 440 | 0.2 s |
+| 16 | 481 to 491 | 0.2 to 0.4 s |
+
+A prompt of 8,000 tokens is read at about 4,500 a second. While another reply is being written its first text comes after 3.2 seconds, and the other goes on at 110 tokens a second.
 
 ## Limits
 

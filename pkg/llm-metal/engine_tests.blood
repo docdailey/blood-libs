@@ -1036,7 +1036,10 @@ fn drafts(made: Made, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.sys
     for at in 0..6u64 { let _ = toy.answer(start[at].to_u64(), at) }
     for round in 0..6u64 {
         let at = e.filled()
-        let guesses = e.guess(g, next, 3)?
+        // Every other time for picks by chance, made with these dice.
+        let heat: f64 = if round % 2 == 1 { 0.7 } else { 0.0 }
+        let dice: Vec<(u32, u32)> = if round % 2 == 1 { [((round * 77 + j).to_u32(), (at * 1_000_003 + j).to_u32()) for j in 0..3u64] } else { [] }
+        let guesses = e.guess_all(g, [llm_metal.Turn { talk: 0, next, most: 3, heat, dice: dice.clone() }])?[0].clone()
         assert guesses.len() == 3
         // The head pairs each position with the token after it; the last pair makes the first guess.
         let from: Vec<f64> = []
@@ -1044,7 +1047,9 @@ fn drafts(made: Made, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.sys
         for p in done..at { from = toy.draft(toy.made[p], if p + 1 == at { next.to_u64() } else { known[p + 1] }, p) }
         done = at
         for i in 0..3u64 {
-            let guess = top(toy.drafted(from))
+            let sums = toy.drafted(from)
+            if heat > 0.0 { for t in 0..sums.len() { sums[t] += heat * llm.luck(dice[i], t.to_u32()) } }
+            let guess = top(sums)
             assert guesses[i].to_u64() == guess
             from = toy.draft(from, guess, at + i)
         }
@@ -1232,6 +1237,15 @@ fn close(got: Vec<f32>, want: Vec<f32>, mut jumps: u64) {
     if most > 0.003f32 { jumps += 1 }
 }
 
+/// Gives a model's index room for every position there is.
+fn see_all(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let config = std.path.join(dir, "config.json")
+    let text = std.sys.Fs.read_text(config)?
+    let whole = text.replace("\"indexer_budget\":${SEEN * BLOCK}", "\"indexer_budget\":4096")
+    assert whole != text
+    std.sys.write_text(config, whole)?
+}
+
 /// Conversations that start with the same text take it over from one another, and then go their own ways.
 fn sharing(seed: u64, made: Made) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError, std.Malformed } {
     let dir = std.r#test.TempDir.with_prefix("llm-metal")?
@@ -1239,13 +1253,7 @@ fn sharing(seed: u64, made: Made) needs { metal.Driver, std.sys.Fs, std.sys.Env 
     write(dir.path(), .BF16, false, made)?
     // Half the time the index has room for every position, and then there is nothing to choose.
     let sure = seed % 2 == 1 || !made.streams()
-    if sure && made.streams() {
-        let config = std.path.join(dir.path(), "config.json")
-        let text = std.sys.Fs.read_text(config)?
-        let whole = text.replace("\"indexer_budget\":${SEEN * BLOCK}", "\"indexer_budget\":4096")
-        assert whole != text
-        std.sys.write_text(config, whole)?
-    }
+    if sure && made.streams() { see_all(dir.path())? }
     let jumps: u64 = 0
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
@@ -1360,4 +1368,72 @@ test "conversations with streams share how they start" (seed: u64) {
 
 test "conversations with experts share how they start" (seed: u64) {
     provide { metal.Driver, std.sys.Host } { sharing(seed, .Experts)? }
+}
+
+/// Texts of several conversations go in together, and everything after goes as if each had gone in alone.
+fn read_at_once(seed: u64, made: Made) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("llm-metal")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let head = std.r#test.TempDir.with_prefix("llm-metal-head")?
+    defer std.r#test.TempDir.close_quiet(move head)
+    write(dir.path(), .BF16, false, made)?
+    write_head(head.path(), .BF16, made)?
+    if made.streams() { see_all(dir.path())? }
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let dice = Dice { at: seed * 7919 + 17 }
+    let count: u64 = 5
+    // Some have a text already, which ends anywhere, and the second goes over the end of a page.
+    let before = [0u64, 960 + dice.below(60), 1 + dice.below(90), 0, 32]
+    let more = [1 + dice.below(40), 64 + dice.below(100), 32, 1 + dice.below(300), 2 + dice.below(3)]
+    let texts: Vec<Vec<u32>> = []
+    for t in 0..count {
+        let text: Vec<u32> = []
+        for _ in 0..before[t] + more[t] + 6 { text.push(dice.below(VOCAB).to_u32()) }
+        texts.push(text)
+    }
+    let alone = llm_metal.Engine.open_with(g, dir.path(), 1600, llm_metal.Options { together: 8, draft: head.path().clone() })?
+    let e = llm_metal.Engine.open_with(g, dir.path(), 1600, llm_metal.Options { together: 8, draft: head.path().clone(), talks: count, pool: 9 * 1024 })?
+    alone.worth = 0.0
+    e.worth = 0.0
+    let jobs: Vec<(u64, Vec<u32>)> = []
+    for t in 0..count {
+        e.choose(t)
+        e.read(g, texts[t][0..before[t]])?
+        jobs.push((t, texts[t].slice(before[t], before[t] + more[t])))
+    }
+    assert e.read_together(g, jobs)? == count
+    let jumps: u64 = 0
+    let odd: u64 = 0
+    for t in 0..count {
+        let from = before[t] + more[t]
+        alone.rewind(0)?
+        alone.read(g, texts[t][0..before[t]])?
+        alone.read(g, texts[t][before[t]..from])?
+        e.choose(t)
+        assert e.filled() == from
+        for i in from..from + 6 {
+            alone.push(g, texts[t][i], true)?
+            e.push(g, texts[t][i], true)?
+            close(e.scores(g)?, alone.scores(g)?, mut jumps)
+            if e.guess(g, 1, 2)? != alone.guess(g, 1, 2)? { odd += 1 }
+        }
+    }
+    assert jumps == 0
+    // A guess can tie with another. A head that remembered the wrong things would be off most of the time.
+    assert odd <= 3
+    alone.close(g)
+    e.close(g)
+}
+test "texts of several conversations go in at once" (seed: u64) {
+    provide { metal.Driver, std.sys.Host } { read_at_once(seed, .Plain)? }
+}
+test "texts of several conversations go in at once with running layers" (seed: u64) {
+    provide { metal.Driver, std.sys.Host } { read_at_once(seed, .Hybrid)? }
+}
+test "texts of several conversations go in at once with streams" (seed: u64) {
+    provide { metal.Driver, std.sys.Host } { read_at_once(seed, .Streams)? }
+}
+test "texts of several conversations go in at once with experts" (seed: u64) {
+    provide { metal.Driver, std.sys.Host } { read_at_once(seed, .Experts)? }
 }

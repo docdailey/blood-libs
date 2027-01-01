@@ -299,6 +299,15 @@ priv fn race(dir: str, head: str, cases: str, most: u64, guesses: u64, worths: V
             if same < want.len() { bad += 1 }
             let n = std.num.max(passes, 1)
             say("  worth ${worths[w]}: read at ${round1(per_second(text.len(), read))} a second, written at ${round1(per_second(tokens, spent))}: ${round2((got.len() - 1).to_f64() / n.to_f64())} tokens a pass, ${e.kept - kept} of ${e.guessed - guessed} guesses right, ${round1(ms(clock / n))} ms a pass with its guesses, of which the GPU took ${round1(ms((e.guess_ns - guess) / n))} to guess and ${round1(ms((e.gpu_ns - gpu + guess - e.guess_ns) / n))} to check${if same == want.len() { "" } else { "  <-- DIFFERS from token $same on" }}\n")?
+            if same < want.len() {
+                // How close the two were where they part. By much less than 1, and it was only rounding.
+                plain.rewind(0)?
+                plain.read(g, text)?
+                plain.push(g, last, true)?
+                for t in want[0..same] { plain.push(g, t, true)? }
+                let scores = plain.scores(g)?
+                say("    there token ${want[same]} scores ${scores[want[same].to_u64()]} one at a time, and ${got[same]} scores ${scores[got[same].to_u64()]}\n")?
+            }
         }
     }
     say("$bad texts with a difference. $made tokens: one at a time ${round1(per_second(made, plain_time))} a second\n")?

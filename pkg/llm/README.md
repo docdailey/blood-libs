@@ -6,7 +6,7 @@ Reads the files a language model comes in, in pure Blood: no C, and no access to
 - **Settings:** `llm.Settings.from_json` reads a model's `config.json`.
 - **Vocabulary:** `llm.Tokenizer.from_json` reads a `tokenizer.json`. `encode` turns text into tokens, `decode` turns them back, and `feed` gives text a token at a time, holding back a character until all its bytes are in.
 - **N-gram tables:** `llm.Grams` works out which rows of a Qwen 4 model's n-gram tables belong to the last few tokens.
-- **Choosing the next token:** `llm.Sampler` picks from a model's scores by temperature, top-k and top-p, repeatably from a seed. `llm.best` is the plain maximum.
+- **Choosing the next token:** `llm.Sampler` picks from a model's scores by temperature, top-k and top-p, repeatably from a seed. `Sampler.dice` and `llm.luck` tell whoever guesses along what the dice will add to each token's score. `llm.best` is the plain maximum.
 - **Conversations:** `llm.Style.of` finds out how a model wants to be talked to. Its `prompt` writes messages out in ChatML, with tools, calls and results, in the way of Qwen 3, of 3.5 to 3.8, or of 4, and `opening` is how the reply starts. `llm.Calls` finds the tool calls in a reply that comes in pieces.
 - **JSON:** `llm.Form` is what a reply has to be, any object or what a JSON Schema describes, and `llm.Filling` picks only tokens that fit it.
 

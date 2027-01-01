@@ -219,11 +219,41 @@ pub struct Sampling {
     pub seed: u64 = 1
 }
 
-/// Picks tokens, from [[Sampler.new]].
-pub struct Sampler { priv how: Sampling, priv state: u64 }
+/// Picks tokens, from [[Sampler.new]]. Every token gets a number from the dice, which adds to its score, and the best sum wins. With
+/// the right dice that is the same as picking by chance. And whoever guesses along, with scores of its own but the same dice, mostly
+/// comes to the same token. `picked`: how many picks there were, since each has dice of its own.
+pub struct Sampler { priv how: Sampling, priv picked: u64 }
 
 /// A sampler that starts from `how.seed`.
-pub fn Sampler.new(how: Sampling) -> Sampler { Sampler { how, state: how.seed * 0x9E37_79B9 + 0x2545_F491_4F6C_DD1D } }
+pub fn Sampler.new(how: Sampling) -> Sampler { Sampler { how, picked: 0 } }
+
+/// The dice for the pick that comes `later` picks after the next one, for [[luck]].
+@overflow(wrap)
+pub fn Sampler.dice(s: Sampler, later: u64) -> (u32, u32) {
+    let x = s.how.seed * 0x9E37_79B9_7F4A_7C15 + (s.picked + later) * 0xD1B5_4A32_D192_ED03 + 0x2545_F491_4F6C_DD1D
+    x = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9
+    x = (x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB
+    x = x ^ (x >> 31)
+    ((x >> 32).to_u32(), (x & 0xFFFF_FFFF).to_u32())
+}
+
+@overflow(wrap)
+priv fn stir(x: u32) -> u32 {
+    let h = (x ^ (x >> 16)) * 0x85EB_CA6B
+    h = (h ^ (h >> 13)) * 0xC2B2_AE35
+    h ^ (h >> 16)
+}
+/// What these dice add to a token's score, as a multiple of the temperature. The GPU works out the same.
+@overflow(wrap)
+pub fn luck(dice: (u32, u32), token: u32) -> f64 {
+    let h = stir(stir(token ^ dice.0) + dice.1)
+    -std.f64.ln(-std.f64.ln((h.to_f64() + 0.5) / 4_294_967_296.0))
+}
+/// Stands for all unlikely tokens together, which have one number between them.
+priv const OTHERS: u32 = 0xFFFF_FFFF
+
+/// How freely it picks. 0: it takes the best.
+pub fn Sampler.temperature(s: Sampler) -> f64 { s.how.temperature }
 
 /// The best-scoring token, the first of them if several tie.
 pub fn best(scores: [f32]) -> u32 { best_by(scores, peaks(scores)) }
@@ -255,56 +285,131 @@ priv fn best_by(scores: [f32], tops: Vec<f32>) -> u32 {
     at.to_u32()
 }
 
-@overflow(wrap)
-priv fn Sampler.next(mut s: Sampler) -> f64 {
-    let x = s.state
-    x = x ^ (x << 13)
-    x = x ^ (x >> 7)
-    x = x ^ (x << 17)
-    s.state = x
-    // 53 random bits, as a number from 0 up to but not including 1.
-    ((x * 0x2545_F491_4F6C_DD1D) >> 11).to_f64() / 9_007_199_254_740_992.0
-}
-
 /// Picks the next token from `scores`, one score per token.
 pub fn Sampler.pick(mut s: Sampler, scores: [f32]) -> u32 {
     let tops = peaks(scores)
     let top = best_by(scores, tops)
-    if s.how.temperature <= 0.0 || s.how.top_k == 1 { return top }
-    // Tokens too unlikely to ever come up are left out before sorting: a trillionth of the best one's chance.
-    let floor = scores[top.to_u64()].to_f64() - 27.6 * s.how.temperature
+    let heat = s.how.temperature
+    if heat <= 0.0 || s.how.top_k == 1 { return top }
+    let best = scores[top.to_u64()].to_f64()
+    // Tokens too unlikely to ever come up are left out: a trillionth of the best one's chance.
+    let floor = best - 27.6 * heat
+    let near = best - LIKELY * heat
     let kept: Vec<(f64, u32)> = []
+    let others: Vec<(f64, u32)> = []
     for s in 0..=tops.len() {
         if s < tops.len() && tops[s].to_f64() < floor { continue }
-        for i in s * SPAN..std.num.min((s + 1) * SPAN, scores.len()) { if scores[i].to_f64() >= floor { kept.push((scores[i].to_f64(), i.to_u32())) } }
+        for i in s * SPAN..std.num.min((s + 1) * SPAN, scores.len()) {
+            let x = scores[i].to_f64()
+            if x >= near { kept.push((x, i.to_u32())) } else if x >= floor { others.push((x, i.to_u32())) }
+        }
     }
-    kept.sort_by { a, b => if b.0 > a.0 { Ordering.Greater } else if b.0 < a.0 { Ordering.Less } else { a.1.cmp(b.1) } }
-    if s.how.top_k > 0 && kept.len() > s.how.top_k { kept.truncate(s.how.top_k) }
-    let total = 0.0
-    let chance: Vec<f64> = []
-    for k in kept {
-        let c = std.f64.exp((k.0 - kept[0].0) / s.how.temperature)
-        chance.push(c)
-        total += c
+    kept.sort_by { a, b => sooner(a, b) }
+    let most = s.how.top_k
+    if most > 0 {
+        others = if kept.len() >= most { [] } else { foremost(others, most - kept.len()) }
+        kept.truncate(most)
     }
-    // The fewest of the best that reach the wanted share.
-    let n = chance.len()
+    let rest = 0.0
+    for o in others { rest += std.f64.exp((o.0 - best) / heat) }
+    if s.how.top_p < 1.0 {
+        // The fewest of the best that reach the wanted share.
+        let total = rest
+        for k in kept { total += std.f64.exp((k.0 - best) / heat) }
+        let left = s.how.top_p * total
+        if reach(kept, best, heat, mut left) is .Some(n) {
+            kept.truncate(n)
+            others.clear()
+        } else {
+            others.sort_by { a, b => sooner(a, b) }
+            others.truncate(reach(others, best, heat, mut left) ?? others.len())
+        }
+        rest = 0.0
+        for o in others { rest += std.f64.exp((o.0 - best) / heat) }
+    }
+    let dice = s.dice(0)
+    s.picked += 1
+    if winner(kept, heat, dice, rest) is .Some(i) { return kept[i].1 }
+    others[winner(others, heat, dice, 0.0) ?? 0].1
+}
+
+/// The same choice as [[Sampler.pick]], if it can be made without every score: from `likely`, the tokens within [[LIKELY]]
+/// temperatures of the best one, and `rest`, about what the chances of all others add up to if the best one's is 1. None: it can't,
+/// and nothing has happened yet.
+pub fn Sampler.pick_likely(mut s: Sampler, likely: Vec<(f64, u32)>, rest: f64) -> Option<u32> {
+    let heat = s.how.temperature
+    if likely.len() == 0 || heat <= 0.0 { return .None }
+    let kept = likely.clone()
+    kept.sort_by { a, b => sooner(a, b) }
+    if s.how.top_k == 1 { return .Some(kept[0].1) }
+    // `rest` was added up in a hurry, and with `top_k` only part of it counts: this is the least and the most it can be.
+    let least = if s.how.top_k > 0 { 0.0 } else { std.num.max(rest * 0.999 - 0.000_001, 0.0) }
+    let most = rest * 1.001 + 0.000_001
+    if s.how.top_k > 0 && kept.len() >= s.how.top_k {
+        kept.truncate(s.how.top_k)
+        most = 0.0
+    }
     if s.how.top_p < 1.0 {
         let sum = 0.0
-        for i in 0..chance.len() {
-            sum += chance[i]
-            if sum >= s.how.top_p * total {
-                n = i + 1
-                break
-            }
+        for k in kept { sum += std.f64.exp((k.0 - kept[0].0) / heat) }
+        let few = s.how.top_p * (sum + std.num.min(least, most))
+        let many = s.how.top_p * (sum + most)
+        let n = reach(kept, kept[0].0, heat, mut few)
+        if n != reach(kept, kept[0].0, heat, mut many) { return .None }
+        if n is .Some(n) {
+            kept.truncate(n)
+            most = 0.0
         }
-        total = sum
     }
-    let aim = s.next() * total
-    let sum = 0.0
-    for i in 0..n {
-        sum += chance[i]
-        if aim < sum { return kept[i].1 }
-    }
-    kept[n - 1].1
+    let .Some(i) = winner(kept, heat, s.dice(0), most) else { return .None }
+    s.picked += 1
+    .Some(kept[i].1)
 }
+
+/// Whose score and luck come to the most, or None if that is the others, whose chances add up to `rest`.
+priv fn winner(kept: Vec<(f64, u32)>, heat: f64, dice: (u32, u32), rest: f64) -> Option<u64> {
+    let at: Option<u64> = .None
+    let most = if rest > 0.0 { std.f64.ln(rest) + luck(dice, OTHERS) } else { std.f64.NEG_INFINITY }
+    for i in 0..kept.len() {
+        let sum = (kept[i].0 - kept[0].0) / heat + luck(dice, kept[i].1)
+        if sum > most {
+            most = sum
+            at = .Some(i)
+        }
+    }
+    at
+}
+
+/// How many of these it takes for their chances, next to one for `best`, to add up to `left`, or None if they don't. Then `left` is what is missing.
+priv fn reach(kept: Vec<(f64, u32)>, best: f64, heat: f64, mut left: f64) -> Option<u64> {
+    for i in 0..kept.len() {
+        left -= std.f64.exp((kept[i].0 - best) / heat)
+        if left <= 0.0 { return .Some(i + 1) }
+    }
+    .None
+}
+
+/// The first `n` of these, in order.
+priv fn foremost(all: Vec<(f64, u32)>, n: u64) -> Vec<(f64, u32)> {
+    let out: Vec<(f64, u32)> = []
+    if n == 0 { return out }
+    for x in all {
+        if out.len() == n {
+            if sooner(x, out[n - 1]) != Ordering.Less { continue }
+            let _ = out.pop() catch { NotFound { .. } => x }
+        }
+        let at = out.len()
+        out.push(x)
+        while at > 0 && sooner(x, out[at - 1]) == Ordering.Less {
+            out[at] = out[at - 1]
+            at -= 1
+        }
+        out[at] = x
+    }
+    out
+}
+
+/// How far below the best score, times the temperature, a token is still likely to come up now and then.
+pub const LIKELY: f64 = 9.0
+/// The better score first, and of equal ones the lower token.
+priv fn sooner(a: (f64, u32), b: (f64, u32)) -> Ordering { if b.0 > a.0 { Ordering.Greater } else if b.0 < a.0 { Ordering.Less } else { a.1.cmp(b.1) } }

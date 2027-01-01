@@ -71,9 +71,13 @@ pub struct Worker {
     priv lots: u64 = 0
 }
 
-/// Tokens read before others get a pass, and the same while nobody is writing, when larger lots save time.
+/// Fewer tokens than this are read rather than taken over from another conversation.
 priv const STRETCH: u64 = 128
-priv const LONG_STRETCH: u64 = 2048
+/// Tokens read before those who write get a pass, and the same while nobody is writing, when larger lots save time.
+priv const SHORT_LOT: u64 = 512
+priv const LONG_LOT: u64 = 2048
+/// Conversations in one lot start at multiples of this.
+priv const ROW: u64 = 32
 /// Memory comes in pieces for this many tokens.
 priv const PAGE: u64 = 1024
 /// While some read and some write, how much of the time goes to writing, in percent of the time spent reading.
@@ -197,22 +201,45 @@ priv fn Worker.borrow(mut w: Worker, g: metal.Gpu, seat: u64) needs { metal.Driv
     w.seats[seat].reused += at - own
 }
 
-/// Reads up to `most` more tokens of the prompt in `seat`. False: there is no memory for it yet.
+/// The next tokens of the prompt in the seat, at most `most`. It stops where others, or the next message, may go on from.
+priv fn Seat.ahead(s: Seat, most: u64) -> Vec<u32> {
+    let from = s.held.len()
+    let to = std.num.min(from + most, s.ids.len() - 1)
+    for stop in [s.common, s.lasting] { if from < stop && stop < to { to = stop } }
+    if to <= from { [] } else { s.ids.slice(from, to) }
+}
+
+/// Reads up to `most` more tokens of the prompt in `seat`, and of other prompts if there is room for them too. False: there is
+/// no memory for it yet.
 priv fn Worker.read(mut w: Worker, g: metal.Gpu, seat: u64, most: u64) -> bool needs { metal.Driver } fails { llm.Error, metal.Error } {
     w.borrow(g, seat)?
-    let from = w.seats[seat].held.len()
-    let last = w.seats[seat].ids.len() - 1
-    if from >= last { return true }
-    // It stops where others, or the next message, may go on from.
-    let stops: Vec<u64> = [w.seats[seat].common, w.seats[seat].lasting]
-    let to = std.num.min(from + most, last)
-    for s in stops { if from < s && s < to { to = s } }
-    if !w.grow(g, seat, to - from)? { return false }
-    let tokens = w.seats[seat].ids.slice(from, to)
-    w.engine.read(g, tokens.view_of())?
-    w.engine.expect(seat, w.seats[seat].ids[to])
-    for t in tokens { w.seats[seat].held.push(t) }
-    if stops.contains(to) { w.engine.mark(g)? }
+    let own = w.seats[seat].ahead(most)
+    if own.len() == 0 { return true }
+    if !w.grow(g, seat, own.len())? { return false }
+    let texts: Vec<(u64, Vec<u32>)> = [(seat, own)]
+    let n = (texts[0].1.len() + ROW - 1) / ROW * ROW
+    for i in 0..w.seats.len() {
+        if i == seat || !w.seats[i].reading() || n >= most { continue }
+        w.borrow(g, i)?
+        // Whoever starts like another here waits to take that over instead.
+        let alike = false
+        for (t, _) in texts { if shared(w.seats[t].ids.view_of(), w.seats[i].ids.view_of()) >= w.seats[i].held.len() + STRETCH { alike = true } }
+        let more = w.seats[i].ahead(most)
+        let rows = (more.len() + ROW - 1) / ROW * ROW
+        if alike || rows == 0 || n + rows > most || !w.grow(g, i, rows)? { continue }
+        texts.push((i, more))
+        n += rows
+    }
+    // The first may need memory up to a full row too. Without that it goes alone.
+    if texts.len() > 1 && !w.grow(g, seat, (texts[0].1.len() + ROW - 1) / ROW * ROW)? { texts.truncate(1) }
+    let went = w.engine.read_together(g, texts)?
+    for (i, tokens) in texts.slice(0, went) {
+        for t in tokens { w.seats[i].held.push(t) }
+        let to = w.seats[i].held.len()
+        w.engine.expect(i, w.seats[i].ids[to])
+        w.engine.choose(i)
+        if to == w.seats[i].common || to == w.seats[i].lasting { w.engine.mark(g)? }
+    }
     true
 }
 
@@ -265,7 +292,12 @@ priv fn Worker.write(mut w: Worker, g: metal.Gpu, tok: llm.Tokenizer, group: Vec
     let turns: Vec<llm_metal.Turn> = []
     for i in 0..group.len() {
         let s = w.seats[group[i]]
-        turns.push(llm_metal.Turn { talk: group[i], next: s.next, most: std.num.min(asked, s.limit - s.made) })
+        let t = llm_metal.Turn { talk: group[i], next: s.next, most: std.num.min(asked, s.limit - s.made) }
+        if s.sampler is .Some(how) && s.form.is_none() {
+            t.heat = how.temperature()
+            if t.heat > 0.0 { t.dice = [how.dice(j) for j in 0..t.most] }
+        }
+        turns.push(t)
     }
     if asked > 0 {
         let guesses = w.engine.guess_all(g, turns)?
@@ -285,9 +317,13 @@ priv fn Worker.write(mut w: Worker, g: metal.Gpu, tok: llm.Tokenizer, group: Vec
                 token = w.formed(g, tok, t, at, token)?
             } else if w.seats[seat].sampler is .Some(sampler) {
                 let own = sampler
-                if w.scores.len() == 0 { w.scores = Vec.filled(w.engine.settings.vocabulary, 0.0f32) }
-                w.engine.scores_into(g, t, at, mut w.scores)?
-                token = own.pick(w.scores)
+                let quick: Option<u32> = .None
+                if w.engine.likely(g, t, at)? is .Some((few, rest)) { quick = own.pick_likely(few, rest) }
+                if quick is .Some(found) { token = found } else {
+                    if w.scores.len() == 0 { w.scores = Vec.filled(w.engine.settings.vocabulary, 0.0f32) }
+                    w.engine.scores_into(g, t, at, mut w.scores)?
+                    token = own.pick(w.scores)
+                }
                 w.seats[seat].sampler = .Some(own)
             }
             ahead.push(token)
@@ -412,7 +448,7 @@ pub fn Worker.run(mut w: Worker, g: metal.Gpu, tok: llm.Tokenizer, jobs: std.syn
             continue
         }
         w.lots += 1
-        let read = w.read(g, seat, if group.len() == 0 { LONG_STRETCH } else { STRETCH })?
+        let read = w.read(g, seat, if group.len() == 0 { LONG_LOT } else { SHORT_LOT })?
         if !read && group.len() == 0 {
             // Nobody is about to finish and give memory back.
             let _ = lines[line_of(lines, seat)].out.try_send(.Failed { why: "there isn't enough memory for this prompt now" })

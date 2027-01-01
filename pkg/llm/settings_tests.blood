@@ -112,3 +112,59 @@ test "the best score is found wherever it is" (seed: u64) {
         assert scores[cold.pick(scores).to_u64()] == scores[want]
     }
 }
+
+// The same choice made the plain way: of the tokens that may come up, the one whose score and luck come to the most. All that are out of
+// reach of the GPU's list share one number, and if that wins, they settle it among themselves.
+fn plainly(scores: Vec<f32>, how: llm.Sampling, dice: (u32, u32)) -> u32 {
+    let all: Vec<(f64, u32)> = [(scores[i].to_f64(), i.to_u32()) for i in 0..scores.len()]
+    all.sort_by { a, b => if b.0 > a.0 { Ordering.Greater } else if b.0 < a.0 { Ordering.Less } else { a.1.cmp(b.1) } }
+    let best = all[0].0
+    let kept = [k for k in all if k.0 >= best - 27.6 * how.temperature]
+    if how.top_k > 0 && kept.len() > how.top_k { kept.truncate(how.top_k) }
+    let chance = [std.f64.exp((k.0 - best) / how.temperature) for k in kept]
+    let total = 0.0
+    for c in chance { total += c }
+    let n: u64 = 0
+    let sum = 0.0
+    while n < chance.len() && (n == 0 || how.top_p >= 1.0 || sum < how.top_p * total) {
+        sum += chance[n]
+        n += 1
+    }
+    let rest = 0.0
+    let top: (f64, u64) = (std.f64.NEG_INFINITY, 0)
+    let far: (f64, u64) = (std.f64.NEG_INFINITY, 0)
+    for i in 0..n {
+        let x = (kept[i].0 - best) / how.temperature + llm.luck(dice, kept[i].1)
+        if kept[i].0 >= best - llm.LIKELY * how.temperature { if x > top.0 { top = (x, i) } } else {
+            rest += chance[i]
+            if x > far.0 { far = (x, i) }
+        }
+    }
+    kept[if rest > 0.0 && std.f64.ln(rest) + llm.luck(dice, 0xFFFF_FFFF) > top.0 { far.1 } else { top.1 }].1
+}
+test "picking takes shortcuts, and picks the same" (seed: u64) {
+    let dice = seed % 1_000_003 * 7919 + 1
+    // From one clear favorite to hardly any difference, so that the unlikely ones get their turn too.
+    for spread in [1u64, 4, 12, 40] {
+        let scores: Vec<f32> = []
+        for _ in 0..700u64 {
+            dice = (dice * 1_103_515_245 + 12_345) % 2_147_483_648
+            scores.push(((dice / 65_536 % 1000).to_f64() / 1000.0 * spread.to_f64()).to_f32())
+        }
+        for how in [llm.Sampling { temperature: 0.7, seed }, llm.Sampling { temperature: 1.0, top_p: 0.9, seed }, llm.Sampling { temperature: 0.3, top_k: 20, seed }, llm.Sampling { temperature: 1.5, top_k: 50, top_p: 0.95, seed }, llm.Sampling { temperature: 0.1, top_p: 0.5, seed }] {
+            let s = llm.Sampler.new(how)
+            let quick = llm.Sampler.new(how)
+            // What a GPU would hand over: the likely ones, and about what the others add up to.
+            let best = scores[llm.best(scores).to_u64()].to_f64()
+            let likely = [(scores[i].to_f64(), i.to_u32()) for i in 0..scores.len() if scores[i].to_f64() >= best - llm.LIKELY * how.temperature]
+            let rest = 0.0
+            for x in scores { if x.to_f64() < best - llm.LIKELY * how.temperature { rest += std.f64.exp((x.to_f64() - best) / how.temperature) } }
+            for _ in 0..40u64 {
+                let want = plainly(scores, how, s.dice(0))
+                std.testing.assert_eq("spread $spread, temperature ${how.temperature}, best ${how.top_k}, share ${how.top_p}", s.pick(scores), want)
+                // It either makes the same choice or leaves it, dice and all, to the slow way.
+                std.testing.assert_eq("from the likely ones", quick.pick_likely(likely, rest * 1.0005) ?? quick.pick(scores), want)
+            }
+        }
+    }
+}

@@ -139,12 +139,12 @@ priv fn groups(n: u64, rows: u64) -> metal.Grid { metal.Grid { x: n * LANES, y: 
 priv fn lanes() -> metal.Grid { metal.Grid { x: LANES, y: 1, z: 1 } }
 priv fn float_bits(x: f64) -> u32 { std.f32.to_bits(x.to_f32()) }
 
-/// Passes for one job, in order, each with the name of its kind. `sized`: how many bytes into `sizes` the GPU
+/// Passes for one job, in order, each with the name of its kind. `sized`: how many bytes into its buffer in `tables` the GPU
 /// finds how many threadgroups the pass has, where `aim` leaves it, or 0 for a pass that is always the same size.
 /// `halved`: a step's input is in `halves` already.
 /// `owed`: a step's result is still to be added to the streams.
 /// `crowd`: the tokens are of several conversations, or may be. `beside`: the pass needs nothing from the one before it, so the GPU may run both at once.
-priv struct Steps { passes: Vec<metal.Pass>, kinds: Vec<str>, sized: Vec<u64>, beside: Vec<bool>, sizes: metal.Buffer, state: metal.Buffer, lots: u64, crowd: bool, owed: bool, halved: bool }
+priv struct Steps { passes: Vec<metal.Pass>, kinds: Vec<str>, sized: Vec<u64>, tables: Vec<metal.Buffer>, beside: Vec<bool>, sizes: metal.Buffer, state: metal.Buffer, lots: u64, crowd: bool, owed: bool, halved: bool }
 
 // As in the kernels: places in `state`.
 priv const SCORES_SIZE: u64 = 4
@@ -153,6 +153,8 @@ priv const LOT_SIZE: u64 = 13
 priv const RANK_SIZE: u64 = 16
 priv const RANK_LOT_SIZE: u64 = 20
 priv const RECALL_SIZE: u64 = 48
+priv const RECALL_LOT_SIZE: u64 = 52
+priv const HOLD_SIZE: u64 = 56
 priv const TOKENS: u64 = 64
 priv const PLACE: u64 = 2112
 priv const PART: u64 = 4160
@@ -160,7 +162,11 @@ priv const PICKS: u64 = 6208
 priv const PARTS_AT: u64 = 8256
 priv const BEST: u64 = 8512
 priv const SURE: u64 = 8544
-priv const PAGES: u64 = 8576
+priv const HEAT: u64 = 8576
+priv const DICE: u64 = 8608
+priv const PAGES: u64 = 8608
+/// As in the kernels: how many tokens `sift` lists.
+priv const LISTED: u64 = 255
 /// Positions in a page of keys and values, and how many pages a conversation can have.
 priv const PAGE: u64 = 1024
 priv const MOST_PAGES: u64 = 256
@@ -174,6 +180,9 @@ priv const BLOCK: u64 = 4
 priv const ROWS: u64 = 2
 /// The same where two matrices are read at once.
 priv const PAIR_ROWS: u64 = 1
+/// The same in the first matrix of a mixer, and how many SIMD groups share each stream's columns there.
+priv const MIX_ROWS: u64 = 8
+priv const MIX_CREW: u64 = 2
 /// How many positions back a running layer keeps what it was told. It must hold the positions it blends and, after
 /// them, two lots of tokens: those not yet settled and those coming in.
 priv const RING: u64 = 32
@@ -199,11 +208,12 @@ priv const CROWD_CREW: u64 = 4
 /// As in the kernels: how many tokens go through an expert together in a lot.
 priv const CREWED: u64 = 32
 
-priv fn Steps.new(state: metal.Buffer, lots: u64) -> Steps { Steps { passes: [], kinds: [], sized: [], beside: [], sizes: state, state, lots, crowd: lots == CROWD, owed: false, halved: false } }
+priv fn Steps.new(state: metal.Buffer, lots: u64) -> Steps { Steps { passes: [], kinds: [], sized: [], tables: [], beside: [], sizes: state, state, lots, crowd: lots == CROWD, owed: false, halved: false } }
 priv fn Steps.add(mut s: Steps, kind: str, pass: metal.Pass) {
     s.passes.push(pass.clone())
     s.kinds.push(kind.clone())
     s.sized.push(0)
+    s.tables.push(s.sizes)
     s.beside.push(false)
 }
 /// Lets the pass added last run at the same time as the one before it.
@@ -212,7 +222,7 @@ priv fn Steps.add_sized(mut s: Steps, kind: str, pass: metal.Pass, at: u64) {
     s.add(kind, pass)
     s.sized[s.sized.len() - 1] = at * 4
 }
-priv fn Steps.put(s: Steps, mut p: metal.Plan, i: u64) { if s.sized[i] > 0 { p.pass_sized_by(s.passes[i], s.sizes, s.sized[i]) } else { p.pass(s.passes[i]) } }
+priv fn Steps.put(s: Steps, mut p: metal.Plan, i: u64) { if s.sized[i] > 0 { p.pass_sized_by(s.passes[i], s.tables[i], s.sized[i]) } else { p.pass(s.passes[i]) } }
 
 /// A job that is run again and again, with the next one written out ahead of time.
 priv struct Program { steps: Steps, plan: metal.Plan, next: Option<metal.Ready> }
@@ -343,9 +353,9 @@ priv fn Maker.draw(mut m: Maker, mut p: Steps, g: metal.Gpu, at: str, x: metal.B
     if p.lots <= MOST && down.group == m.k.group && up.group == m.k.group {
         let weight = m.shelf.weights(g, "$at.hc_norm.weight", all)?
         let values = m.streams(if pick { 1 } else { 0 }, rows)
-        let crew = LANES * c.streams
-        p.add("mixer in", metal.Pass { kernel: m.k.one(if down.bits == 4 { "mix_in4" } else { "mix_in8" })?, threads: metal.Grid { x: (rows + ROWS - 1) / ROWS * crew, y: p.lots }, group: metal.Grid { x: crew, y: 1, z: 1 }, buffers: [down.w.buffer, down.scales.buffer, down.offsets.buffer, x, weight.buffer, t.thin, t.shares, t.by, p.state], offsets: [down.w.from, down.scales.from, down.offsets.from, 0, weight.from], values: values.clone() })
-        p.add("mixer out", metal.Pass { kernel: m.k.one(if up.bits == 4 { "mix_out4" } else { "mix_out8" })?, threads: groups(c.width, p.lots), group: lanes(), buffers: [up.w.buffer, up.scales.buffer, up.offsets.buffer, x, weight.buffer, t.thin, y, t.by, p.state], offsets: [up.w.from, up.scales.from, up.offsets.from, 0, weight.from], values })
+        let crew = LANES * c.streams * MIX_CREW
+        p.add("mixer in", metal.Pass { kernel: m.k.one(if down.bits == 4 { "mix_in4" } else { "mix_in8" })?, threads: metal.Grid { x: (rows + MIX_ROWS - 1) / MIX_ROWS * crew, y: 1 }, group: metal.Grid { x: crew, y: 1, z: 1 }, buffers: [down.w.buffer, down.scales.buffer, down.offsets.buffer, x, weight.buffer, t.thin, t.shares, t.by, p.state], offsets: [down.w.from, down.scales.from, down.offsets.from, 0, weight.from], values: values.clone() })
+        p.add("mixer out", metal.Pass { kernel: m.k.one(if up.bits == 4 { "mix_out4" } else { "mix_out8" })?, threads: groups((c.width + LANES / c.streams - 1) / (LANES / c.streams), p.lots), group: lanes(), buffers: [up.w.buffer, up.scales.buffer, up.offsets.buffer, x, weight.buffer, t.thin, y, t.by, p.state], offsets: [up.w.from, up.scales.from, up.offsets.from, 0, weight.from], values })
         return
     }
     // For the longest lots what counts is how often the streams go through memory.
@@ -455,12 +465,12 @@ priv fn Maker.running(mut m: Maker, mut p: Steps, g: metal.Gpu, at: str, past: m
     let lean = m.shelf.weights(g, "$at.dt_bias", w.heads)?
     if lot && k.wide is .Some(v) {
         p.add("weave", metal.Pass { kernel: v.weave, threads: groups(p.lots / WEAVE, w.heads), group: lanes(), buffers: [outs, fades, takes, rate.buffer, lean.buffer, t.woven, p.state], offsets: [0u64, 0, 0, rate.from, lean.from], values: run.clone() })
-        p.add("recall", metal.Pass { kernel: v.recall, threads: groups(w.value_width / strip(w.key_width), w.heads), group: lanes(), buffers: [outs, memory, t.woven, t.said, p.state], values: run.clone() })
+        p.add_sized("recall", metal.Pass { kernel: v.recall, threads: groups(1, 1), group: lanes(), buffers: [outs, memory, t.woven, t.said, p.state], values: run.clone() }, RECALL_LOT_SIZE)
     } else {
         p.add_sized("recall", metal.Pass { kernel: k.recall, threads: groups(1, 1), group: lanes(), buffers: [outs, memory, fades, takes, rate.buffer, lean.buffer, t.said, p.state], offsets: [0u64, 0, 0, 0, rate.from, lean.from], values: run.clone() }, RECALL_SIZE)
     }
     if lot {
-        p.add("hold", metal.Pass { kernel: k.hold, threads: metal.Grid { x: blended, y: w.reach }, buffers: [ins, past, p.state], values: run.clone() })
+        p.add_sized("hold", metal.Pass { kernel: k.hold, threads: groups(1, 1), group: lanes(), buffers: [ins, past, p.state], values: run.clone() }, HOLD_SIZE)
         p.overlap()
     }
     let weight = m.shelf.weights(g, "$at.norm.weight", w.value_width)?
@@ -679,12 +689,52 @@ priv fn Maker.join_streams(mut m: Maker, mut p: Steps, g: metal.Gpu, e: metal.Bu
     }
 }
 
-/// Finds the best-scoring token in each row of `logits`.
-priv fn Maker.best(m: Maker, mut p: Steps, logits: metal.Buffer, rows: u64) {
-    let lots = (m.c.vocabulary + 1023) / 1024
-    let values: Vec<u32> = [m.c.vocabulary.to_u32(), lots.to_u32()]
-    p.add("best", metal.Pass { kernel: m.k.peaks, threads: groups(lots, rows), group: lanes(), buffers: [logits, m.scratch.peak, m.scratch.where_, p.state], values: values.clone() })
+/// Finds the best-scoring token in each row of `logits`, which has scores for the first `tokens`.
+priv fn Maker.best(m: Maker, mut p: Steps, peaks: metal.Kernel, logits: metal.Buffer, rows: u64, tokens: u64) {
+    let lots = (tokens + 1023) / 1024
+    let values: Vec<u32> = [tokens.to_u32(), lots.to_u32()]
+    p.add("best", metal.Pass { kernel: peaks, threads: groups(lots, rows), group: lanes(), buffers: [logits, m.scratch.peak, m.scratch.where_, p.state], values: values.clone() })
     p.add("best", metal.Pass { kernel: m.k.crown, threads: groups(1, rows), group: lanes(), buffers: [m.scratch.peak, m.scratch.where_, p.state], values })
+}
+
+/// What the draft head works with: the model's table of tokens, room for the tokens' rows of it, the streams or numbers the model
+/// left, what the head's layer makes of them, what of that the next guess goes on from, its scores, and what its layer keeps.
+priv struct Guesser { table: Packed, token: metal.Buffer, x: metal.Buffer, h: metal.Buffer, hn: metal.Buffer, logits: metal.Buffer, store: Store }
+
+/// Up to `n` tokens through the draft head. `again`: it goes on from its own last guess. Then `out` conversations get scores from `head`, by what
+/// `ends` says.
+priv fn Maker.guess(mut m: Maker, mut p: Steps, g: metal.Gpu, w: Guesser, n: u64, again: bool, out: u64, ends: metal.Buffer, head: Packed) needs { metal.Driver } fails { llm.Error, metal.Error } {
+    let c = m.c.clone()
+    let xn = m.scratch.xn
+    p.lots = n
+    p.crowd = n == CROWD
+    p.halved = false
+    m.embed(mut p, w.table, w.token)
+    let from = if again { w.hn } else { w.x }
+    if c.streams > 1 { m.join_streams(mut p, g, w.token, from, w.h)? } else {
+        // The token and what the model, or the head itself, made of the one before, side by side.
+        m.norm_to(mut p, g, "mtp.pre_fc_norm_embedding.weight", w.token, xn, 2 * c.width, 0, false)?
+        m.norm_to(mut p, g, "mtp.pre_fc_norm_hidden.weight", from, xn, 2 * c.width, c.width, true)?
+        p.overlap()
+        m.split(mut p, xn, 2 * c.width)
+        m.matrix(mut p, "join", m.shelf.packed(g, "mtp.fc", c.width, 2 * c.width)?, xn, Out { y: w.h })
+    }
+    m.layer(mut p, g, "mtp.layers.0", w.h, w.store)?
+    m.settle(mut p, w.h)?
+    if out == 0 { return }
+    p.state = ends
+    p.lots = out
+    if c.streams > 1 {
+        p.add("next guess", metal.Pass { kernel: m.k.one("take_rows")?, threads: metal.Grid { x: c.streams * c.width / 4, y: out }, buffers: [w.h, w.hn, ends], values: m.streams(0, 0) })
+        m.draw(mut p, g, "mtp.hyper_connection_mixer", w.hn, xn, true, false)?
+        m.split(mut p, xn, c.width)
+        m.matrix(mut p, "scores", head, xn, Out { y: w.logits })
+    } else {
+        m.norm_to(mut p, g, "mtp.norm.weight", w.h, w.hn, c.width, 0, true)?
+        m.split(mut p, w.hn, c.width)
+        m.matrix(mut p, "scores", head, w.hn, Out { y: w.logits })
+    }
+    m.best(mut p, g.kernel("peaks_luck")?, w.logits, out, head.rows)
 }
 
 /// What [[Engine.open_with]] can do beyond the least.
@@ -698,6 +748,9 @@ pub struct Options {
     pub talks: u64 = 1
     /// How many tokens there is memory for, all conversations together. 0: as many as one of them may have.
     pub pool: u64 = 0
+    /// Vocabularies start with the most common tokens. The draft head only considers this many, which takes it less time, as
+    /// long as a conversation has few others: those are common in some languages.
+    pub common: u64 = 98_304
 }
 
 /// A conversation: the tokens put through the model for it so far.
@@ -716,27 +769,47 @@ priv struct Talk {
     scored: u64 = 0
     /// Where its keys and values are: a page for every `PAGE` tokens.
     pages: Vec<u32> = []
+    /// What part of its latest tokens wasn't among the common ones.
+    rare: f64 = 0.0
 }
+/// More than this, and the draft head considers all tokens.
+priv const RARE: f64 = 0.03
 
 /// What a conversation puts into a pass: its next token, and guesses at what follows that. `most`: how many of those
-/// [[Engine.guess_all]] may make.
-pub struct Turn { pub talk: u64, pub next: u32, pub guesses: Vec<u32> = [], pub most: u64 = 0 }
+/// [[Engine.guess_all]] may make. `heat`: the temperature the tokens are picked with, for [[Engine.likely]]. `dice`: what each of those
+/// picks will be made with, from [[llm.Sampler.dice]], so that the guesses are made with the same.
+pub struct Turn { pub talk: u64, pub next: u32, pub guesses: Vec<u32> = [], pub most: u64 = 0, pub heat: f64 = 0.0, pub dice: Vec<(u32, u32)> = [] }
 
-/// One conversation's part of a pass. `row`: where in its input the draft head finds what was made of the first token.
-priv struct Share { talk: u64, tokens: Vec<u32>, at: u64, settled: u64 = 0, settle: u64 = 0, row: u64 = 0 }
+/// One conversation's part of a pass. `row`: where in its input the draft head finds what was made of the first token. `more`: how many of
+/// the tokens only fill it up, see [[Share.fill]].
+priv struct Share { talk: u64, tokens: Vec<u32>, at: u64, settled: u64 = 0, settle: u64 = 0, row: u64 = 0, more: u64 = 0 }
+
+/// Adds tokens up to a multiple of `WEAVE`, so that another conversation can follow in the same lot. Nothing before them sees them,
+/// the running memories leave them out, and the text writes over the rest when it gets there.
+priv fn Share.fill(mut s: Share) {
+    while s.tokens.len() % WEAVE != 0 {
+        s.tokens.push(0)
+        s.more += 1
+    }
+}
+
+/// How many guesses the GPU makes in a row without asking.
+priv const CHAIN: u64 = 3
 
 /// A small extra layer that guesses what follows from what the model made of the last token.
 priv struct Drafter {
-    state: metal.Buffer
-    /// The same for the scores, which only the last token of each conversation gets.
-    ends: metal.Buffer
+    /// What goes into each guess in a row, and what comes out: only the last token of each conversation gets scores.
+    states: Vec<metal.Buffer>
+    ends: Vec<metal.Buffer>
     /// Takes in a long text, for the head's own keys and values.
     long: Vec<Program>
     /// Takes in a few tokens, or a crowd's.
     quiet: Vec<Program>
-    /// The same, and then guesses what follows the last of them: for one conversation, for several, for a crowd.
-    first: Vec<Program>
-    /// Takes in its own last guess and guesses again, for as many.
+    /// How many tokens and conversations each of `chains` is for: tokens at first, and conversations.
+    fits: Vec<(u64, u64)>
+    /// The same, and then guesses what follows the last of them, 1 to `CHAIN` in a row. First with the common tokens only, then with all.
+    chains: Vec<Vec<Program>>
+    /// Takes in its own last guess and guesses again: for one conversation, for several, for a crowd.
     again: Vec<Program>
 }
 
@@ -776,18 +849,23 @@ pub struct Engine {
     priv users: Vec<u64>
     priv state: metal.Buffer
     priv logits: metal.Buffer
+    /// The likely tokens in each row of those, for picking with a temperature.
+    priv sifted: metal.Buffer
     /// A token in, and nothing read out.
     priv quiet: Program
     /// A token in, and a score for every token that could come next.
     priv full: Program
     /// The same for several tokens.
     priv quiet_lot: Option<Program>
-    priv full_lot: Option<Program>
+    /// One for 2 tokens, one for 3, and so on: starting threads for tokens that aren't there takes time too.
+    priv full_lots: Vec<Program>
     /// The same for a crowd.
     priv full_crowd: Option<Program>
     /// Many tokens in at once, for reading.
     priv long_lots: Vec<Program>
     priv drafter: Option<Drafter>
+    /// The tokens it considers at first. See [[Options]].
+    priv common: u64
     /// Where the rows of the n-gram tables go, for a model that has some.
     priv grams: metal.Buffer
     /// What running layers keep, which can't be taken back a token at a time.
@@ -851,7 +929,7 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
     if e.count > 0 && (c.streams == 1 || e.count > 1024 || e.picked > LANES || c.inner % 32 != 0) { fail .BadSettings { why: "${e.count} experts of ${c.inner} numbers, ${e.picked} to a token, or without streams; this engine doesn't run that" } }
     let blended_at: u64 = if c.grams is .Some(a) { a.longest * (a.reach - 1) } else { 0 }
     if c.grams is .Some(a) && (c.streams == 1 || blended_at + 2 * MOST > RING || a.width % a.rows.len() != 0 || a.rows.len() > 64) { fail .BadSettings { why: "n-gram tables blended over $blended_at positions, or of ${a.width} numbers in all; this engine doesn't run that" } }
-    let shared = "#define SMALL $small\n#define SOFT ${if c.soft { 1u64 } else { 0u64 }}\n#define BLOCK ${BLOCK}u\n#define BUDGET ${i.budget / BLOCK}\n#define SHARE $share\n#define ROWS $ROWS\n#define PAIR_ROWS $PAIR_ROWS\n#define RING $RING\n$SHARED"
+    let shared = "#define SMALL $small\n#define SOFT ${if c.soft { 1u64 } else { 0u64 }}\n#define BLOCK ${BLOCK}u\n#define BUDGET ${i.budget / BLOCK}\n#define SHARE $share\n#define ROWS $ROWS\n#define PAIR_ROWS $PAIR_ROWS\n#define MIX_ROWS $MIX_ROWS\n#define MIX_CREW $MIX_CREW\n#define RING $RING\n$SHARED"
     g.compile("$shared$KERNELS")?
     let k = Kit { embed4: g.kernel("embed4")?, embed8: g.kernel("embed8")?, norm: g.kernel("norm")?, linear4: g.kernel("linear4")?, linear8: g.kernel("linear8")?, linear4_half: g.kernel("linear4_half")?, linear8_half: g.kernel("linear8_half")?, pair4: g.kernel("pair4")?, pair8: g.kernel("pair8")?, turn: g.kernel("turn")?, stow: g.kernel("stow")?, scores: g.kernel("scores")?, mix: g.kernel("mix")?, gather: g.kernel("gather")?, recent: g.kernel("recent")?, hold: g.kernel("hold")?, copy: g.kernel("copy")?, recall: g.kernel("recall")?, answer: g.kernel("answer")?, peaks: g.kernel("peaks")?, crown: g.kernel("crown")?, group: 0, more: Map.new(), norm_threads: 0, wide: .None }
     if c.streams > 1 { for name in extras() { k.more.insert(name.clone(), g.kernel(name)?) } }
@@ -886,6 +964,7 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
     let wide = c.heads * c.head_width
     let state = g.buffer(STATE)?
     let logits = g.buffer(rows * c.vocabulary)?
+    let sifted = g.buffer(rows * (2 * LISTED + 2))?
     let scored = rows
     let rows: u64 = if scored == 1 { 1 } else { LONGEST }
     let all = c.streams * c.width
@@ -962,7 +1041,7 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
         more: more.clone(),
     }
     let heard = g.hidden(if grams > 0 { options.talks * RING * all } else { 0 })?
-    let owned: Vec<metal.Buffer> = [state, logits, x, scratch.xn, scratch.q, scratch.turned, scratch.key, scratch.value, scratch.match_, scratch.parts, scratch.tops, scratch.inner, scratch.up, scratch.drawn, scratch.said, scratch.gate, scratch.halves, scratch.sums, scratch.fresh, scratch.told, scratch.fade, scratch.take, scratch.woven, scratch.peak, scratch.where_, heard, more.each, more.low, more.thin, more.shares, more.by, more.open, more.made, more.rows, more.found, more.value, more.let_, more.asked, more.ranks, more.list, more.marks, more.joined, more.doors, more.picks, more.share, more.common, more.pass_, more.order, more.place, more.chunks, more.dealt, more.dealt_sums, more.crew_a, more.crew_b, more.crew_y]
+    let owned: Vec<metal.Buffer> = [state, logits, sifted, x, scratch.xn, scratch.q, scratch.turned, scratch.key, scratch.value, scratch.match_, scratch.parts, scratch.tops, scratch.inner, scratch.up, scratch.drawn, scratch.said, scratch.gate, scratch.halves, scratch.sums, scratch.fresh, scratch.told, scratch.fade, scratch.take, scratch.woven, scratch.peak, scratch.where_, heard, more.each, more.low, more.thin, more.shares, more.by, more.open, more.made, more.rows, more.found, more.value, more.let_, more.asked, more.ranks, more.list, more.marks, more.joined, more.doors, more.picks, more.share, more.common, more.pass_, more.order, more.place, more.chunks, more.dealt, more.dealt_sums, more.crew_a, more.crew_b, more.crew_y]
     let xn = scratch.xn
     let m = Maker { c: c.clone(), k, room, pool, talks: options.talks, shelf, scratch, heard }
     let stores: Vec<Store> = []
@@ -973,7 +1052,10 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
     let head = if c.tied { table } else { m.shelf.packed(g, "${root}lm_head", c.vocabulary, c.width)? }
 
     let made: Vec<Program> = []
-    for n in [1u64, few, SOME, LOT, LONGEST, CROWD] {
+    let full_lots: Vec<Program> = []
+    let sizes: Vec<u64> = [n for n in 1..few]
+    for n in [few, SOME, LOT, LONGEST, CROWD] { sizes.push(n) }
+    for n in sizes {
         if n == CROWD && scored != CROWD { break }
         let p = Steps.new(state, n)
         m.embed(mut p, table, if c.streams > 1 { m.scratch.more.made } else { x })
@@ -983,14 +1065,15 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
             m.layer(mut p, g, "${root}model.layers.$l", x, stores[l])?
         }
         m.settle(mut p, x)?
-        made.push(p.program())
+        if n == 1 || n >= few { made.push(p.program()) }
         if n >= SOME { continue }
         // A score for every token: the table again, as a matrix, unless the model has a separate one.
         if c.streams > 1 { m.draw(mut p, g, "${root}model.hyper_connection_mixer", x, xn, true, false)? } else { m.norm(mut p, g, "${root}model.norm.weight", x, xn)? }
         m.split(mut p, xn, c.width)
         m.matrix(mut p, "scores", head, xn, Out { y: logits })
-        m.best(mut p, logits, n)
-        made.push(p.program())
+        m.best(mut p, m.k.peaks, logits, n, c.vocabulary)
+        p.add("sift", metal.Pass { kernel: g.kernel("sift")?, threads: groups((c.vocabulary + 1023) / 1024, n), group: lanes(), buffers: [logits, sifted, state], values: [c.vocabulary.to_u32(), float_bits(llm.LIKELY)] })
+        if n > 1 && n <= few { full_lots.push(p.program()) } else { made.push(p.program()) }
         if few == 1 { break }
     }
     let paged: Vec<metal.Buffer> = []
@@ -1006,77 +1089,73 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
     for b in m.shelf.copies { owned.push(b) }
 
     let drafter: Option<Drafter> = .None
+    let common = std.num.min(options.common, c.vocabulary)
     if options.draft.len() > 0 {
         let more = Shelf.open(g, options.draft)?
         more.small = m.shelf.small
         m.shelf = more
-        let mine = g.buffer(STATE)?
+        let states: Vec<metal.Buffer> = []
+        let ends: Vec<metal.Buffer> = []
+        for _ in 0..CHAIN {
+            states.push(g.buffer(STATE)?)
+            ends.push(g.buffer(STATE)?)
+        }
+        for b in states { owned.push(b) }
+        for b in ends { owned.push(b) }
         let h = g.hidden(rows * all)?
         // What the next guess goes on from, a row for each conversation: normed, or with streams, all of them as they are.
         let hn = g.hidden(rows * all)?
         let token = g.hidden(rows * c.width)?
-        for b in [mine, h, hn, token] { owned.push(b) }
+        for b in [h, hn, token] { owned.push(b) }
         let store = m.store(g, c.layers, mut owned)?
         if store is .Attention { keys, vals, raw, folded } {
             for b in [keys, vals] { paged.push(b) }
             if i.budget > 0 { for b in [raw, folded] { paged.push(b) } }
         }
-        let ends = g.buffer(STATE)?
-        owned.push(ends)
-        let programs: Vec<Program> = []
-        // How many tokens go in, how many conversations get scores, and whether the head goes on from its own guess.
-        let jobs: Vec<(u64, u64, bool)> = [(SOME, 0u64, false), (LOT, 0u64, false), (LONGEST, 0u64, false), (few, 0u64, false), (few, 1u64, false), (few, few, false), (1u64, 1u64, true), (few, few, true)]
-        if scored == CROWD { for more in [(CROWD, 0u64, false), (CROWD, CROWD, false), (CROWD, CROWD, true)] { jobs.push(more) } }
-        for (n, out, again) in jobs {
-            let p = Steps.new(mine, n)
-            m.embed(mut p, table, token)
-            if c.streams > 1 {
-                m.join_streams(mut p, g, token, if again { hn } else { x }, h)?
-                m.layer(mut p, g, "mtp.layers.0", h, store)?
-                m.settle(mut p, h)?
-                if out > 0 {
-                    p.state = ends
-                    p.lots = out
-                    p.add("next guess", metal.Pass { kernel: m.k.one("take_rows")?, threads: metal.Grid { x: all / 4, y: out }, buffers: [h, hn, ends], values: m.streams(0, 0) })
-                    m.draw(mut p, g, "mtp.hyper_connection_mixer", hn, xn, true, false)?
-                    m.split(mut p, xn, c.width)
-                    m.matrix(mut p, "scores", head, xn, Out { y: logits })
-                    m.best(mut p, logits, out)
+        let w = Guesser { table: table.clone(), token, x, h, hn, logits, store: store.clone() }
+        let quiet: Vec<Program> = []
+        for n in [SOME, LOT, LONGEST, few, CROWD] {
+            if n == CROWD && scored != CROWD { break }
+            let p = Steps.new(states[0], n)
+            m.guess(mut p, g, w, n, false, 0, ends[0], head)?
+            quiet.push(p.program())
+        }
+        let again: Vec<Program> = []
+        for (n, out) in [(1u64, 1u64), (few, few), (CROWD, CROWD)] {
+            if n == CROWD && scored != CROWD { break }
+            let p = Steps.new(states[0], n)
+            m.guess(mut p, g, w, n, true, out, ends[0], head)?
+            again.push(p.program())
+        }
+        let fits: Vec<(u64, u64)> = [(n, 1u64) for n in 1..std.num.min(few, 5)]
+        fits.push((few, 1))
+        fits.push((few, few))
+        if scored == CROWD { for more in [(CROWD, few), (CROWD, CROWD)] { fits.push(more) } }
+        let chains: Vec<Vec<Program>> = []
+        for most in [common, c.vocabulary] {
+            let scorer = head.clone()
+            scorer.rows = most
+            for (n, out) in fits {
+                let p = Steps.new(states[0], n)
+                let made: Vec<Program> = []
+                for i in 0..CHAIN {
+                    if i > 0 {
+                        p.add("next guess", metal.Pass { kernel: g.kernel("follow")?, threads: metal.Grid { x: out }, buffers: [ends[i - 1], states[i]] })
+                        p.state = states[i]
+                        p.sizes = states[i]
+                    }
+                    m.guess(mut p, g, w, if i == 0 { n } else { out }, i > 0, out, ends[i], scorer)?
+                    made.push(p.program())
                 }
-                programs.push(p.program())
-                continue
+                chains.push(made)
             }
-            // The token and what the model, or the head itself, made of the one before, side by side.
-            m.norm_to(mut p, g, "mtp.pre_fc_norm_embedding.weight", token, xn, 2 * c.width, 0, false)?
-            m.norm_to(mut p, g, "mtp.pre_fc_norm_hidden.weight", if again { hn } else { x }, xn, 2 * c.width, c.width, true)?
-            p.overlap()
-            m.split(mut p, xn, 2 * c.width)
-            m.matrix(mut p, "join", m.shelf.packed(g, "mtp.fc", c.width, 2 * c.width)?, xn, Out { y: h })
-            m.layer(mut p, g, "mtp.layers.0", h, store)?
-            if out > 0 {
-                p.state = ends
-                p.lots = out
-                m.norm_to(mut p, g, "mtp.norm.weight", h, hn, c.width, 0, true)?
-                m.split(mut p, hn, c.width)
-                m.matrix(mut p, "scores", head, hn, Out { y: logits })
-                m.best(mut p, logits, out)
-            }
-            programs.push(p.program())
         }
         for f in m.shelf.files {
             weight_bytes += f.bytes
             owned.push(f)
         }
         for b in m.shelf.copies { owned.push(b) }
-        let quiet = programs.slice(3, 4)
-        let first = programs.slice(4, 6)
-        let again = programs.slice(6, 8)
-        if scored == CROWD {
-            quiet.push(programs[8].clone())
-            first.push(programs[9].clone())
-            again.push(programs[10].clone())
-        }
-        drafter = .Some(Drafter { state: mine, ends, long: programs.slice(0, 3), quiet, first, again })
+        drafter = .Some(Drafter { states, ends, long: quiet.slice(0, 3), quiet: quiet.slice(3, quiet.len()), fits, chains, again })
     }
     let talks: Vec<Talk> = []
     for _ in 0..options.talks { talks.push(Talk {}) }
@@ -1084,14 +1163,15 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
     let spare: Vec<u32> = []
     for i in 0..pool / PAGE { spare.push((pool / PAGE - 1 - i).to_u32()) }
     Engine {
-        settings: c, room, together: lots, crowd: if scored == CROWD { CROWD } else { lots }, gpu_ns: 0, guess_ns: 0, weight_bytes, guessed: 0, kept: 0, worth: 0.25, talks, on: 0, spare, users: Vec.filled(pool / PAGE, 0u64), state, logits,
+        settings: c, room, together: lots, crowd: if scored == CROWD { CROWD } else { lots }, gpu_ns: 0, guess_ns: 0, weight_bytes, guessed: 0, kept: 0, worth: 0.25, talks, on: 0, spare, users: Vec.filled(pool / PAGE, 0u64), state, logits, sifted,
         quiet: made[0].clone(),
         full: made[1].clone(),
         quiet_lot: made.get_cloned(2),
-        full_lot: made.get_cloned(3),
-        long_lots: if made.len() > 6 { made.slice(4, 7) } else { [] },
-        full_crowd: made.get_cloned(8),
+        full_lots,
+        long_lots: if made.len() > 5 { made.slice(3, 6) } else { [] },
+        full_crowd: made.get_cloned(7),
         drafter,
+        common,
         grams: more.rows,
         blended,
         paged,
@@ -1109,7 +1189,7 @@ priv fn Engine.aim(e: Engine, g: metal.Gpu, state: metal.Buffer, shares: Vec<Sha
     let last: u64 = 0
     for i in 0..shares.len() {
         let s = shares[i]
-        let about = [s.talk, s.settled, s.settle, s.at, s.tokens.len(), n]
+        let about = [s.talk, s.settled, s.settle, s.at, s.tokens.len() - s.more, n]
         for j in 0..about.len() { now[PARTS_AT + i * 8 + j] = about[j].to_u32() }
         let pages = e.talks[s.talk].pages
         for j in 0..pages.len() { now[PAGES + i * MOST_PAGES + j] = pages[j] }
@@ -1137,6 +1217,8 @@ priv fn Engine.aim(e: Engine, g: metal.Gpu, state: metal.Buffer, shares: Vec<Sha
         (RANK_LOT_SIZE, ranked, (n + 15) / 16, 1),
         (LOT_SIZE, (n + 15) / 16, if c.index.budget > 0 { c.shared_heads } else { c.heads }, 1),
         (RECALL_SIZE, c.running.value_width / 8, c.running.heads, shares.len()),
+        (RECALL_LOT_SIZE, c.running.value_width / strip(c.running.key_width), c.running.heads, shares.len()),
+        (HOLD_SIZE, (2 * c.running.key_heads * c.running.key_width + c.running.heads * c.running.value_width) / LANES, c.running.reach, shares.len()),
     ]
     for (at, x, y, z) in sizes {
         now[at] = x.to_u32()
@@ -1187,9 +1269,17 @@ priv fn Engine.brief(mut e: Engine, g: metal.Gpu) needs { metal.Driver } fails {
         e.talks[i].recent.clear()
     }
     if rows > 0 {
-        e.aim(g, d.state, shares)?
+        // More than a crowd has: the prompts of several conversations, which came in the same way.
+        if shares.len() > 1 && rows > CROWD {
+            rows = 0
+            for i in 0..shares.len() {
+                shares[i].fill()
+                rows += shares[i].tokens.len()
+            }
+        }
+        e.aim(g, d.states[0], shares)?
         // More than a few rows are one long text, or a crowd, whose parts are short.
-        let ns = if rows <= e.together { d.quiet[0].run(g)? } else if shares.len() > 1 { d.quiet[1].run(g)? } else { d.long[lot_for(rows)].run(g)? }
+        let ns = if rows <= e.together { d.quiet[0].run(g)? } else if shares.len() > 1 && rows <= CROWD { d.quiet[1].run(g)? } else { d.long[lot_for(rows)].run(g)? }
         e.gpu_ns += ns
         e.guess_ns += ns
     }
@@ -1215,8 +1305,21 @@ priv fn Engine.pass(mut e: Engine, g: metal.Gpu, turns: Vec<Turn>, scores: bool,
     if n == 0 || n > LONGEST || long && (turns.len() > 1 || e.long_lots.len() == 0) { fail .TooLong { most: e.together } }
     if crowd { if n > e.crowd { fail .TooLong { most: e.crowd } }; for s in shares { if s.tokens.len() > e.together { fail .TooLong { most: e.together } } } }
     for t in turns { e.talks[t.talk].next = .Some(t.next) }
+    let heats: Vec<u32> = []
+    if scores { for t in turns { for _ in 0..t.guesses.len() + 1 { heats.push(float_bits(t.heat)) } } }
+    e.send(g, shares, heats, scores, crowd, long)?
+}
+
+/// Runs a pass over tokens that there is memory for. `heats`: for each, how freely what follows it may be picked.
+priv fn Engine.send(mut e: Engine, g: metal.Gpu, shares: Vec<Share>, heats: Vec<u32>, scores: bool, crowd: bool, long: bool) needs { metal.Driver } fails { llm.Error, metal.Error } {
+    let n: u64 = 0
+    for s in shares { n += s.tokens.len() }
     e.brief(g)?
     e.aim(g, e.state, shares)?
+    if scores {
+        for i in 0..heats.len() { if heats[i] != 0 { g.write_u32(e.sifted, i * (2 * LISTED + 2), [0u32, 0])? } }
+        g.write_u32(e.state, HEAT, heats)?
+    }
     if e.settings.grams is .Some(a) {
         let rows: Vec<u32> = []
         for s in shares {
@@ -1230,11 +1333,11 @@ priv fn Engine.pass(mut e: Engine, g: metal.Gpu, turns: Vec<Turn>, scores: bool,
         }
         g.write_u32(e.grams, 0, rows)?
     }
-    e.gpu_ns += if n == 1 { if scores { e.full.run(g)? } else { e.quiet.run(g)? } } else if long { e.long_lots[lot_for(n)].run(g)? } else {
-        let program = if crowd { std.mem.take(mut e.full_crowd) } else if scores { std.mem.take(mut e.full_lot) } else { std.mem.take(mut e.quiet_lot) }
+    e.gpu_ns += if n == 1 { if scores { e.full.run(g)? } else { e.quiet.run(g)? } } else if long { e.long_lots[lot_for(n)].run(g)? } else if scores && !crowd && e.full_lots.len() > 0 { e.full_lots[n - 2].run(g)? } else {
+        let program = if crowd { std.mem.take(mut e.full_crowd) } else { std.mem.take(mut e.quiet_lot) }
         let .Some(p) = program else { fail .TooLong { most: 1 } }
         let ns = p.run(g)?
-        if crowd { e.full_crowd = .Some(p) } else if scores { e.full_lot = .Some(p) } else { e.quiet_lot = .Some(p) }
+        if crowd { e.full_crowd = .Some(p) } else { e.quiet_lot = .Some(p) }
         ns
     }
     let row: u64 = 0
@@ -1251,7 +1354,10 @@ priv fn Engine.keep(mut e: Engine, talk: u64, tokens: [u32], n: u64) {
     e.talks[talk].filled += n
     if e.settings.grams is .Some(_) { for t in tokens[0..n] { e.talks[talk].text.push(t) } }
     e.talks[talk].scored = e.talks[talk].row + n - 1
-    if e.drafter is .Some(_) { e.talks[talk].recent = std.slice.to_vec(tokens[0..n]) }
+    if e.drafter is .Some(_) {
+        e.talks[talk].recent = std.slice.to_vec(tokens[0..n])
+        for t in tokens[0..n] { e.talks[talk].rare += ((if t.to_u64() >= e.common { 1.0 } else { 0.0 }) - e.talks[talk].rare) * 0.02 }
+    }
 }
 
 /// A turn for the conversation chosen: these tokens, one or more.
@@ -1310,6 +1416,39 @@ pub fn Engine.read(mut e: Engine, g: metal.Gpu, tokens: [u32]) needs { metal.Dri
     }
 }
 
+/// Puts texts of several conversations, no two of the same, through the model in one pass, as many of the first of them as go
+/// together: [[LONGEST]] tokens in all, none of them far into its conversation. Returns how many went, which is at least one. That saves
+/// a good deal with short texts: a pass takes a while however few tokens it has.
+pub fn Engine.read_together(mut e: Engine, g: metal.Gpu, texts: Vec<(u64, Vec<u32>)>) -> u64 needs { metal.Driver } fails { llm.Error, metal.Error } {
+    let shares: Vec<Share> = []
+    let n: u64 = 0
+    // Attention with an index sees everything up to there.
+    let far = if e.settings.index.budget > 0 { std.num.min(e.room, e.settings.index.budget) } else { e.room }
+    for (talk, tokens) in texts {
+        let t = e.talks[talk]
+        for x in tokens { if x.to_u64() >= e.settings.vocabulary { fail .NoSuchToken { id: x } } }
+        let s = Share { talk, tokens: tokens.clone(), at: t.filled, settled: t.settled, settle: t.filled + tokens.len() }
+        s.fill()
+        if tokens.len() == 0 || t.settled != t.filled || t.filled + s.tokens.len() > far || n + s.tokens.len() > LONGEST || shares.len() == CROWD || e.long_lots.len() == 0 { break }
+        n += s.tokens.len()
+        shares.push(s)
+    }
+    if shares.len() < 2 {
+        let on = e.on
+        e.on = texts[0].0
+        e.read(g, texts[0].1.view_of())?
+        e.on = on
+        return 1
+    }
+    for s in shares {
+        e.grow(g, s.talk, s.at + s.tokens.len())?
+        e.talks[s.talk].next = .Some(s.tokens[0])
+    }
+    e.send(g, shares, [], false, false, true)?
+    for s in shares { e.keep(s.talk, s.tokens.view_of(), s.tokens.len() - s.more) }
+    shares.len()
+}
+
 /// Says which token follows the last one of conversation `talk`, before it goes through. If other conversations go
 /// first, this keeps later guesses good; nothing else depends on it.
 pub fn Engine.expect(mut e: Engine, talk: u64, next: u32) { e.talks[talk].next = .Some(next) }
@@ -1360,6 +1499,17 @@ pub fn Engine.accept(mut e: Engine, t: Turn, right: u64, next: u32) {
 
 /// After [[Engine.offer]]: a score for every token that could follow the turn's token number `i`, counting from 0.
 pub fn Engine.scores_at(e: Engine, g: metal.Gpu, t: Turn, i: u64) -> Vec<f32> needs { metal.Driver } fails { metal.Error } { g.read(e.logits, (e.talks[t.talk].row + i) * e.settings.vocabulary, e.settings.vocabulary)? }
+/// The tokens that are likely to follow number `i` of turn `t` in the last pass, with their scores, and what the chances of all others
+/// add up to, for [[llm.Sampler.pick_likely]]. The turn must have had a `heat`. None: there are too many.
+pub fn Engine.likely(e: Engine, g: metal.Gpu, t: Turn, i: u64) -> Option<(Vec<(f64, u32)>, f64)> needs { metal.Driver } fails { metal.Error } {
+    let row = (e.talks[t.talk].row + i) * (2 * LISTED + 2)
+    let head = g.read_u32(e.sifted, row, 2)?
+    let n = head[0].to_u64()
+    if n == 0 || n > LISTED { return .None }
+    let list = g.read_u32(e.sifted, row + 2, 2 * n)?
+    .Some(([(std.f32.from_bits(list[2 * j + 1]).to_f64(), list[2 * j]) for j in 0..n], std.f32.from_bits(head[1]).to_f64()))
+}
+
 /// The same into `out`, which has room for them. It saves making room every time.
 pub fn Engine.scores_into(e: Engine, g: metal.Gpu, t: Turn, i: u64, mut out: Vec<f32>) needs { metal.Driver } fails { metal.Error } { g.read_into(e.logits, (e.talks[t.talk].row + i) * e.settings.vocabulary, mut out)? }
 
@@ -1405,40 +1555,83 @@ pub fn Engine.guess_all(mut e: Engine, g: metal.Gpu, turns: Vec<Turn>) -> Vec<Ve
     if shares.len() == 0 { return out }
     let .Some(d) = std.mem.take(mut e.drafter) else { return out }
     for s in shares { e.talks[s.talk].recent.clear() }
-    let again = false
+    // As many as everyone may have, in one go. The ones after a guess that is worth nothing are dropped.
+    let row = limits[0]
+    for l in limits { row = std.num.min(row, l) }
+    let chained = true
     while shares.len() > 0 {
-        e.aim(g, d.state, shares)?
-        // Only the last token of each is scored.
-        let ends: Vec<u32> = Vec.filled(PICKS + shares.len(), 0u32)
-        let end: u64 = 0
-        for i in 0..shares.len() {
-            end += shares[i].tokens.len()
-            ends[PICKS + i] = (end - 1).to_u32()
+        let k = if chained { std.num.min(row, CHAIN) } else { 1 }
+        let n: u64 = 0
+        let common = true
+        for s in shares {
+            n += s.tokens.len()
+            if e.talks[s.talk].rare > RARE { common = false }
         }
-        ends[0] = shares.len().to_u32()
-        g.write_u32(d.ends, 0, ends)?
-        let size: u64 = if end > e.together { 2 } else if shares.len() > 1 { 1 } else { 0 }
-        let ns = if again { d.again[size].run(g)? } else { d.first[size].run(g)? }
+        for step in 0..k {
+            let now: Vec<Share> = []
+            let end: u64 = 0
+            // Only the last token of each is scored.
+            let ends: Vec<u32> = Vec.filled(PICKS + shares.len(), 0u32)
+            ends[0] = shares.len().to_u32()
+            for i in 0..shares.len() {
+                let s = shares[i].clone()
+                // The GPU fills in the token.
+                if step > 0 { s = Share { talk: s.talk, tokens: [0u32], at: s.at + s.tokens.len() + step - 1, row: i } }
+                end += s.tokens.len()
+                ends[PICKS + i] = (end - 1).to_u32()
+                now.push(s)
+            }
+            e.aim(g, d.states[step], now)?
+            g.write_u32(d.ends[step], 0, ends)?
+            let heats: Vec<u32> = []
+            let dice: Vec<u32> = []
+            for i in 0..shares.len() {
+                // This guess is at the pick after those already guessed.
+                let t = turns[whose[i]]
+                let two = t.dice.get_cloned(out[whose[i]].len() + step)
+                heats.push(if two.is_some() { float_bits(t.heat) } else { 0 })
+                let (a, b) = two ?? (0u32, 0u32)
+                dice.push(a)
+                dice.push(b)
+            }
+            g.write_u32(d.ends[step], HEAT, heats)?
+            g.write_u32(d.ends[step], DICE, dice)?
+        }
+        let ns: u64 = 0
+        if chained {
+            let at: u64 = 0
+            while at + 1 < d.fits.len() && (d.fits[at].0 < n || d.fits[at].1 < shares.len()) { at += 1 }
+            ns = d.chains[if common { at } else { d.fits.len() + at }][k - 1].run(g)?
+        } else { ns = d.again[if shares.len() > e.together { 2 } else if shares.len() > 1 { 1 } else { 0 }].run(g)? }
         e.gpu_ns += ns
         e.guess_ns += ns
-        again = true
-        let best = g.read_u32(d.ends, BEST, shares.len())?
-        let sure = g.read_u32(d.ends, SURE, shares.len())?
+        let best: Vec<Vec<u32>> = []
+        let sure: Vec<Vec<u32>> = []
+        for step in 0..k {
+            best.push(g.read_u32(d.ends[step], BEST, shares.len())?)
+            sure.push(g.read_u32(d.ends[step], SURE, shares.len())?)
+        }
         let left: Vec<Share> = []
         let theirs: Vec<u64> = []
         let most_left: Vec<u64> = []
         let odds: Vec<f64> = []
         for i in 0..shares.len() {
-            let chance = chances[i] * std.f32.from_bits(sure[i]).to_f64()
-            if chance < e.worth { continue }
-            out[whose[i]].push(best[i])
-            if limits[i] == 1 { continue }
+            let chance = chances[i]
+            let kept: u64 = 0
+            while kept < k {
+                chance *= std.f32.from_bits(sure[kept][i]).to_f64()
+                if chance < e.worth { break }
+                out[whose[i]].push(best[kept][i])
+                kept += 1
+            }
+            if kept < k || limits[i] == k { continue }
             let talk = shares[i].talk
-            left.push(Share { talk, tokens: [best[i]], at: e.talks[talk].filled + out[whose[i]].len() - 1, row: i })
+            left.push(Share { talk, tokens: [best[k - 1][i]], at: e.talks[talk].filled + out[whose[i]].len() - 1, row: i })
             theirs.push(whose[i])
-            most_left.push(limits[i] - 1)
+            most_left.push(limits[i] - k)
             odds.push(chance)
         }
+        chained = false
         shares = left
         whose = theirs
         limits = most_left
@@ -1634,7 +1827,7 @@ pub fn Engine.pace_of(mut e: Engine, g: metal.Gpu, at: u64, rounds: u64, n: u64)
 pub fn Engine.timings(mut e: Engine, g: metal.Gpu, at: u64, rounds: u64, n: u64) -> Vec<Timing> needs { metal.Driver } fails { llm.Error, metal.Error } {
     e.pretend(g, at, n)?
     e.aim(g, e.state, [Share { talk: e.on, tokens: e.varied(0, n), at, settled: at, settle: at + n }])?
-    let out = e.time_steps(g, rounds, if n > e.together && e.long_lots.len() > 0 { e.long_lots[lot_for(n)].steps.clone() } else if n > 1 && e.full_lot is .Some(p) { p.steps.clone() } else { e.full.steps.clone() })?
+    let out = e.time_steps(g, rounds, if n > e.together && e.long_lots.len() > 0 { e.long_lots[lot_for(n)].steps.clone() } else if n > 1 && e.full_lots.len() > 0 { e.full_lots[n - 2].steps.clone() } else { e.full.steps.clone() })?
     e.cut(0, 0)
     out
 }
@@ -1656,7 +1849,7 @@ pub fn Engine.crowd_timings(mut e: Engine, g: metal.Gpu, at: u64, rounds: u64, t
     for _ in 0..rounds { e.pass(g, turns.clone(), true, false)? }
     let whole = (e.gpu_ns - from) / std.num.max(rounds, 1)
     e.aim(g, e.state, shares)?
-    let steps = if talks * n > e.together && e.full_crowd is .Some(p) { p.steps.clone() } else if talks * n > 1 && e.full_lot is .Some(p) { p.steps.clone() } else { e.full.steps.clone() }
+    let steps = if talks * n > e.together && e.full_crowd is .Some(p) { p.steps.clone() } else if talks * n > 1 && e.full_lots.len() > 0 { e.full_lots[talks * n - 2].steps.clone() } else { e.full.steps.clone() }
     let out = e.time_steps(g, rounds, steps)?
     for t in 0..talks {
         e.choose(t)
@@ -1690,13 +1883,13 @@ priv fn Engine.time_steps(e: Engine, g: metal.Gpu, rounds: u64, steps: Steps) ->
 pub fn Engine.close(e: Engine, g: metal.Gpu) needs { metal.Driver } {
     let made: Vec<Option<metal.Ready>> = [e.quiet.next, e.full.next]
     if e.quiet_lot is .Some(p) { made.push(p.next) }
-    if e.full_lot is .Some(p) { made.push(p.next) }
+    for p in e.full_lots { made.push(p.next) }
     for p in e.long_lots { made.push(p.next) }
     if e.full_crowd is .Some(p) { made.push(p.next) }
     if e.drafter is .Some(d) {
         for p in d.long { made.push(p.next) }
         for p in d.quiet { made.push(p.next) }
-        for p in d.first { made.push(p.next) }
+        for c in d.chains { for p in c { made.push(p.next) } }
         for p in d.again { made.push(p.next) }
     }
     for r in made { if r is .Some(job) { g.drop(job) } }

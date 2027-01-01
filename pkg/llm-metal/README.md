@@ -32,11 +32,12 @@ provide { metal.Driver } {
 - `Engine.push(g, token, scores)` puts one token through. Ask for scores only when you will read them.
 - `Engine.best(g)` is the best-scoring next token, which the GPU has already found. `Engine.scores(g)` is a score for every token.
 - `Engine.open_with(g, dir, room, Options { draft: "HEAD" })` opens a model to take several tokens at once (8 on GPUs with hardware for small matrices, from M5 on, and 4 on others), and with a draft head if a folder is given.
-- `Engine.read(g, tokens)` puts a text through, up to 512 tokens at a time.
+- `Engine.read(g, tokens)` puts a text through, up to 2,048 tokens at a time. `Engine.read_together(g, texts)` does that with texts of several conversations in one pass: any pass that long goes through nearly all experts of a Qwen 4 model, so a few short texts together take about as long as one.
 - `Engine.advance(g, next, most)` puts `next` through together with up to `most` guesses from the draft head, and returns the tokens that follow. They are always the ones that taking the best token each time would give: guesses only save time.
 - `Engine.verify(g, next, guesses)` does the same with guesses from anywhere.
 - `Options { talks: N, pool: TOKENS }` holds N conversations side by side, which share memory for that many tokens. `Engine.choose(talk)` picks the one that the calls above are about.
 - `Engine.verify_all(g, turns)` takes several conversations further in one pass, and `Engine.guess_all(g, turns)` guesses for them. A pass holds 32 tokens, 8 at most of one conversation. On an M5 Max 32 take 62 ms, where 8 take 38 and one takes 30. `offer` and `accept` are the two halves of `verify_all`, for picking tokens some other way than by the best score.
+- `Engine.likely(g, turn, i)` is for picking by chance: only the tokens near the best score, and what the chances of all others add up to, which the GPU has already sorted out. `llm.Sampler.pick_likely` makes the same choice from that as from every score, or says it can't.
 - `Engine.rewind(keep)` forgets the tokens after the first `keep`, so a shared start is not worked out twice. A model with running layers can only go back to nothing, or among the tokens the last `verify` kept.
 - `Engine.mark(g)` remembers the present point, and `Engine.back_to(g, keep)` returns to the last point it can reach with at most `keep` tokens in. A model with running layers needs marks for that, each a copy of its running memories (about 280 MB for the 27B); the last 4 are kept, and one more for every conversation after the first.
 - `Engine.share(g, from, keep)` starts the conversation chosen with the first `keep` tokens of conversation `from`, without reading them again. The two share the memory for them, and get a copy of a piece of it (1,024 tokens) only when one is about to write there. A model with running layers can share up to a mark. `Engine.sharable` says how many tokens that would be.
@@ -50,13 +51,16 @@ A pass over several tokens reads the weights once, so it costs little more than 
 
 - **The multiply:** Metal's tensor operation reads packed 4-bit and 8-bit weights as they lie, but only next to 16-bit floats. Every number therefore goes in as a 16-bit float and as what that left out, which keeps the results close enough to one token at a time that the texts come out the same.
 - **Undoing a wrong guess:** keys and values are simply written over. The memory of a running layer can't be, so it only ever takes in tokens that are certain. The layer keeps what it was told for its last 32 positions, and each pass first repeats the few that have been confirmed since.
+- **Fewer trips to the GPU:** up to three guesses, each going on from the last, are one job. Every trip costs about 0.17 ms, whatever is done there.
+- **Fewer words to guess from:** the head scores only the 98,304 most common tokens (`Options.common`), and all of them for a conversation where more than 3 in 100 are others, as in Chinese. What it leaves out can't be guessed, only written.
+- **Picking by chance:** the dice add a number to every token's score, and the best sum wins. Given the same dice (`Turn.dice`), the head mostly comes to the same token, even where several are as likely. On six texts at temperatures of 0.7 and 1 that made writing 4% faster than guessing the likeliest token.
 - **When to stop guessing:** when the chance that all guesses so far are right falls below `Engine.worth`. Anything from 0.1 to 0.45 was within 3%.
 
 `apps/llm-run/tools/draft_head.py` makes the head from the original weights, since MLX's builds leave it out. Qwen 4 35B-A3B has one too.
 
 ## Reading a prompt
 
-`Engine.read` puts 512 tokens through in one pass, or 128 where fewer are left. There the arithmetic is the limit rather than memory, so three things differ from the passes that write text:
+`Engine.read` puts up to 2,048 tokens through in one pass. There the arithmetic is the limit rather than memory, so three things differ from the passes that write text:
 
 - **Numbers go in as single 16-bit floats**, without the second one for what was left out. That halves the work, and moves the scores after the prompt a little: by 0.09 at most over the 8 prompts below.
 - **Attention** uses the tensor operation too, for matching and for mixing. A group of GPU threads takes 16 tokens of one head past every earlier position.
@@ -132,16 +136,16 @@ Qwen 4 35B-A3B at 4 bits is larger, but a token only goes through a small part o
 
 | Qwen4-35B-A3B, 4-bit, tokens a second | M3 Ultra | M5 Max |
 |---|---|---|
-| one at a time | 109 | 132 |
-| **with guesses** (3 at most, `worth` 0.25) | **147** | **176** |
-| a story | 110 | 136 |
-| code | 164 | 196 |
-| after 4,024 tokens | 141 | 173 |
-| 32 tokens in one pass | 589 | 776 |
-| reading 8,192 tokens | 2,484 | 4,812 |
-| reading 20,480 tokens | | 4,415 |
+| one at a time | 112 | 136 |
+| **with guesses** (3 at most, `worth` 0.25) | **162** | **202** |
+| a story | 146 | 166 |
+| code | 180 | 253 |
+| after 4,024 tokens | 154 | 145 to 158 |
+| 32 tokens in one pass | 556 | 769 |
+| reading 8,192 tokens | 2,524 | 4,775 |
+| reading 20,480 tokens | | 4,347 |
 
-All seven texts came out the same with guesses and without, on both.
+Seven texts of up to 150 tokens. With guesses and without, five came out the same on the M3 Ultra and six on the M5 Max. Where the others part, the two tokens' scores were at most 0.04 apart, which is rounding.
 
 Reading a prompt with the 27B, 512 tokens a pass:
 
@@ -160,12 +164,12 @@ The M5 Max slows by up to a tenth as it warms up, which is why its one-at-a-time
 
 ## Limits
 
-- **Prompts** on an M5 are read at about three quarters of the best speed MLX reaches there. Most of the time goes to the large multiplies.
+- **Prompts** on an M5 are read at about three quarters of the best speed that programs built on MLX reach there. Most of the time goes to the large multiplies.
 - **Lots of 128 far into a text are slow on GPUs before the M5.** After 14,000 tokens an M3 Ultra reads 237 tokens a second that way, since attention gives its many cores too little to do side by side. Lots of 512 read about 340.
 - **Guessing right after a long read:** the draft head has nothing to go on until one more token is through, so the first token after a prompt is never guessed.
 - **Models:** the three families above, text only, in MLX's standard packing at 4 or 8 bits. Files that mix widths within a layer's feed-forward step, other families and unpacked weights are refused with a reason.
 - **Guessing** with `advance` and `verify` only works with always taking the best token. With a temperature, use `offer` and `accept`, as `llm-serve` does.
-- **Choosing by chance** (a temperature above 0) happens on the processor and costs about 2 ms a token. Always taking the best costs nothing extra.
+- **Choosing by chance** costs next to nothing with `Engine.likely`, about 2 microseconds a token. When too many tokens are likely, or it is too close to call, every score is read instead, which takes some tenths of a millisecond.
 - **Qwen 4's experts** are read from memory for each token apart, so several tokens at once gain less than with the 27B.
 - **Memory:** keys and values are kept as 16-bit floats: 115 KB a token for Qwen3-0.6B, 66 KB for the 27B, plus about 280 MB for its running layers.
 - New, so expect the API to change.
