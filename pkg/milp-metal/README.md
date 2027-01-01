@@ -13,9 +13,9 @@ The GPU works in 32 bits. Accuracy and bounds are checked in 64 bits on the proc
 ## Install
 
 ```sh
-blood pkg add github:docdailey/blood-libs@v0.6.0 --path pkg/milp --name milp --caps Scheduler
-blood pkg add github:docdailey/blood-libs@v0.6.0 --path pkg/metal --name metal --allow-ffi
-blood pkg add github:docdailey/blood-libs@v0.6.0 --path pkg/milp-metal --name milp_metal --caps Scheduler --allow-ffi
+blood pkg add github:docdailey/blood-libs@v0.7.0 --path pkg/milp --name milp --caps Scheduler
+blood pkg add github:docdailey/blood-libs@v0.7.0 --path pkg/metal --name metal --allow-ffi
+blood pkg add github:docdailey/blood-libs@v0.7.0 --path pkg/milp-metal --name milp_metal --caps Scheduler --allow-ffi
 ```
 
 Then, in `main`:
