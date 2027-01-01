@@ -299,9 +299,22 @@ priv fn Worker.write(mut w: Worker, g: metal.Gpu, tok: llm.Tokenizer, group: Vec
         }
         turns.push(t)
     }
+    // A reply that is copying something needs no draft head, and can go further at once.
+    let copying = false
+    if w.bets.most > 0 {
+        for i in 0..turns.len() {
+            let s = w.seats[group[i]]
+            let found = w.engine.copied(group[i], s.next, std.num.min(std.num.min(places, w.engine.together) - 1, s.limit - s.made))
+            if found.len() > 0 {
+                turns[i].guesses = found
+                turns[i].most = 0
+                copying = true
+            }
+        }
+    }
     if asked > 0 {
         let guesses = w.engine.guess_all(g, turns)?
-        for i in 0..turns.len() { turns[i].guesses = guesses[i].clone() }
+        for i in 0..turns.len() { if turns[i].guesses.len() == 0 { turns[i].guesses = guesses[i].clone() } }
     }
     let out = w.engine.offer(g, turns)?
     let came: Vec<(u64, u64)> = []
@@ -337,7 +350,8 @@ priv fn Worker.write(mut w: Worker, g: metal.Gpu, tok: llm.Tokenizer, group: Vec
         w.seats[seat].next = ahead[right]
         out[i] = ahead
     }
-    w.bets.learn(k, asked, std.perf.now_ns() - from, came)
+    // What came of copying says nothing about the draft head.
+    if !copying { w.bets.learn(k, asked, std.perf.now_ns() - from, came) }
     out
 }
 

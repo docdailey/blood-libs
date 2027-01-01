@@ -329,9 +329,10 @@ priv fn profile(dir: str, tokens: u64, together: u64) -> u8 needs { std.sys.Fs, 
     let (gpu, clock) = e.pace_of(g, tokens, rounds, together)?
     say("$together at once with $tokens before: ${round1(ms(gpu) * 1000.0)} us on the GPU, ${round1(ms(clock) * 1000.0)} by the clock (${round1(per_second(together, clock))} tokens a second)\n")?
     let sum: u64 = 0
-    for t in e.timings(g, tokens, 10, together)? {
+    for t in e.timings(g, tokens, if together > 8 { 2 } else { 10 }, together)? {
         sum += t.ns
-        say("  ${t.kind}: ${t.passes} passes, ${round1(ms(t.ns) * 1000.0)} us, ${round1(ms(t.ns) * 1000.0 / t.passes.to_f64())} each\n")?
+        let less = if together > 8 { "" } else { "; without them ${round1(t.saves.to_f64() / 1000.0)} us less" }
+        say("  ${t.kind}: ${t.passes} passes, ${round1(ms(t.ns) * 1000.0)} us, ${round1(ms(t.ns) * 1000.0 / t.passes.to_f64())} each$less\n")?
     }
     say("  all kinds, each on its own: ${round1(ms(sum) * 1000.0)} us\n")?
     e.close(g)
@@ -346,7 +347,7 @@ priv fn crowd(dir: str, tokens: u64, talks: u64, each: u64) -> u8 needs { std.sy
     let _ = e.crowd_timings(g, tokens, 5, talks, each)?
     let (whole, kinds) = e.crowd_timings(g, tokens, 20, talks, each)?
     say("$talks conversations, $each tokens each, with $tokens before: ${round1(ms(whole) * 1000.0)} us on the GPU\n")?
-    for t in kinds { say("  ${t.kind}: ${t.passes} passes, ${round1(ms(t.ns) * 1000.0)} us, ${round1(ms(t.ns) * 1000.0 / t.passes.to_f64())} each\n")? }
+    for t in kinds { say("  ${t.kind}: ${t.passes} passes, ${round1(ms(t.ns) * 1000.0)} us, ${round1(ms(t.ns) * 1000.0 / t.passes.to_f64())} each; without them ${round1(t.saves.to_f64() / 1000.0)} us less\n")? }
     e.close(g)
     0
 }

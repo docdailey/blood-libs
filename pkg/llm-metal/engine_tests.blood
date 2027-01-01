@@ -1082,6 +1082,40 @@ fn drafts(made: Made, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.sys
     e.close(g)
 }
 
+test "text that repeats itself is guessed without a draft head" {
+    provide { metal.Driver, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("llm-metal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write(dir.path(), .BF16, false, .Plain)?
+        let g = metal.Gpu.open()?
+        defer metal.Gpu.close(move g)
+        let e = llm_metal.Engine.open_with(g, dir.path(), 60, llm_metal.Options { together: 4 })?
+        // Fourteen tokens, another, and the first nine again.
+        let text: Vec<u32> = [(3 + i).to_u32() for i in 0..14u64]
+        text.push(40)
+        for i in 0..9u64 { text.push((3 + i).to_u32()) }
+        e.read(g, text.view_of())?
+        // With the tenth there is a match, and what followed it then follows again: no more than fits in a pass.
+        assert e.copied(0, 12, 9) == [13, 14, 15]
+        assert e.copied(0, 12, 2) == [13, 14]
+        assert e.copied(0, 12, 0).len() == 0
+        // Another token, or one alike too few, and there is none.
+        assert e.copied(0, 13, 9).len() == 0
+        e.rewind(text.len() - 1)?
+        assert e.copied(0, 11, 9).len() == 0
+        // The latest of two places counts, and guesses end where the text does.
+        e.rewind(0)?
+        let twice: Vec<u32> = [(3 + i % 11).to_u32() for i in 0..22u64]
+        e.read(g, twice.view_of())?
+        assert e.copied(0, 3, 9) == [4, 5, 6]
+        e.rewind(0)?
+        let same: Vec<u32> = Vec.filled(12, 5u32)
+        e.read(g, same.view_of())?
+        assert e.copied(0, 5, 9) == [5]
+        e.close(g)
+    }
+}
+
 test "a draft head makes the guesses worked out by hand" {
     provide { metal.Driver, std.sys.Host } {
         drafts(.Hybrid, .BF16)?

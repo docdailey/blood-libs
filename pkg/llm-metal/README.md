@@ -35,6 +35,7 @@ provide { metal.Driver } {
 - `Engine.read(g, tokens)` puts a text through, up to 2,048 tokens at a time. `Engine.read_together(g, texts)` does that with texts of several conversations in one pass: any pass that long goes through nearly all experts of a Qwen 4 model, so a few short texts together take about as long as one.
 - `Engine.advance(g, next, most)` puts `next` through together with up to `most` guesses from the draft head, and returns the tokens that follow. They are always the ones that taking the best token each time would give: guesses only save time.
 - `Engine.verify(g, next, guesses)` does the same with guesses from anywhere.
+- `Engine.copied(talk, next, most)` has free guesses for text that repeats what the conversation has seen, such as code given back with a small change: if the last 10 tokens were there before, what came after them. `advance` tries it before the draft head.
 - `Options { talks: N, pool: TOKENS }` holds N conversations side by side, which share memory for that many tokens. `Engine.choose(talk)` picks the one that the calls above are about.
 - `Engine.verify_all(g, turns)` takes several conversations further in one pass, and `Engine.guess_all(g, turns)` guesses for them. A pass holds 32 tokens, 8 at most of one conversation. On an M5 Max 32 take 62 ms, where 8 take 38 and one takes 30. `offer` and `accept` are the two halves of `verify_all`, for picking tokens some other way than by the best score.
 - `Engine.likely(g, turn, i)` is for picking by chance: only the tokens near the best score, and what the chances of all others add up to, which the GPU has already sorted out. `llm.Sampler.pick_likely` makes the same choice from that as from every score, or says it can't.
@@ -146,16 +147,25 @@ Qwen 4 35B-A3B at 4 bits is larger, but a token only goes through a small part o
 
 | Qwen4-35B-A3B, 4-bit, tokens a second | M3 Ultra | M5 Max |
 |---|---|---|
-| one at a time | 112 | 136 |
-| **with guesses** (3 at most, `worth` 0.25) | **162** | **202** |
-| a story | 146 | 166 |
-| code | 180 | 253 |
+| one at a time | 128 | 151 |
+| **with guesses** (3 at most, `worth` 0.25) | **170** | **226** |
+| a story | 146 (before) | 192 |
+| code | 180 (before) | 275 |
+| code given back with one name changed | | 444 (before: 295) |
 | after 4,024 tokens | 154 | 145 to 158 |
 | 32 tokens in one pass | 556 | 769 |
 | reading 8,192 tokens | 2,524 | 5,680 |
 | reading 20,480 tokens | | 5,080 |
 
-Seven texts of up to 150 tokens. With guesses and without, five came out the same on the M3 Ultra and six on the M5 Max. Where the others part, the two tokens' scores were at most 0.04 apart, which is rounding.
+Seven texts of up to 150 tokens, 100 on the M3 Ultra. With guesses and without, all came out the same. "Before" marks figures from the version before this one, which wrote 113 and 157 on the M3 Ultra and 136 and 212 on the M5 Max. Two conversations at once gained less, 2%: 229 tokens a second together on the M5 Max, where it was 224.
+
+Most of the gain is from small steps whose sizes are fixed when the kernels are compiled. An array looked up with a number known only at run time goes to slow memory; with fixed sizes and unrolled loops everything stays in registers, and the same step takes a third to two thirds of the time.
+
+Tried on the M5 Max, and left out:
+- **Guessing on the Neural Engine.** It takes 0.12 ms to start and reads weights at about 145 GB a second, also while the GPU is busy. The draft head picks among 256 experts, which doesn't suit it. A published dense drafter that guesses a block at once (DFlash) would, but got 2.4 tokens a check with 3 guesses and 2.6 with 7, where the draft head gets about 2.8 with 3. It would only draw level if its guesses cost nothing.
+- **Reading partly on the Neural Engine.** The dense part is 10 ms of the 393 that 2,048 tokens take, and handing it over twice a layer costs about as much.
+- **Feeding one tensor multiply straight into the next.** What that saves is writing and reading the numbers in between, at most 1% of reading.
+- **Up to 7 guesses from the draft head.** Slower over the seven texts, 202 against 224: they cost too much to make. Free ones are worth it, see `Engine.copied`.
 
 Reading a prompt with the 27B, 512 tokens a pass:
 
