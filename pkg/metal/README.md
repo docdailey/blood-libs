@@ -16,6 +16,7 @@ provide { metal.Driver } {
 - **Plans:** a `Plan` lists passes, copies and fills, and can repeat many times in one call. `Plan.together` lets passes overlap, with `barrier` between them.
 - **Jobs written out ahead:** `Gpu.ready` prepares a plan while another runs, and `Gpu.go` starts it at once.
 - **Files as buffers:** `Gpu.map_file` hands the GPU a whole file without copying it, read-only. A pass can start any buffer at a byte offset (`Pass.offsets`), so one mapped file can serve many kernels. `Gpu.load_file` copies a file in from any byte on, for files whose numbers don't start at a multiple of 4.
+- **Ready after a pause:** the system takes a program's buffers away from the GPU when it has been idle for a second or two, and the next job waits until they are back: about half a second for 20 GB on an M5 Max. `Gpu.hold` keeps them there, for servers.
 - **Jobs:** `Gpu.run` waits; `Gpu.start` returns a `Job` to wait for later. Both report the GPU's time.
 - **`Kit`:** sums, minimum, maximum, dot products, running totals, a stable sort, sparse and dense matrix products, and random numbers.
 

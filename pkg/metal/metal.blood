@@ -8,6 +8,7 @@ namespace metal
 pub extern service Driver {
     fn open() -> u64 = "blood_metal_open";
     fn close(h: u64) = "blood_metal_close";
+    fn hold(h: u64, ms: u32) -> u32 = "blood_metal_hold";
     fn why(h: u64, mut out: [u8]) -> u64 = "blood_metal_why";
     fn info(h: u64, what: u32, mut out: [u8]) -> u64 = "blood_metal_info";
     fn compile(h: u64, source: [u8], fast: u32) -> i64 = "blood_metal_compile";
@@ -87,6 +88,12 @@ pub fn Gpu.close(move g: Gpu) needs { Driver } {
     let Gpu { handle } = move g
     Driver.close(handle)
 }
+
+/// Keeps this program's buffers, also those made later, ready for the GPU, and asks the system for that again every `ms`
+/// milliseconds. Otherwise it takes them away when the GPU has had nothing to do for a second or two, and the next
+/// job has to wait for them: about half a second for 20 GB. Meant for a server, since other programs can't have that
+/// memory meanwhile. 0 lets go. False: they aren't held, because there are too many or the system can't do it.
+pub fn Gpu.hold(g: Gpu, ms: u32) -> bool needs { Driver } { Driver.hold(g.handle, ms) != 0 }
 
 priv fn text(raw: Vec<u8>, len: u64) -> str {
     let v = raw.clone()

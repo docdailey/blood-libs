@@ -60,9 +60,19 @@ A pass over several tokens reads the weights once, so it costs little more than 
 
 ## Reading a prompt
 
-`Engine.read` puts up to 2,048 tokens through in one pass. There the arithmetic is the limit rather than memory, so three things differ from the passes that write text:
+`Engine.read` puts up to 2,048 tokens through in one pass. There the arithmetic is the limit rather than memory, so a few things differ from the passes that write text:
 
 - **Numbers go in as single 16-bit floats**, without the second one for what was left out. That halves the work, and moves the scores after the prompt a little: by 0.09 at most over the 8 prompts below.
+- **From 512 tokens on, M5 GPUs get those numbers as 8-bit integers,** rounded 64 at a time with a scale of their own, since their hardware multiplies integers faster. This is for 4-bit weights in groups of 64. Over 40 places in each of two ordinary texts, against reading a token at a time:
+
+  | | scores move by (root mean square) | chances move by | same best token |
+  |---|---|---|---|
+  | Qwen 4 35B-A3B, 16-bit floats | 0.23 and 0.44 | 0.010 and 0.004 | 37 and 39 of 40 |
+  | Qwen 4 35B-A3B, rounded | 0.31 and 0.47 | 0.021 and 0.017 | 37 and 39 of 40 |
+  | Qwen 3.8 27B, 16-bit floats | 0.003 and 0.006 | under 0.00001 | 40 and 40 of 40 |
+  | Qwen 3.8 27B, rounded | 0.10 and 0.26 | 0.0007 and 0.0004 | 40 and 40 of 40 |
+
+  `exact: true` in the engine's options leaves that out. What is written, a few tokens at a time, is never rounded this way.
 - **Attention** uses the tensor operation too, for matching and for mixing. A group of GPU threads takes 16 tokens of one head past every earlier position.
 - **Large lots** let the weights be unpacked a step ahead of the multiply that needs them.
 - **Keys and values are kept as 16-bit floats**, as MLX does. That halves the memory for a conversation and reads faster, and takes the largest score difference of ordinary writing from 0.007 to 0.23 (see below).
@@ -75,7 +85,7 @@ The tests build small made-up models of all three families and compare the engin
 
 Guessing is tested by writing random texts with random guesses, right and wrong, any number at a time, and comparing with the text worked out by hand. The draft head's guesses are compared with the same arithmetic too. With the real 27B model, `llm-run race` wrote seven texts of up to 256 tokens with and without guesses on both machines, one after a prompt of 4,024 tokens: all came out the same. Both sides read the prompt in the same way.
 
-The tests only try the GPU they run on, and results of the tensor operation are spread over threads differently from M5 on. A mistake there passed every test on an M3 and gave nonsense on an M5, so run `llm-run check` on both kinds after changing a kernel.
+The kernels that round only run on GPUs with tensor hardware, so run the tests on an M5 too. The tests only try the GPU they run on, and results of the tensor operation are spread over threads differently from M5 on. A mistake there passed every test on an M3 and gave nonsense on an M5, so run `llm-run check` on both kinds after changing a kernel.
 
 Against MLX itself (`llm-run check`), on 8 prompts each, after every token in:
 
@@ -142,8 +152,8 @@ Qwen 4 35B-A3B at 4 bits is larger, but a token only goes through a small part o
 | code | 180 | 253 |
 | after 4,024 tokens | 154 | 145 to 158 |
 | 32 tokens in one pass | 556 | 769 |
-| reading 8,192 tokens | 2,524 | 4,775 |
-| reading 20,480 tokens | | 4,347 |
+| reading 8,192 tokens | 2,524 | 5,680 |
+| reading 20,480 tokens | | 5,080 |
 
 Seven texts of up to 150 tokens. With guesses and without, five came out the same on the M3 Ultra and six on the M5 Max. Where the others part, the two tokens' scores were at most 0.04 apart, which is rounding.
 
@@ -154,7 +164,7 @@ Reading a prompt with the 27B, 512 tokens a pass:
 | M3 Ultra | 410 | 390 | 336 | 408 | 399 |
 | M5 Max | 900 | 838 | 662 | 893 | 860 |
 
-MLX, by the length of its lots, reads 260 to 440 on the M3 Ultra and 650 to 1,170 on the M5 Max, so on the M5 Max it is still ahead.
+MLX, by the length of its lots, reads 260 to 440 on the M3 Ultra and 650 to 1,170 on the M5 Max, so on the M5 Max it is still ahead. These are from before the M5 rounded to 8 bits: since then it reads 8,192 tokens at 950 a second, where the build before did 750 to 805 on the same day.
 
 The M5 Max slows by up to a tenth as it warms up, which is why its one-at-a-time figures here are below the table above. One token at a time, the large model is held back mostly by memory: a token reads about 14.4 GB of weights. On the M5 Max a kernel that does nothing else read 575 GB a second, which would allow about 40 tokens a second, so this engine is at about 84% of what one token at a time can reach there. The small one is mostly overhead, and there MLX is still ahead. What was learned getting this far:
 
@@ -164,7 +174,7 @@ The M5 Max slows by up to a tenth as it warms up, which is why its one-at-a-time
 
 ## Limits
 
-- **Prompts** on an M5 are read at about three quarters of the best speed that programs built on MLX reach there. Most of the time goes to the large multiplies.
+- **Prompts** of 8,000 tokens on an M5 are read at 87 to 93% of the speed of oMLX, a server built on MLX that rounds to 8 bits too. Prompts of 2,000 tokens take both the same time. Most of it goes to the large multiplies.
 - **Lots of 128 far into a text are slow on GPUs before the M5.** After 14,000 tokens an M3 Ultra reads 237 tokens a second that way, since attention gives its many cores too little to do side by side. Lots of 512 read about 340.
 - **Guessing right after a long read:** the draft head has nothing to go on until one more token is through, so the first token after a prompt is never guessed.
 - **Models:** the three families above, text only, in MLX's standard packing at 4 or 8 bits. Files that mix widths within a layer's feed-forward step, other families and unpacked weights are refused with a reason.

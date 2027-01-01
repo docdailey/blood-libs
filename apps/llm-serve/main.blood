@@ -1,11 +1,13 @@
 /// Serves a language model over HTTP, in the form of OpenAI's chat completions, to programs on this machine.
 namespace llm_serve
 
-priv const USAGE: str = "usage: llm-serve MODEL [--port N] [--room N] [--draft HEAD] [--guesses N] [--talks N] [--memory N] [--name NAME] [--also HOST]..."
+priv const USAGE: str = "usage: llm-serve MODEL [--port N] [--room N] [--draft HEAD] [--guesses N] [--talks N] [--memory N] [--name NAME] [--also HOST]... [--reading quick|exact] [--idle keep|free]"
+/// How often the system is asked to keep the model ready for the GPU. It lets go after a second or two without work.
+priv const HOLD_MS: u32 = 500
 /// How many connections are looked after at a time. More wait their turn.
 priv const CLERKS: u64 = 64
 
-priv struct Setup { dir: str, port: u16 = 8080, room: u64 = 32_768, draft: str = "", guesses: u64 = 0, talks: u64 = 8, memory: u64 = 0, name: str = "", also: Vec<str> = [] }
+priv struct Setup { dir: str, port: u16 = 8080, room: u64 = 32_768, draft: str = "", guesses: u64 = 0, talks: u64 = 8, memory: u64 = 0, name: str = "", also: Vec<str> = [], exact: bool = false, keep: bool = true }
 
 priv fn setup(args: Vec<str>) -> Option<Setup> {
     if args.len() == 0 || args.len() % 2 == 0 || args[0].starts_with("--") { return .None }
@@ -23,6 +25,8 @@ priv fn setup(args: Vec<str>) -> Option<Setup> {
             "--draft" => s.draft = value.clone(),
             "--name" => s.name = value.clone(),
             "--also" => s.also.push(value.clone()),
+            "--reading" => { if value != "quick" && value != "exact" { return .None }; s.exact = value == "exact" },
+            "--idle" => { if value != "keep" && value != "free" { return .None }; s.keep = value == "keep" },
             _ => return .None,
         }
         i += 2
@@ -56,7 +60,9 @@ priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.
     let tok = llm.Tokenizer.from_json(std.sys.Fs.read(std.path.join(s.dir, "tokenizer.json"))?)?
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
-    let e = llm_metal.Engine.open_with(g, s.dir, s.room, llm_metal.Options { draft: s.draft.clone(), talks: s.talks, pool: std.num.max(s.memory, s.room) })?
+    let e = llm_metal.Engine.open_with(g, s.dir, s.room, llm_metal.Options { draft: s.draft.clone(), talks: s.talks, pool: std.num.max(s.memory, s.room), exact: s.exact })?
+    // Otherwise whoever asks after a pause waits half a second longer. Going without is no harm.
+    if s.keep { let _ = g.hold(HOLD_MS) }
     let stop: Vec<u32> = e.settings.stop.clone()
     for name in ["<|im_end|>", "<|endoftext|>"] { if tok.mark(name) is .Some(id) && !stop.contains(id) { stop.push(id) } }
     // How to write a conversation out is in a file beside the model, and in an older place for some.

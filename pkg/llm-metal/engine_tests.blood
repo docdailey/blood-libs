@@ -8,8 +8,9 @@ const LAYERS: u64 = 2
 const HEADS: u64 = 4
 const SHARED: u64 = 2
 const HEAD: u64 = 32
-const INNER: u64 = 96
-const GROUP: u64 = 32
+const INNER: u64 = 128
+// As in the models themselves. The kernels that round are for groups of 64 only.
+const GROUP: u64 = 64
 const BASE: f64 = 10000.0
 const FLOOR: f64 = 0.000001
 // The hybrid model's first layer keeps a running memory: 4 heads of 32 by 32, with 2 heads making keys, after
@@ -24,11 +25,11 @@ const MIXER: u64 = 64
 const ASKING: u64 = 2
 const BLOCK: u64 = 4
 const SEEN: u64 = 4
-const EXPERTS: u64 = 6
+const EXPERTS: u64 = 32
 const PICKED: u64 = 2
-const EXPERT: u64 = 32
+const EXPERT: u64 = 64
 const TABLES: u64 = 4
-const GRAMS: u64 = 128
+const GRAMS: u64 = 256
 const ECHOES: u64 = 4
 const LONGEST: u64 = 3
 const END: u64 = 3
@@ -83,7 +84,7 @@ const GRAM_KEY: u64 = 310
 const GRAM_VALUE: u64 = 311
 const GRAM_NORM: u64 = 80
 /// How much number `c` counts for expert `e` of layer `l`.
-fn door(l: u64, e: u64, c: u64) -> f64 { (((l * 3 + e * 37 + c * (2 * e + 5)) % 16).to_f64() * 2.0 - 15.0) / 32.0 }
+fn door(l: u64, e: u64, c: u64) -> f64 { (((l * 3 + e * 37 + c * (2 * e + 5) + e / 16 * (c % 7)) % 16).to_f64() * 2.0 - 15.0) / 32.0 }
 /// How much the position `REACH - 1 - j` back counts in blended number `c`.
 fn blend(c: u64, j: u64) -> f64 { (((c * 5 + j * 3) % 8).to_f64() * 2.0 - 7.0) / 8.0 }
 fn rate(h: u64) -> f64 { (1 + h % 4).to_f64() / 4.0 - 1.5 }
@@ -313,7 +314,7 @@ fn write_model(dir: str, small: llm.Kind, shifted: bool, family: str) needs { st
 /// For the hybrid model also what went into the blend at each position, and the running memory. `made`: what the last
 /// layer made of each position, all streams of it. `told`: the tokens. `raw`: each position's key for the index, by layer. `heard`:
 /// what the n-gram tables said at each position. `close`: positions where the last block to be seen matched hardly better than the
-/// next, so that rounding may choose either.
+/// next, or the last expert picked than the next one, so that rounding may choose either.
 struct Toy { close: Vec<u64>, made_as: Made, raw: Vec<Vec<Vec<f64>>>, heard: Vec<Vec<f64>>, keys: Vec<Vec<Vec<f64>>>, vals: Vec<Vec<Vec<f64>>>, past: Vec<Vec<f64>>, memory: Vec<f64>, made: Vec<Vec<f64>>, told: Vec<u64> }
 fn Toy.new(made: Made) -> Toy { Toy { close: [], made_as: made, raw: Vec.filled(LAYERS + 1, []), heard: [], keys: Vec.filled(LAYERS + 1, []), vals: Vec.filled(LAYERS + 1, []), past: [], memory: Vec.filled(HEADS * HEAD * HEAD, 0.0), made: [], told: [] } }
 
@@ -426,7 +427,7 @@ fn Toy.seen(mut t: Toy, xn: Vec<f64>, l: u64, at: u64) -> Vec<u64> {
         scores.push(all)
     }
     let picked = best(scores, SEEN + 1)
-    if picked.len() > SEEN && scores[picked[SEEN]] > 0.0 && scores[picked[SEEN - 1]] - scores[picked[SEEN]] < 0.003 { t.close.push(at) }
+    if picked.len() > SEEN && scores[picked[SEEN]] > 0.0 && scores[picked[SEEN - 1]] - scores[picked[SEEN]] < 0.003 + scores[picked[SEEN]] * 0.0002 { t.close.push(at) }
     picked.truncate(SEEN)
     picked.sort()
     let out: Vec<u64> = []
@@ -523,14 +524,16 @@ fn through(gate: u64, up: u64, down: u64, e: u64, inner: u64, bits: u64, x: Vec<
     y
 }
 
-fn experts(l: u64, bits: u64, x: Vec<f64>) -> Vec<f64> {
+fn experts(l: u64, bits: u64, x: Vec<f64>, at: u64, mut ties: Vec<u64>) -> Vec<f64> {
     let scores: Vec<f64> = []
     for e in 0..EXPERTS {
         let sum = 0.0
         for c in 0..WIDTH { sum += door(l, e, c) * x[c] }
         scores.push(sum)
     }
-    let picked = best(scores, PICKED)
+    let picked = best(scores, PICKED + 1)
+    if scores[picked[PICKED - 1]] - scores[picked[PICKED]] < 0.0005 { ties.push(at) }
+    picked.truncate(PICKED)
     let total = 0.0
     for e in picked { total += std.f64.exp(scores[e]) }
     let common = sigmoid(times(SHARED_GATE + l, 1, WIDTH, bits, x)[0])
@@ -588,7 +591,7 @@ fn Toy.layer(mut t: Toy, mut x: Vec<f64>, l: u64, at: u64) {
         let (xn, low) = draw(mixer(l, 0), x, bits, false)
         spread(mut x, if l == 0 { t.recall(xn, bits) } else { t.attend(xn, l, at) }, low)
         let (xm, low2) = draw(mixer(l, 1), x, bits, false)
-        spread(mut x, if t.made_as == .Experts { experts(l, bits, xm) } else { through(matrix(l, 4), matrix(l, 5), matrix(l, 6), 0, INNER, bits, xm) }, low2)
+        spread(mut x, if t.made_as == .Experts { experts(l, bits, xm, at, mut t.close) } else { through(matrix(l, 4), matrix(l, 5), matrix(l, 6), 0, INNER, bits, xm) }, low2)
         return
     }
     let xn = normed(x, 0, WIDTH, norm_id(l, 0))
@@ -752,6 +755,8 @@ test "models with streams, an index, experts and n-gram tables give the scores w
     }
 }
 
+/// How far rounding may move a score, as a share of it. It comes to about 0.002, and a kernel that mixes up its rows to 0.01 or more.
+const ROUNDED: f64 = 0.005
 /// Reads all but the last few of 262 tokens in lots, and checks the scores after each of those. Attention mixes 256
 /// positions at a time, so this crosses from one of its lots into the next.
 fn long_text(made: Made, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
@@ -767,7 +772,7 @@ fn long_text(made: Made, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.
         text.push(((at * 31 + 7) % VOCAB).to_u32())
         want.push(toy.answer(text[at].to_u64(), at))
     }
-    assert toy.close.len() < 20
+    assert toy.close.len() < 40
     let one = llm_metal.Engine.open(g, dir.path(), 1210)?
     for at in 0..1200u64 {
         one.push(g, text[at], true)?
@@ -775,24 +780,30 @@ fn long_text(made: Made, small: llm.Kind) needs { metal.Driver, std.sys.Fs, std.
         assert apart(one.scores(g)?, want[at]) < 0.0005 && one.best(g)? == llm.best(one.scores(g)?)
     }
     one.close(g)
-    let e = llm_metal.Engine.open_with(g, dir.path(), 1210, llm_metal.Options { together: 8 })?
-    // Long lots, of odd sizes and full ones, and on into the second page.
-    for cut in [1190u64, 259, 40, 12, 512, 641, 1025] {
-        e.rewind(0)?
-        e.read(g, text[0..cut])?
-        assert e.filled() == cut
-        for at in cut..cut + 3 {
-            e.push(g, text[at], true)?
-            assert toy.close.contains(at) || apart(e.scores(g)?, want[at]) < 0.01
+    // GPUs with hardware for it round what goes into the matrices of a long lot, unless told not to.
+    for (exact, near) in [(true, 0.01f64), (false, ROUNDED)] {
+        let e = llm_metal.Engine.open_with(g, dir.path(), 1210, llm_metal.Options { together: 8, exact })?
+        // Long lots, of odd sizes and full ones, and on into the second page.
+        let jumps: u64 = 0
+        for cut in [1190u64, 259, 40, 12, 512, 641, 1025] {
+            e.rewind(0)?
+            e.read(g, text[0..cut])?
+            assert e.filled() == cut
+            for at in cut..cut + 3 {
+                e.push(g, text[at], true)?
+                if !toy.close.contains(at) && apart(e.scores(g)?, want[at]) >= near { jumps += 1 }
+            }
         }
+        // Rounding can also change which block is seen or which expert picked, which moves the scores by a step.
+        assert jumps <= (if exact { 0 } else { 2 })
+        // Two readings, one after the other.
+        e.rewind(0)?
+        e.read(g, text[0..30])?
+        e.read(g, text[30..200])?
+        e.push(g, text[200], true)?
+        assert apart(e.scores(g)?, want[200]) < near
+        e.close(g)
     }
-    // Two readings, one after the other.
-    e.rewind(0)?
-    e.read(g, text[0..30])?
-    e.read(g, text[30..200])?
-    e.push(g, text[200], true)?
-    assert apart(e.scores(g)?, want[200]) < 0.01
-    e.close(g)
 }
 
 test "a longer text" {
@@ -1370,6 +1381,13 @@ test "conversations with experts share how they start" (seed: u64) {
     provide { metal.Driver, std.sys.Host } { sharing(seed, .Experts)? }
 }
 
+/// The largest difference between two lists of scores.
+fn between(a: Vec<f32>, b: Vec<f32>) -> f64 {
+    let most: f64 = 0.0
+    for i in 0..a.len() { most = std.num.max(most, std.f64.abs(a[i].to_f64() - b[i].to_f64())) }
+    most
+}
+
 /// Texts of several conversations go in together, and everything after goes as if each had gone in alone.
 fn read_at_once(seed: u64, made: Made) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError, std.Malformed } {
     let dir = std.r#test.TempDir.with_prefix("llm-metal")?
@@ -1383,6 +1401,8 @@ fn read_at_once(seed: u64, made: Made) needs { metal.Driver, std.sys.Fs, std.sys
     defer metal.Gpu.close(move g)
     let dice = Dice { at: seed * 7919 + 17 }
     let count: u64 = 5
+    // Alone, a short text isn't rounded, and together with others it is. So half the cases go without that.
+    let exact = seed % 2 == 0
     // Some have a text already, which ends anywhere, and the second goes over the end of a page.
     let before = [0u64, 960 + dice.below(60), 1 + dice.below(90), 0, 32]
     let more = [1 + dice.below(40), 64 + dice.below(100), 32, 1 + dice.below(300), 2 + dice.below(3)]
@@ -1392,8 +1412,8 @@ fn read_at_once(seed: u64, made: Made) needs { metal.Driver, std.sys.Fs, std.sys
         for _ in 0..before[t] + more[t] + 6 { text.push(dice.below(VOCAB).to_u32()) }
         texts.push(text)
     }
-    let alone = llm_metal.Engine.open_with(g, dir.path(), 1600, llm_metal.Options { together: 8, draft: head.path().clone() })?
-    let e = llm_metal.Engine.open_with(g, dir.path(), 1600, llm_metal.Options { together: 8, draft: head.path().clone(), talks: count, pool: 9 * 1024 })?
+    let alone = llm_metal.Engine.open_with(g, dir.path(), 1600, llm_metal.Options { together: 8, exact, draft: head.path().clone() })?
+    let e = llm_metal.Engine.open_with(g, dir.path(), 1600, llm_metal.Options { together: 8, exact, draft: head.path().clone(), talks: count, pool: 9 * 1024 })?
     alone.worth = 0.0
     e.worth = 0.0
     let jobs: Vec<(u64, Vec<u32>)> = []
@@ -1415,11 +1435,12 @@ fn read_at_once(seed: u64, made: Made) needs { metal.Driver, std.sys.Fs, std.sys
         for i in from..from + 6 {
             alone.push(g, texts[t][i], true)?
             e.push(g, texts[t][i], true)?
-            close(e.scores(g)?, alone.scores(g)?, mut jumps)
-            if e.guess(g, 1, 2)? != alone.guess(g, 1, 2)? { odd += 1 }
+            if exact { close(e.scores(g)?, alone.scores(g)?, mut jumps) } else if between(e.scores(g)?, alone.scores(g)?) >= 0.05 { jumps += 1 }
+            if e.guess(g, 1, 2)? != alone.guess(g, 1, 2)? && exact { odd += 1 }
         }
     }
-    assert jumps == 0
+    // Rounding can change which block is seen or which expert picked, which moves the scores by a step.
+    assert jumps <= (if exact { 0 } else { 3 })
     // A guess can tie with another. A head that remembered the wrong things would be off most of the time.
     assert odd <= 3
     alone.close(g)

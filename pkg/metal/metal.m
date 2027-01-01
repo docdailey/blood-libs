@@ -20,6 +20,8 @@
 @property NSMutableIndexSet *mapped; // buffers that are files: read-only
 @property NSMutableArray *ready; // jobs written out but not started; NSNull once they are
 @property NSString *why;
+@property id held; // the buffers to keep ready for the GPU, if `hold` was asked for: an MTLResidencySet
+@property dispatch_source_t again; // asks for that over and over
 @end
 @implementation BloodMetal
 @end
@@ -50,6 +52,7 @@ static int fits(id<MTLBuffer> b, uint64_t at, uint64_t bytes) { return b && at <
 // Gives a new buffer a number, reusing a freed one's.
 static int64_t keep(BloodMetal *m, id<MTLBuffer> b) {
     NSUInteger at = m.spare.firstIndex;
+    if (m.held) { if (@available(macOS 15.0, *)) @synchronized(m.held) { [m.held addAllocation:b]; [m.held commit]; } }
     if (at == NSNotFound) { [m.buffers addObject:b]; return (int64_t)m.buffers.count - 1; }
     [m.spare removeIndex:at];
     m.buffers[at] = b;
@@ -67,7 +70,35 @@ uint64_t blood_metal_open(void) {
         return (uint64_t)CFBridgingRetain(m);
     }
 }
-void blood_metal_close(uint64_t h) { if (h) CFRelease((CFTypeRef)h); }
+static void let_go(BloodMetal *m) {
+    if (m.again) dispatch_source_cancel(m.again);
+    m.again = nil;
+    if (@available(macOS 15.0, *)) if (m.held) @synchronized(m.held) { [m.queue removeResidencySet:m.held]; [m.held endResidency]; [m.held removeAllAllocations]; [m.held commit]; }
+    m.held = nil;
+}
+void blood_metal_close(uint64_t h) { if (h) { @autoreleasepool { ME; let_go(m); } CFRelease((CFTypeRef)h); } }
+// Keeps every buffer, present and to come, ready for the GPU, asking again every `ms` milliseconds: the system lets go of them
+// when the GPU has been idle for a second or two, however they were asked for. 0 stops that. Returns whether they are held now.
+uint32_t blood_metal_hold(uint64_t h, uint32_t ms) {
+    @autoreleasepool {
+        ME;
+        let_go(m);
+        if (!ms || m.device.currentAllocatedSize > m.device.recommendedMaxWorkingSetSize) return 0;
+        if (@available(macOS 15.0, *)) {
+            id<MTLResidencySet> set = [m.device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+            if (!set) return 0;
+            for (id b in m.buffers) if (b != NSNull.null) [set addAllocation:b];
+            [set commit]; [set requestResidency]; [m.queue addResidencySet:set];
+            m.held = set;
+            m.again = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+            dispatch_source_set_timer(m.again, dispatch_time(DISPATCH_TIME_NOW, ms * NSEC_PER_MSEC), ms * NSEC_PER_MSEC, ms * NSEC_PER_MSEC / 10);
+            dispatch_source_set_event_handler(m.again, ^{ @synchronized(set) { [set requestResidency]; } });
+            dispatch_resume(m.again);
+            return 1;
+        }
+        return 0;
+    }
+}
 uint64_t blood_metal_why(uint64_t h, uint8_t *out, size_t room) { ME; return say(out, room, m.why); }
 
 // `what`: 0 name (written to `out`), 1 suggested working memory, 2 largest buffer, 3 shared memory?, 4 threadgroup memory,
@@ -195,7 +226,7 @@ int64_t blood_metal_load(uint64_t h, const uint8_t *path, size_t len, uint64_t s
     }
 }
 // Work already under way keeps the memory alive until it finishes.
-void blood_metal_free(uint64_t h, uint64_t b) { ME; if (buf(m, b)) { m.buffers[b] = NSNull.null; [m.spare addIndex:b]; [m.mapped removeIndex:b]; } }
+void blood_metal_free(uint64_t h, uint64_t b) { ME; if (buf(m, b)) { if (m.held) { if (@available(macOS 15.0, *)) @synchronized(m.held) { [m.held removeAllocation:m.buffers[b]]; [m.held commit]; } } m.buffers[b] = NSNull.null; [m.spare addIndex:b]; [m.mapped removeIndex:b]; } }
 
 static int64_t move(uint64_t h, uint64_t b, uint64_t at, void *outside, uint64_t bytes, int in) {
     @autoreleasepool {

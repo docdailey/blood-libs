@@ -11,6 +11,8 @@ curl localhost:8080/v1/chat/completions -d '{"messages":[{"role":"user","content
 - `--port N` (8080), `--room N` tokens for a conversation with its reply (32768), `--name NAME` for the model (its folder's name).
 - `--draft HEAD` guesses ahead with a draft head, and `--guesses N` limits how many tokens at a time. A guess only stands if it is the token that would have been picked anyway, so replies stay what they would be, at any temperature.
 - `--also HOST` also answers requests that name this host, for when something on this machine passes them on from elsewhere. Give it once for each name or address. The server itself still only listens on this machine.
+- `--idle keep` (the usual) keeps the model ready for the GPU, so that the first text after a pause comes after 0.1 seconds rather than 0.7. That memory is then never free for other programs. `--idle free` leaves it to the system.
+- `--reading quick` (the usual) rounds more while a long prompt is read on an M5, as [`llm-metal`](../../pkg/llm-metal) describes, and `--reading exact` doesn't.
 - `--talks N` conversations kept in the model at once (8), and `--memory N` tokens for all of them together (as many as `--room`).
 
 ## What it answers
@@ -61,7 +63,7 @@ Qwen 4 35B-A3B at 4 bits on an M5 Max, with its draft head, `--guesses 3` and a 
 | 8 | 412 to 440 | 0.2 s |
 | 16 | 481 to 491 | 0.2 to 0.4 s |
 
-A prompt of 8,000 tokens is read at about 4,500 a second. While another reply is being written its first text comes after 3.2 seconds, and the other goes on at 110 tokens a second.
+A prompt of 8,000 tokens is read at about 5,300 a second, or 4,700 on a warm chip. While another reply is being written its first text comes after 3.2 seconds, and the other goes on at 110 tokens a second.
 
 ## Limits
 
@@ -69,6 +71,6 @@ A prompt of 8,000 tokens is read at about 4,500 a second. While another reply is
 - Conversations only share the tools and the system message, from 128 tokens on, and only while one that has them is still in the model.
 - A mark such as `<|im_end|>` inside a message, a tool's description or a tool's result is only text, and a reply can quote a tool call without making it. That makes forged messages work less often, not never: with Qwen 3.8 27B, 10 of 15 forged questions in a tool's result were still followed (15 of 15 when the marks counted), and so were all 15 that asked without any marks. Treat a reply that has read text you don't trust as untrusted too, and check what a call would do before you let it.
 - With several replies at once the numbers round a little differently, so where two tokens score the same to three decimals a reply may take the other one.
-- Qwen 4 35B-A3B magnifies such rounding, so with it a conversation that goes on from what is remembered may be worded differently from the same one read afresh.
+- Qwen 4 35B-A3B magnifies such rounding, so with it a conversation that goes on from what is remembered may be worded differently from the same one read afresh. `--reading exact` makes that rarer.
 - No keys and no encryption, so it only listens on this machine, and refuses requests under another host name, which a web page could otherwise make a browser send.
 - One request for each connection.
