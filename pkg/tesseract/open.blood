@@ -1,0 +1,180 @@
+/// Tesseract's own file format: a `.traineddata` file holds several files one after the other, one of them the network.
+namespace tesseract
+
+@derive(Show) pub enum Error {
+    /// The file isn't one that Tesseract can have written, or is cut short.
+    BadFile { why: str }
+    /// A kind of layer, or of file, that isn't read here.
+    Unsupported { what: str }
+}
+
+/// A matrix of whole numbers from -127 to 127. What a row gives, and its `plus`, are multiplied with the row's scale. Rows are filled up with zeros
+/// to `apart` numbers, a multiple of 16.
+priv struct Weights { rows: u64, cols: u64, apart: u64, cells: Vec<i8>, plus: Vec<i32>, scales: Vec<f32> }
+
+/// A layer, and the layers inside it.
+priv struct Layer {
+    kind: str
+    takes: u64
+    gives: u64
+    inside: Vec<Layer> = []
+    /// What is pooled or looked at around a pixel, across and down.
+    across: u64 = 0
+    down: u64 = 0
+    weights: Vec<Weights> = []
+}
+
+/// A network that reads lines, and the letters it knows.
+pub struct Scribe {
+    priv net: Layer
+    /// The height lines are brought to.
+    priv high: u64
+    /// Which output means "nothing new here".
+    priv none: u64
+    priv seed: u64
+    /// Letters by the outputs they are spelled with, mostly one.
+    priv spelled: Map<Vec<u32>, str>
+}
+
+/// Reads numbers from a file one after the other, the lowest byte first.
+priv struct Tape { bytes: Vec<u8>, at: u64 = 0 }
+
+priv fn Tape.skip(mut t: Tape, n: u64) -> u64 fails { Error } {
+    if n > t.bytes.len() - t.at { fail .BadFile { why: "it ends too early" } }
+    t.at += n
+    t.at - n
+}
+priv fn Tape.u8(mut t: Tape) -> u8 fails { Error } { let i = t.skip(1)?; t.bytes[i] }
+priv fn Tape.u32(mut t: Tape) -> u32 fails { Error } {
+    let i = t.skip(4)?
+    t.bytes[i].to_u32() | t.bytes[i + 1].to_u32() << 8 | t.bytes[i + 2].to_u32() << 16 | t.bytes[i + 3].to_u32() << 24
+}
+priv fn Tape.u64(mut t: Tape) -> u64 fails { Error } { let low = t.u32()?.to_u64(); low | t.u32()?.to_u64() << 32 }
+/// A count, which can't be more than `most`.
+priv fn Tape.count(mut t: Tape, most: u64) -> u64 fails { Error } {
+    let n = t.u32()?.to_u64()
+    if n > most { fail .BadFile { why: "a count of $n where at most $most can be" } }
+    n
+}
+priv fn Tape.text(mut t: Tape) -> str fails { Error } {
+    let n = t.count(100_000)?
+    let i = t.skip(n)?
+    std.text.from_utf8_slice(t.bytes[i..i + n]) catch { std.Malformed { .. } => "" }
+}
+
+/// Of the files in a `.traineddata`, the ones needed here, by their place in the list at its start.
+priv const LSTM: u64 = 17
+priv const UNICHARSET: u64 = 21
+priv const RECODER: u64 = 22
+
+pub fn Scribe.open(file: [u8]) -> Scribe fails { Error } {
+    let t = Tape { bytes: std.slice.to_vec(file) }
+    let n = t.count(1000)?
+    let starts: Vec<u64> = []
+    for _ in 0..n { starts.push(t.u64()?) }
+    let net = Tape { bytes: part(file, starts, LSTM)? }
+    let known = part(file, starts, UNICHARSET)?
+    let letters = std.text.from_utf8(known) catch { std.Malformed { .. } => fail .BadFile { why: "its letters aren't UTF-8" } }
+    let codes = Tape { bytes: part(file, starts, RECODER)? }
+    let layer = layer_from(mut net, 0)?
+    let _ = net.text()?
+    let flags = net.u32()?
+    let _ = net.u32()?
+    let seed = net.u32()?.to_u64()
+    let none = net.u32()?.to_u64()
+    if flags & 1 == 0 { fail .Unsupported { what: "a network whose weights aren't whole numbers" } }
+    if none >= layer.gives { fail .BadFile { why: "its blank isn't among its outputs" } }
+    Scribe { high: layer.takes, net: layer, none, seed, spelled: spelled_in(letters, mut codes)? }
+}
+
+priv fn part(file: [u8], starts: Vec<u64>, k: u64) -> Vec<u8> fails { Error } {
+    if k >= starts.len() || starts[k] >= file.len() { fail .Unsupported { what: "a file without the network of Tesseract 4 and 5" } }
+    // Up to where the next one starts; those left out have no start.
+    let end = file.len()
+    for s in starts { if s > starts[k] && s < end { end = s } }
+    std.slice.to_vec(file[starts[k]..end])
+}
+
+priv fn layer_from(mut t: Tape, deep: u64) -> Layer fails { Error } {
+    if deep > 20 { fail .BadFile { why: "layers in layers without an end" } }
+    if t.u8()? != 0 { fail .Unsupported { what: "the older form of a layer" } }
+    let kind = t.text()?
+    let _ = t.skip(2)?
+    let flags = t.u32()?
+    let (takes, gives) = (t.count(100_000)?, t.count(100_000)?)
+    let _ = t.skip(4)?
+    let _ = t.text()?
+    let l = Layer { kind, takes, gives }
+    match l.kind {
+        "Input" => { let _ = t.skip(20)? },
+        "Convolve" | "Maxpool" => {
+            l.across = t.count(100)?
+            l.down = t.count(100)?
+            if l.kind == "Convolve" { l.gives = takes * (2 * l.across + 1) * (2 * l.down + 1) } else { l.gives = takes }
+        },
+        "Series" | "RTLReversed" | "XYTranspose" => {
+            for _ in 0..t.count(1000)? { l.inside.push(layer_from(mut t, deep + 1)?) }
+            if l.inside.len() == 0 { fail .BadFile { why: "a layer that should hold others is empty" } }
+            if flags & 64 != 0 { let _ = t.skip(4 * t.count(100_000)?)? }
+            l.takes = l.inside[0].takes
+            l.gives = l.inside[l.inside.len() - 1].gives
+        },
+        "LSTM" | "SummLSTM" => {
+            let all = t.count(1_000_000)?
+            // What goes in, the input's gate, the gate that forgets, and the output's.
+            for _ in 0..4 { l.weights.push(weights_from(mut t)?) }
+            if all != takes + gives { fail .Unsupported { what: "an LSTM in two dimensions" } }
+            for w in l.weights { if w.rows != gives || w.cols != all + 1 { fail .BadFile { why: "an LSTM's weights have the wrong size" } } }
+        },
+        "Tanh" | "Softmax" => {
+            let w = weights_from(mut t)?
+            if w.rows != gives || w.cols != takes + 1 { fail .BadFile { why: "a layer's weights have the wrong size" } }
+            l.weights.push(move w)
+        },
+        _ => fail .Unsupported { what: "a layer of kind ${l.kind}" },
+    }
+    l
+}
+
+priv fn weights_from(mut t: Tape) -> Weights fails { Error } {
+    let mode = t.u8()?
+    if mode & 1 == 0 || mode & 128 == 0 { fail .Unsupported { what: "weights that aren't whole numbers" } }
+    let (rows, cols) = (t.count(100_000)?, t.count(100_000)?)
+    let _ = t.skip(1)?
+    let from = t.skip(rows * cols)?
+    if cols == 0 { fail .BadFile { why: "weights without a column" } }
+    let apart = (cols - 1 + 15) / 16 * 16
+    let cells: Vec<i8> = Vec.filled(rows * apart, 0)
+    let plus: Vec<i32> = []
+    for r in 0..rows {
+        for i in 0..cols {
+            let b = t.bytes[from + r * cols + i].to_i32()
+            let v = if b > 127 { b - 256 } else { b }
+            if i + 1 == cols { plus.push(v * 127) } else { cells[r * apart + i] = v.to_i8() }
+        }
+    }
+    // There may be more scales than rows, as they are padded.
+    let n = t.count(200_000)?
+    let scales: Vec<f32> = []
+    for _ in 0..n { scales.push((std.f64.from_bits(t.u64()?) / 127.0).to_f32()) }
+    if n < rows { fail .BadFile { why: "a row without its scale" } }
+    Weights { rows, cols, apart, cells, plus, scales }
+}
+
+/// Which letters the outputs stand for.
+priv fn spelled_in(letters: str, mut codes: Tape) -> Map<Vec<u32>, str> fails { Error } {
+    let out: Map<Vec<u32>, str> = Map.new()
+    let rows = letters.lines()
+    let n = codes.count(1_000_000)?
+    if n + 1 > rows.len() { fail .BadFile { why: "more codes than letters" } }
+    for i in 0..n {
+        let _ = codes.skip(1)?
+        let code: Vec<u32> = []
+        for _ in 0..codes.count(9)? { code.push(codes.u32()?) }
+        let name = rows[i + 1].split(" ")[0].clone()
+        // The first is the space; the next two are marks for training.
+        if i == 1 || i == 2 { continue }
+        out.insert(move code, if i == 0 { " " } else { name })
+    }
+    out
+}

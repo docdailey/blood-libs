@@ -1,0 +1,68 @@
+/// Finds and reads lines of text with PaddleOCR's small networks.
+///
+/// Needs the networks as ONNX files, such as `ch_PP-OCRv4_det_infer.onnx` and `ch_PP-OCRv4_rec_infer.onnx`; they aren't part of this package.
+namespace ppocr
+
+/// Finds where text is.
+pub struct Finder { priv net: onnx.Net }
+/// Reads a line.
+pub struct Scribe { priv net: onnx.Net, priv letters: Vec<str> }
+
+/// A line that was read.
+pub struct Line { pub text: str, pub sure: f64, pub place: Place }
+
+pub fn Finder.open(file: [u8]) -> Finder fails { onnx.Error } { Finder { net: onnx.Net.open(file)? } }
+
+/// Opens the reading network. Its letters are in the file's notes; for a file without them, pass them as `letters`, one in each line.
+pub fn Scribe.open(file: [u8], letters: str) -> Scribe fails { onnx.Error } {
+    let net = onnx.Net.open(file)?
+    let text = if letters.is_empty() { net.notes.lookup("character") ?? "" } else { letters.clone() }
+    if text.is_empty() { fail .BadFile { why: "it doesn't say which letters it knows" } }
+    if text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+    let all = [if l.ends_with("\r") { l[0..l.len() - 1].clone() } else { l.clone() } for l in text.split("\n")]
+    Scribe { net, letters: all }
+}
+
+/// Blank room after a line. Without any, the network drops more spaces.
+priv const PADDING: u64 = 64
+
+/// Reads a picture of one line. Returns the text and how sure it is, from 0 to 1.
+pub fn Scribe.read(s: Scribe, line: Picture) -> (str, f64) needs { onnx.Accelerate } fails { onnx.Error } {
+    if line.wide == 0 || line.high == 0 || line.pixels.len() != line.wide * line.high * 4 { return ("", 0.0) }
+    // 48 pixels high, and never narrower than what the network was trained with.
+    let wide = std.num.clamp((line.wide.to_f64() * 48.0 / line.high.to_f64()).ceil().to_u64(), 1, 4096)
+    let x = taken(line, wide, 48)
+    let room = std.num.max(wide + PADDING, 320)
+    let more: Vec<f32> = Vec.filled(3 * 48 * room, 0.0f32)
+    for r in 0..3 * 48u64 { for i in 0..wide { more[r * room + i] = x.floats[r * wide + i] } }
+    x = onnx.Tensor.of([1, 3, 48, room], more)
+    let out = s.net.run(x)?
+    if out.len() == 0 || out[0].dims.len() != 3 || out[0].dims[2] < 2 { fail .BadShape { what: "the reader's result" } }
+    let (steps, n) = (out[0].dims[1], out[0].dims[2])
+    // For each step along the line the likeliest letter; 0 is none, and the same one twice in a row counts once.
+    let (text, all, count, before) = ("", 0.0f64, 0u64, 0u64)
+    for t in 0..steps {
+        let best: u64 = 0
+        for i in 1..n { if out[0].floats[t * n + i] > out[0].floats[t * n + best] { best = i } }
+        if best != 0 && best != before {
+            // The one after the last letter is a space.
+            text.push(if best <= s.letters.len() { s.letters[best - 1] } else { " " })
+            all += out[0].floats[t * n + best].to_f64()
+            count += 1
+        }
+        before = best
+    }
+    (text.trim().clone(), if count == 0 { 0.0 } else { all / count.to_f64() })
+}
+
+/// Finds and reads all lines in a picture, several at a time. Those it is less sure of than one half are left out.
+pub fn read(f: Finder, s: Scribe, p: Picture) -> Vec<Line> needs { onnx.Accelerate, std.tasks.Tasks } fails { onnx.Error } {
+    let places = f.find(p)?
+    let read = std.tasks.for_n_bounded(places.len(), 8) { i => s.read(p.cut(places[i])) catch { _ => ("", 0.0) } }
+    let out: Vec<Line> = []
+    for i in 0..read.len() {
+        let (text, sure) = read[i]
+        if sure >= 0.5 && !text.is_empty() { out.push(Line { text: text.clone(), sure, place: places[i] }) }
+    }
+    out
+}

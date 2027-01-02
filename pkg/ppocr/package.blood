@@ -1,0 +1,8 @@
+/// `ppocr`: finds and reads lines of text with PaddleOCR's small networks, without Python or PaddlePaddle. macOS only.
+Package {
+    name: "ppocr"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Process, .Scheduler]
+    deps: [Dep { name: "onnx", allow_ffi: true }]
+}

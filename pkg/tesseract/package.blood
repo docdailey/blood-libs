@@ -1,0 +1,8 @@
+/// `tesseract`: reads a line of text with the networks Tesseract 4 and 5 are trained with, without Tesseract itself.
+Package {
+    name: "tesseract"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Process]
+    deps: []
+}

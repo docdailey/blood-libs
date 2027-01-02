@@ -1,0 +1,11 @@
+/// `onnx`: runs small neural networks from ONNX files on the processor, with the matrix routines that come with macOS. macOS only.
+Package {
+    name: "onnx"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Process]
+    ffi: .Some { value: Ffi {
+        symbols: ["cblas_sgemm"]
+        macos: Link { frameworks: ["Accelerate"] }
+    } }
+}

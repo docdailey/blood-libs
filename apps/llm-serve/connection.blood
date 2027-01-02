@@ -13,7 +13,12 @@ pub struct Shop {
     pub thought: Option<u32>
     /// How the model sees, if it does.
     pub sight: Option<llm.Sight>
+    /// Who reads documents besides the model and the system, if their networks were given.
+    pub readers: Option<Readers> = .None
 }
+
+/// PaddleOCR's networks, and Tesseract's if it is there. Both read the lines that the first finds.
+pub struct Readers { pub finder: ppocr.Finder, pub paddle: ppocr.Scribe, pub tesseract: Option<tesseract.Scribe> }
 
 /// The request a connection sent, once it is all there.
 priv struct Inbox { got: bool = false, post: bool = false, path: str = "", host: str = "", body: Vec<u8> = [] }
@@ -309,7 +314,7 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
 }
 
 /// Answers the one request on `fd`.
-pub fn converse(shop: Shop, fd: std.os.Fd, jobs: std.sync.Channel<Job>, id: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, media.Driver, vision.Reader } {
+pub fn converse(shop: Shop, fd: std.os.Fd, jobs: std.sync.Channel<Job>, id: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, media.Driver, vision.Reader, onnx.Accelerate } {
     let .Some(r) = receive(fd) else { return }
     if !is_local(r.host, shop.also) {
         refuse(fd, 403, "this server only answers requests to localhost, or to a host it was started with --also for")

@@ -1,6 +1,9 @@
 /// Holds what the model wrote for a page against what the system's own text recognition finds on it. The two fail in different ways: a model
 /// skips whole blocks or goes round in circles, and now and then makes something up; the recognizer misreads letters but rarely passes over a
 /// line. So lines only it found are put in, and numbers only the model wrote are pointed out.
+///
+/// More readers can be asked besides it. They don't add lines, but a number that any of them has too is no longer in doubt, and a number that two
+/// of them have and the text doesn't is pointed out as well.
 namespace llm_serve
 
 /// What came of a comparison.
@@ -8,8 +11,10 @@ pub struct Proof {
     pub text: str
     /// Lines the model had left out.
     pub added: Vec<str> = []
-    /// Numbers the model wrote that the recognizer didn't find.
+    /// Numbers the model wrote that no other reader found.
     pub unsure: Vec<str> = []
+    /// Numbers that two other readers found and the text doesn't have.
+    pub missed: Vec<str> = []
 }
 
 /// How sure the recognizer has to be of a line.
@@ -127,7 +132,9 @@ pub fn made_up(text: str, lines: Vec<vision.Line>) -> bool {
 
 /// Puts what is missing from a page's text where it belongs: after the line of text that the line before it on the page is in, and after a
 /// table or a block of code rather than into it.
-pub fn proofread(text: str, lines: Vec<vision.Line>) -> Proof {
+///
+/// `others` is what further readers found on the page, if there are any.
+pub fn proofread(text: str, lines: Vec<vision.Line>, others: Vec<Vec<vision.Line>>) -> Proof {
     let lost = missing(text, lines)
     let rows = text.lines()
     // Where each word is in the text.
@@ -201,7 +208,10 @@ pub fn proofread(text: str, lines: Vec<vision.Line>) -> Proof {
             out.push("\n")
         }
     }
-    Proof { text: out.trim().clone(), added, unsure: unsure(text, lines) }
+    let seen = [numbers_in(l) for l in others]
+    seen.push(numbers_in(lines))
+    let whole = out.trim().clone()
+    Proof { added, unsure: unsure(text, seen), missed: missed(whole, seen), text: whole }
 }
 
 /// Only the digits of a number.
@@ -211,14 +221,42 @@ priv fn digits_of(w: str) -> str {
     std.text.from_utf8(out) catch { std.Malformed { .. } => "" }
 }
 
-/// The numbers of two digits and more in a text that the recognizer has nowhere on the page.
-priv fn unsure(text: str, lines: Vec<vision.Line>) -> Vec<str> {
-    let found: Set<str> = Set.new()
-    for l in lines { for w in words_of(l.text) { let _ = found.insert(digits_of(w)) } }
+/// The numbers in some lines, by their digits alone, as they were written.
+priv fn numbers_in(lines: Vec<vision.Line>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for l in lines { for w in words_of(l.text) {
+        let d = digits_of(w)
+        if d.len() > 0 { out.insert(move d, w.clone()) }
+    } }
+    out
+}
+
+/// The numbers of two digits and more in a text that no reader has anywhere on the page.
+priv fn unsure(text: str, seen: Vec<Map<str, str>>) -> Vec<str> {
     let out: Vec<str> = []
     for w in words_of(text) {
         let d = digits_of(w)
-        if d.len() >= 2 && !found.contains(d) && !out.contains(w) { out.push(w.clone()) }
+        if d.len() >= 2 && !seen.any({ s => s.contains(d) }) && !out.contains(w) { out.push(w.clone()) }
+    }
+    out
+}
+
+/// True for digits with at most points and commas between them. Readers that run words together also make things like `lines2and3`.
+priv fn is_number(w: str) -> bool { for c in std.bytes.of_str(w) { if (c < 48 || c > 57) && c != 46 && c != 44 { return false } }; true }
+
+/// The numbers of three digits and more that at least two readers have and the text doesn't. Shorter ones are mostly cents that were cut off.
+priv fn missed(text: str, seen: Vec<Map<str, str>>) -> Vec<str> {
+    let have: Set<str> = Set.new()
+    for w in words_of(text) { let _ = have.insert(digits_of(w)) }
+    let out: Vec<str> = []
+    for i in 0..seen.len() {
+        for d in seen[i].keys_view() {
+            if d.len() < 3 || have.contains(d) || !is_number(seen[i].lookup(d) ?? "") { continue }
+            let _ = have.insert(d.clone())
+            let also: u64 = 1
+            for k in i + 1..seen.len() { if seen[k].contains(d) { also += 1 } }
+            if also >= 2 { out.push(seen[i].lookup(d) ?? "") } else { have.remove(d) }
+        }
     }
     out
 }

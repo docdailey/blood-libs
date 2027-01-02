@@ -1,13 +1,13 @@
 /// Serves a language model over HTTP, in the form of OpenAI's chat completions, to programs on this machine.
 namespace llm_serve
 
-priv const USAGE: str = "usage: llm-serve MODEL [--port N] [--room N] [--draft HEAD] [--guesses N] [--talks N] [--memory N] [--name NAME] [--also HOST]... [--reading quick|exact] [--idle keep|free] [--sight on|off]"
+priv const USAGE: str = "usage: llm-serve MODEL [--port N] [--room N] [--draft HEAD] [--guesses N] [--talks N] [--memory N] [--name NAME] [--also HOST]... [--reading quick|exact] [--idle keep|free] [--sight on|off] [--readers DIR]"
 /// How often the system is asked to keep the model ready for the GPU. It lets go after a second or two without work.
 priv const HOLD_MS: u32 = 500
 /// How many connections are looked after at a time. More wait their turn.
 priv const CLERKS: u64 = 64
 
-priv struct Setup { dir: str, port: u16 = 8080, room: u64 = 32_768, draft: str = "", guesses: u64 = 0, talks: u64 = 8, memory: u64 = 0, name: str = "", also: Vec<str> = [], exact: bool = false, keep: bool = true, sight: bool = true }
+priv struct Setup { dir: str, port: u16 = 8080, room: u64 = 32_768, draft: str = "", guesses: u64 = 0, talks: u64 = 8, memory: u64 = 0, name: str = "", also: Vec<str> = [], exact: bool = false, keep: bool = true, sight: bool = true, readers: str = "" }
 
 priv fn setup(args: Vec<str>) -> Option<Setup> {
     if args.len() == 0 || args.len() % 2 == 0 || args[0].starts_with("--") { return .None }
@@ -23,6 +23,7 @@ priv fn setup(args: Vec<str>) -> Option<Setup> {
             "--talks" => { if n == 0 || n > 64 { return .None }; s.talks = n },
             "--memory" => { if n == 0 || n == std.u64.MAX { return .None }; s.memory = n },
             "--draft" => s.draft = value.clone(),
+            "--readers" => s.readers = value.clone(),
             "--name" => s.name = value.clone(),
             "--also" => s.also.push(value.clone()),
             "--reading" => { if value != "quick" && value != "exact" { return .None }; s.exact = value == "exact" },
@@ -42,7 +43,7 @@ priv fn setup(args: Vec<str>) -> Option<Setup> {
 priv fn ms(ns: u64) -> u64 { ns / 1_000_000 }
 
 /// Takes connections one after the other for as long as the server runs.
-priv fn clerk(shop: Shop, listener: std.os.Fd, jobs: std.sync.Channel<Job>, count: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, media.Driver, vision.Reader } {
+priv fn clerk(shop: Shop, listener: std.os.Fd, jobs: std.sync.Channel<Job>, count: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, media.Driver, vision.Reader, onnx.Accelerate } {
     while !jobs.is_closed() {
         let fd = std.sys.Net.accept(listener) catch {
             std.sys.IoError { .. } => {
@@ -67,7 +68,20 @@ priv fn warm_up() needs { vision.Reader } {
     let _ = vision.Reader.read(p, wide, high, vision.Options {}) catch { vision.Error.BadSize => [], vision.Error.Failed => [] }
 }
 
-priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, metal.Driver, media.Driver, vision.Reader } fails { std.sys.IoError, llm.Error, metal.Error } {
+/// Opens the networks of further readers from a folder that has them under the names they are published with. Tesseract's may be missing.
+priv fn readers_from(dir: str) -> Option<Readers> needs { std.sys.Fs } fails { std.sys.IoError, onnx.Error, tesseract.Error } {
+    if dir.is_empty() { return .None }
+    let finder = ppocr.Finder.open(std.sys.Fs.read(std.path.join(dir, FINDER))?)?
+    let paddle = ppocr.Scribe.open(std.sys.Fs.read(std.path.join(dir, SCRIBE))?, "")?
+    let path = std.path.join(dir, TRAINED)
+    let other: Option<tesseract.Scribe> = if std.sys.Fs.exists(path)? { .Some(tesseract.Scribe.open(std.sys.Fs.read(path)?)?) } else { .None }
+    .Some(Readers { finder, paddle, tesseract: other })
+}
+priv const FINDER: str = "ch_PP-OCRv4_det_infer.onnx"
+priv const SCRIBE: str = "ch_PP-OCRv4_rec_infer.onnx"
+priv const TRAINED: str = "eng.traineddata"
+
+priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, metal.Driver, media.Driver, vision.Reader, onnx.Accelerate } fails { std.sys.IoError, llm.Error, metal.Error, onnx.Error, tesseract.Error } {
     let from = std.perf.now_ns()
     let tok = llm.Tokenizer.from_json(std.sys.Fs.read(std.path.join(s.dir, "tokenizer.json"))?)?
     let g = metal.Gpu.open()?
@@ -86,7 +100,7 @@ priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.
         if template.is_empty() && std.sys.Fs.exists(path)? { template = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => "", _ => ? } }
     }
     let style = llm.Style.of(e.settings.family, template)
-    let shop = Shop { name: s.name.clone(), also: s.also.clone(), style, room: s.room, thought: tok.mark("</think>"), tok, sight }
+    let shop = Shop { name: s.name.clone(), also: s.also.clone(), style, room: s.room, thought: tok.mark("</think>"), tok, sight, readers: readers_from(s.readers)? }
     // Bringing the weights in takes a while the first time, so do it before anyone waits.
     e.push(g, stop[0], true)?
     e.rewind(0)?
@@ -114,7 +128,7 @@ priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, metal.Driver, media.Driver, vision.Apple, vision.AppleReader } {
+    provide { std.sys.Host, std.tasks.PoolTasks, metal.Driver, media.Driver, vision.Apple, vision.AppleReader, onnx.Accelerate } {
         let .Some(s) = setup(std.os.args()) else {
             std.sys.Stdio.eprintln(USAGE)
             return 2
@@ -136,6 +150,11 @@ pub fn main() -> u8 {
             metal.Error.OutOfMemory => { std.sys.Stdio.eprintln("llm-serve: the GPU is out of memory"); 1 },
             metal.Error.BadBuffer => { std.sys.Stdio.eprintln("llm-serve: a read or write fell outside its GPU buffer"); 1 },
             metal.Error.NoSuchKernel { name } => { std.sys.Stdio.eprintln("llm-serve: no kernel called $name"); 1 },
+            onnx.Error.BadFile { why } => { std.sys.Stdio.eprintln("llm-serve: a reader's network is not usable: $why"); 1 },
+            onnx.Error.Unsupported { what } => { std.sys.Stdio.eprintln("llm-serve: a reader's network needs what isn't there: $what"); 1 },
+            onnx.Error.BadShape { what } => { std.sys.Stdio.eprintln("llm-serve: a reader's network doesn't fit together: $what"); 1 },
+            tesseract.Error.BadFile { why } => { std.sys.Stdio.eprintln("llm-serve: Tesseract's network is not usable: $why"); 1 },
+            tesseract.Error.Unsupported { what } => { std.sys.Stdio.eprintln("llm-serve: Tesseract's network has what isn't read here: $what"); 1 },
             std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("llm-serve: can't read $path"); 1 },
         }
     }

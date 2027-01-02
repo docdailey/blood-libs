@@ -13,6 +13,7 @@ curl localhost:8080/v1/chat/completions -d '{"messages":[{"role":"user","content
 - `--also HOST` also answers requests that name this host, for when something on this machine passes them on from elsewhere. Give it once for each name or address. The server itself still only listens on this machine.
 - `--idle keep` (the usual) keeps the model ready for the GPU, so that the first text after a pause comes after 0.1 seconds rather than 0.7. That memory is then never free for other programs. `--idle free` leaves it to the system.
 - `--reading quick` (the usual) rounds more while a long prompt is read on an M5, as [`llm-metal`](../../pkg/llm-metal) describes, and `--reading exact` doesn't.
+- `--readers DIR` adds two more readers for documents, see below.
 - `--sight off` leaves out the picture encoder, for a model that has one (0.9 GB for Qwen 4 35B-A3B).
 - `--talks N` conversations kept in the model at once (8), and `--memory N` tokens for all of them together (as many as `--room`).
 
@@ -46,6 +47,7 @@ curl localhost:8080/v1/ocr -d @ask.json
 - `document` is a `document_url` or an `image_url`. `pages` picks pages, from 0. `prompt` replaces the built-in instructions, `max_pixels` a page's 4.2 million, and `max_tokens` its 8,192. Annotations and cut-out images are refused.
 - Each page is a short conversation of its own, and four go through the model side by side, always with the best-scoring token. Empty margins are left out, and small pictures enlarged.
 - **Proofreading:** macOS's own text recognition, through [`vision`](../../pkg/vision), reads each page too. If the model left out much of what that found, went round in circles, or wrote something else entirely, it looks again at another size. Lines still missing are put in where they belong, never inside a table. `proof` in the reply has the lines `added`, and as `unsure` the numbers only the model saw. Words only the model saw aren't pointed out. `"proofread": false` turns it all off.
+- **More readers:** with `--readers DIR`, PaddleOCR's small networks and Tesseract's read each page as well, on the processor while the model is at work, through [`ppocr`](../../pkg/ppocr) and [`tesseract`](../../pkg/tesseract). Neither program is needed, only the files `ch_PP-OCRv4_det_infer.onnx`, `ch_PP-OCRv4_rec_infer.onnx` and, if wanted, `eng.traineddata` in that folder. They change nothing in the text. A number that any reader has too is no longer `unsure`, and `missed` lists those that two readers have and the text doesn't.
 - `pages` in the reply has each one's `markdown`, and a `finish_reason`: `stop`, `length`, or `repetition` for a page where the model kept going round in circles, which is then cut there.
 - The reply comes when all pages are done. In a new build, the first document may wait half a minute for the system's recognition to get ready.
 
@@ -55,7 +57,13 @@ Numbers found, and how many of those given were right, on public forms, statemen
 |---|---|---|
 | Qwen 4 35B-A3B alone | 88.9%, 98.8% right | not measured |
 | macOS alone | 93.6%, 96.8% right | 92.7%, 94.4% right |
-| both, as above | 96.1%, 97.2% right | 98.8%, 96.0% right |
+| PaddleOCR's networks alone | 83.5%, 96.1% right | 87.8%, 94.7% right |
+| Tesseract's network alone, on PaddleOCR's lines | 93.0%, 96.8% right | 95.6%, 95.0% right |
+| the model, checked as above | 96.9%, 97.8% right | 98.6%, 95.9% right |
+
+Of the 3,318 numbers of two digits and more in the last row, macOS alone leaves 235 `unsure`, of which 54 aren't in the answers. With the further readers 28 are left, and 20 of those aren't. At most 14 numbers were cleared that should not have been. Of 13 numbers in `missed`, 9 were really there.
+
+Now and then, mostly with many pages at once, the model goes round in circles without repeating itself exactly, which isn't noticed before `max_tokens`. One of the 126 pages took six and a half minutes that way; alone it took ten seconds.
 
 Without proofreading, a trial with made-up pages of random dictionary words and numbers, so that nothing can be guessed from what is around it. Qwen 4 35B-A3B at 4 bits on an M5 Max with its draft head; characters wrong, of all:
 

@@ -1,0 +1,272 @@
+/// From a picture to the places with text in it, as PaddleOCR's "differentiable binarization" does it: a network says for every pixel how likely
+/// it belongs to text, and patches of likely ones become boxes.
+namespace ppocr
+
+/// A picture: red, green, blue and a byte that isn't used for each pixel, in rows from the top.
+pub struct Picture { pub pixels: Vec<u8>, pub wide: u64, pub high: u64 }
+
+@derive(Copy, Show) pub struct Spot { pub x: f64, pub y: f64 }
+
+/// A place with text, in pixels: a rectangle that may lie at an angle. `along` points the way the text runs.
+@derive(Copy, Show) pub struct Place {
+    pub middle: Spot
+    /// A vector of length 1.
+    pub along: Spot
+    pub long: f64
+    pub high: f64
+    pub sure: f64
+}
+
+/// The upright rectangle around it: left, top, right, bottom.
+pub fn Place.around(p: Place) -> (f64, f64, f64, f64) {
+    let w = (p.along.x.abs() * p.long + p.along.y.abs() * p.high) / 2.0
+    let h = (p.along.y.abs() * p.long + p.along.x.abs() * p.high) / 2.0
+    (p.middle.x - w, p.middle.y - h, p.middle.x + w, p.middle.y + h)
+}
+
+/// Pixels that belong to text with at least this likelihood, and boxes whose pixels do on average.
+priv const PIXEL: f32 = 0.3
+priv const BOX: f64 = 0.5
+/// The network marks the middle of a line only; this is by how much to widen, as a part of area over outline.
+priv const WIDEN: f64 = 1.6
+/// Longest side of a picture that is looked at, and the shortest.
+priv const LONGEST: f64 = 2000.0
+priv const SHORTEST: f64 = 736.0
+
+/// A picture brought to a size, blue first and from -1 to 1, as the networks take it.
+priv fn taken(p: Picture, wide: u64, high: u64) -> onnx.Tensor {
+    let out: Vec<f32> = Vec.filled(3 * wide * high, 0.0f32)
+    let (fx, fy) = (p.wide.to_f64() / wide.to_f64(), p.high.to_f64() / high.to_f64())
+    let cols: Vec<(u64, u64, f32)> = [between(x, fx, p.wide) for x in 0..wide]
+    for y in 0..high {
+        let (a, b, t) = between(y, fy, p.high)
+        for x in 0..wide {
+            let (l, r, s) = cols[x]
+            for c in 0..3u64 {
+                let top = shade(p, a, l, c) * (1.0 - s) + shade(p, a, r, c) * s
+                let low = shade(p, b, l, c) * (1.0 - s) + shade(p, b, r, c) * s
+                out[(c * high + y) * wide + x] = (top * (1.0 - t) + low * t) / 127.5 - 1.0
+            }
+        }
+    }
+    onnx.Tensor.of([1, 3, high, wide], out)
+}
+
+@inline priv fn shade(p: Picture, row: u64, col: u64, c: u64) -> f32 { p.pixels[4 * (row * p.wide + col) + 2 - c].to_f32() }
+
+/// The two pixels that pixel `i` of the result lies between, and how far it is to the second.
+priv fn between(i: u64, by: f64, n: u64) -> (u64, u64, f32) {
+    let at = std.num.clamp((i.to_f64() + 0.5) * by - 0.5, 0.0, (n - 1).to_f64())
+    let a = at.floor().to_u64()
+    (a, std.num.min(a + 1, n - 1), (at - a.to_f64()).to_f32())
+}
+
+/// Finds the lines of text in a picture, or parts of them, from top to bottom and then from the left.
+pub fn Finder.find(f: Finder, p: Picture) -> Vec<Place> needs { onnx.Accelerate } fails { onnx.Error } {
+    if p.wide < 8 || p.high < 8 || p.pixels.len() != p.wide * p.high * 4 { return [] }
+    let (w, h) = (p.wide.to_f64(), p.high.to_f64())
+    let by = std.num.min(1.0, LONGEST / std.num.max(w, h))
+    by = std.num.max(by, std.num.min(SHORTEST / std.num.min(w, h), LONGEST / std.num.max(w, h)))
+    // The network halves the picture five times.
+    let (wide, high) = (std.num.max((w * by / 32.0).round(), 1.0).to_u64() * 32, std.num.max((h * by / 32.0).round(), 1.0).to_u64() * 32)
+    let likely = f.net.run(taken(p, wide, high))?
+    if likely.len() == 0 || likely[0].floats.len() != wide * high { fail .BadShape { what: "the finder's result" } }
+    let out = places_of(likely[0].floats, wide, high)
+    let (bx, by2) = (w / wide.to_f64(), h / high.to_f64())
+    for i in 0..out.len() {
+        // The sides may have been brought to size by slightly different amounts.
+        out[i].middle = Spot { x: out[i].middle.x * bx, y: out[i].middle.y * by2 }
+        out[i].long *= out[i].along.x.abs() * bx + out[i].along.y.abs() * by2
+        out[i].high *= out[i].along.x.abs() * by2 + out[i].along.y.abs() * bx
+    }
+    sorted(out)
+}
+
+/// From top to bottom, and from left to right among places at about the same height.
+priv fn sorted(places: Vec<Place>) -> Vec<Place> {
+    let out = places.clone()
+    out.sort_by { a, b => if a.middle.y < b.middle.y { Ordering.Less } else if a.middle.y > b.middle.y { Ordering.Greater } else { Ordering.Equal } }
+    for i in 1..out.len() {
+        let k = i
+        while k > 0 && out[k].middle.y - out[k - 1].middle.y < std.num.min(out[k].high, out[k - 1].high) * 0.4 && out[k].middle.x < out[k - 1].middle.x {
+            let t = out[k]
+            out[k] = out[k - 1]
+            out[k - 1] = t
+            k -= 1
+        }
+    }
+    out
+}
+
+/// Boxes around the patches of likely pixels.
+pub fn places_of(likely: Vec<f32>, wide: u64, high: u64) -> Vec<Place> {
+    // Each pixel also counts for those right of it and below it, which closes gaps of one.
+    let on: Vec<bool> = Vec.filled(wide * high, false)
+    for y in 0..high { for x in 0..wide {
+        if likely[y * wide + x] > PIXEL { for (dx, dy) in [(0u64, 0u64), (1, 0), (0, 1), (1, 1)] { if x + dx < wide && y + dy < high { on[(y + dy) * wide + x + dx] = true } } }
+    } }
+    let out: Vec<Place> = []
+    let todo: Vec<u64> = []
+    for start in 0..on.len() {
+        if !on[start] { continue }
+        // All pixels that hang together with this one. Of each row only the ends matter for the box.
+        on[start] = false
+        todo.push(start)
+        let rows: Map<u64, (u64, u64)> = Map.new()
+        while todo.len() > 0 {
+            let at = todo.pop() ?? 0
+            let (x, y) = (at % wide, at / wide)
+            let (l, r) = rows.lookup(y) ?? (x, x)
+            rows.insert(y, (std.num.min(l, x), std.num.max(r, x)))
+            for ny in std.u64.saturating_sub(y, 1)..std.num.min(y + 2, high) { for nx in std.u64.saturating_sub(x, 1)..std.num.min(x + 2, wide) {
+                let k = ny * wide + nx
+                if on[k] {
+                    on[k] = false
+                    todo.push(k)
+                }
+            } }
+        }
+        let ends: Vec<Spot> = []
+        for y in rows.keys_view() {
+            let (l, r) = rows.lookup(y) ?? (0u64, 0u64)
+            ends.push(Spot { x: l.to_f64(), y: y.to_f64() })
+            if r != l { ends.push(Spot { x: r.to_f64(), y: y.to_f64() }) }
+        }
+        let box = smallest(ends)
+        if std.num.min(box.long, box.high) < 3.0 { continue }
+        box.sure = average(likely, wide, high, box)
+        if box.sure < BOX { continue }
+        let more = box.long * box.high * WIDEN / (2.0 * (box.long + box.high))
+        box.long += 2.0 * more
+        box.high += 2.0 * more
+        out.push(box)
+    }
+    out
+}
+
+/// How likely the pixels in a box are on average.
+priv fn average(likely: Vec<f32>, wide: u64, high: u64, p: Place) -> f64 {
+    let (l, t, r, b) = p.around()
+    let (all, n) = (0.0f64, 0u64)
+    for y in std.num.max(t.floor(), 0.0).to_u64()..std.num.min(b.ceil().to_u64() + 1, high) { for x in std.num.max(l.floor(), 0.0).to_u64()..std.num.min(r.ceil().to_u64() + 1, wide) {
+        let (dx, dy) = (x.to_f64() - p.middle.x, y.to_f64() - p.middle.y)
+        if (dx * p.along.x + dy * p.along.y).abs() <= p.long / 2.0 + 0.5 && (dy * p.along.x - dx * p.along.y).abs() <= p.high / 2.0 + 0.5 {
+            all += likely[y * wide + x].to_f64()
+            n += 1
+        }
+    } }
+    if n == 0 { 0.0 } else { all / n.to_f64() }
+}
+
+/// The smallest rectangle around some points, at any angle. Its text is taken to run along the side that is nearer to level, unless the box is
+/// clearly higher than wide.
+pub fn smallest(points: Vec<Spot>) -> Place {
+    let hull = hull_of(points)
+    let n = hull.len()
+    let best = Place { middle: if n > 0 { hull[0] } else { Spot { x: 0.0, y: 0.0 } }, along: Spot { x: 1.0, y: 0.0 }, long: 0.0, high: 0.0, sure: 0.0 }
+    let least = std.f64.INFINITY
+    for i in 0..n {
+        // One side lies along an edge of the outline.
+        let (a, b) = (hull[i], hull[(i + 1) % n])
+        let length = ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt()
+        if length == 0.0 { continue }
+        let u = Spot { x: (b.x - a.x) / length, y: (b.y - a.y) / length }
+        let (lo, hi, low, top) = (std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY)
+        for p in hull {
+            let (s, t) = (p.x * u.x + p.y * u.y, p.y * u.x - p.x * u.y)
+            lo = std.num.min(lo, s)
+            hi = std.num.max(hi, s)
+            low = std.num.min(low, t)
+            top = std.num.max(top, t)
+        }
+        if (hi - lo) * (top - low) < least {
+            least = (hi - lo) * (top - low)
+            let (s, t) = ((lo + hi) / 2.0, (low + top) / 2.0)
+            best = Place { middle: Spot { x: s * u.x - t * u.y, y: s * u.y + t * u.x }, along: u, long: hi - lo, high: top - low, sure: 0.0 }
+        }
+    }
+    // Of the four directions the sides have, the one most to the right.
+    if best.along.x.abs() < best.along.y.abs() {
+        let swap = best.long
+        best.long = best.high
+        best.high = swap
+        best.along = Spot { x: best.along.y, y: -best.along.x }
+    }
+    if best.along.x < 0.0 { best.along = Spot { x: -best.along.x, y: -best.along.y } }
+    best
+}
+
+/// The corners of the outline around some points, in order.
+priv fn hull_of(points: Vec<Spot>) -> Vec<Spot> {
+    let p = points.clone()
+    p.sort_by { a, b => if a.x < b.x || a.x == b.x && a.y < b.y { Ordering.Less } else if a.x == b.x && a.y == b.y { Ordering.Equal } else { Ordering.Greater } }
+    if p.len() < 3 { return p }
+    let out: Vec<Spot> = []
+    for back in [false, true] {
+        let first = out.len()
+        for i in 0..p.len() {
+            let c = p[if back { p.len() - 1 - i } else { i }]
+            while out.len() >= first + 2 {
+                let (a, b) = (out[out.len() - 2], out[out.len() - 1])
+                if (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) > 0.0 { break }
+                out.truncate(out.len() - 1)
+            }
+            out.push(c)
+        }
+        // The last one starts the way back.
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+
+/// How much of each of the four nearest pixels goes into a point that lies `t` after the second.
+priv fn shares(t: f64) -> [f64; 4] {
+    let a = -0.75
+    let (first, last) = (((a * (t + 1.0) - 5.0 * a) * (t + 1.0) + 8.0 * a) * (t + 1.0) - 4.0 * a, ((a * (2.0 - t) - 5.0 * a) * (2.0 - t) + 8.0 * a) * (2.0 - t) - 4.0 * a)
+    let second = ((a + 2.0) * t - (a + 3.0)) * t * t + 1.0
+    [first, second, 1.0 - first - second - last, last]
+}
+
+/// Cuts a place out of a picture and lays it level. Places much higher than wide hold text that runs upwards or downwards and are turned.
+///
+/// The corners go to whole pixels first, so that a level line is copied as it is: even the slight blur of half a pixel costs spaces.
+pub fn Picture.cut(p: Picture, at: Place) -> Picture {
+    let (along, long, high) = (at.along, at.long, at.high)
+    if high >= 1.5 * long {
+        // From bottom to top, as PaddleOCR takes it.
+        along = Spot { x: at.along.y, y: -at.along.x }
+        long = at.high
+        high = at.long
+    }
+    let (a, b, c, d) = (corner(p, at.middle, along, -long, -high), corner(p, at.middle, along, long, -high), corner(p, at.middle, along, -long, high), corner(p, at.middle, along, long, high))
+    let (wide, tall) = (std.num.max(std.num.max(far(a, b), far(c, d)).to_u64(), 1), std.num.max(std.num.max(far(a, c), far(b, d)).to_u64(), 1))
+    let out: Vec<u8> = Vec.with_capacity(wide * tall * 4)
+    let (w, h) = (p.wide.to_i64(), p.high.to_i64())
+    for y in 0..tall { for x in 0..wide {
+        let (s, t) = (x.to_f64() / wide.to_f64(), y.to_f64() / tall.to_f64())
+        let px = (a.x * (1.0 - s) + b.x * s) * (1.0 - t) + (c.x * (1.0 - s) + d.x * s) * t
+        let py = (a.y * (1.0 - s) + b.y * s) * (1.0 - t) + (c.y * (1.0 - s) + d.y * s) * t
+        // What only rounding took off a whole pixel belongs on it.
+        if (px - px.round()).abs() < 0.000001 { px = px.round() }
+        if (py - py.round()).abs() < 0.000001 { py = py.round() }
+        let (l, m) = (px.floor().to_i64(), py.floor().to_i64())
+        let (sx, sy) = (shares(px - px.floor()), shares(py - py.floor()))
+        for k in 0..3u64 {
+            let all: f64 = 0.0
+            for j in 0..4u64 {
+                if sy[j] == 0.0 { continue }
+                let row = std.num.clamp(m + j.to_i64() - 1, 0, h - 1) * w
+                for i in 0..4u64 { if sx[i] != 0.0 { all += sy[j] * sx[i] * p.pixels[(4 * (row + std.num.clamp(l + i.to_i64() - 1, 0, w - 1))).to_u64() + k].to_f64() } }
+            }
+            out.push(std.num.clamp(all.round(), 0.0, 255.0).to_u8())
+        }
+        out.push(255)
+    } }
+    Picture { pixels: out, wide, high: tall }
+}
+priv fn far(a: Spot, b: Spot) -> f64 { ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).sqrt() }
+/// The corner half of `long` along and half of `high` across from the middle, on a whole pixel.
+priv fn corner(p: Picture, middle: Spot, along: Spot, long: f64, high: f64) -> Spot {
+    let (s, t) = (long / 2.0, high / 2.0)
+    Spot { x: std.num.clamp((middle.x + s * along.x - t * along.y).round(), 0.0, p.wide.to_f64()), y: std.num.clamp((middle.y + s * along.y + t * along.x).round(), 0.0, p.high.to_f64()) }
+}

@@ -1,0 +1,111 @@
+/// A network of a few numbers, in Tesseract's own format, that reads every dark spot as an "a".
+namespace tesseract.tests
+
+fn text(mut to: std.bytes.Bytes, s: str) { to.push_u32_le(s.len().to_u32()); to.push_str(s) }
+fn head(mut to: std.bytes.Bytes, kind: str, takes: u32, gives: u32) {
+    to.push_byte(0)
+    text(mut to, kind)
+    to.push_bytes([0, 0])
+    to.push_u32_le(0)
+    to.push_u32_le(takes)
+    to.push_u32_le(gives)
+    to.push_u32_le(0)
+    text(mut to, kind)
+}
+fn weights(mut to: std.bytes.Bytes, rows: u32, cells: [i32], scale: f64) {
+    to.push_byte(129)
+    to.push_u32_le(rows)
+    to.push_u32_le(cells.len().to_u32() / rows)
+    to.push_byte(0)
+    for c in cells { to.push_byte((if c < 0 { c + 256 } else { c }).to_u8()) }
+    to.push_u32_le(rows)
+    for _ in 0..rows { to.push_u64_le(scale.to_bits()) }
+}
+
+/// With `memory` a layer in between keeps in mind that there was a dark spot; with `back` it goes from right to left.
+fn trained(memory: bool, back: bool) -> std.bytes.Bytes {
+    let net = std.bytes.Bytes.new()
+    head(mut net, "Series", 2, 3)
+    net.push_u32_le(if memory { 4 } else { 3 })
+    head(mut net, "Input", 2, 1)
+    for n in [1u32, 2, 0, 1, 0] { net.push_u32_le(n) }
+    head(mut net, "Maxpool", 1, 1)
+    net.push_u32_le(1)
+    net.push_u32_le(2)
+    if memory {
+        if back { head(mut net, "RTLReversed", 1, 1); net.push_u32_le(1) }
+        head(mut net, "LSTM", 1, 1)
+        net.push_u32_le(2)
+        weights(mut net, 1, [-60, 0, 60], 0.0417)
+        for _ in 0..3u64 { weights(mut net, 1, [0, 0, 127], 0.0787) }
+    }
+    head(mut net, "Softmax", 1, 3)
+    // A space never, an "a" for dark or for what was kept in mind, nothing otherwise.
+    weights(mut net, 3, if memory { [0, -127, 127, -30, -127, 30] } else { [0, -127, -127, 0, 127, 0] }, 0.0787)
+    text(mut net, "made up")
+    for n in [65u32, 0, 7, 2, 0, 0, 0] { net.push_u32_le(n) }
+    let letters = "5\nNULL 0\nJoined 7\n|Broken|0|1 f\na 3\nb 3\n"
+    let codes = std.bytes.Bytes.new()
+    codes.push_u32_le(5)
+    for c in [0u32, 2, 2, 1] { codes.push_byte(1); codes.push_u32_le(1); codes.push_u32_le(c) }
+    codes.push_byte(1)
+    for n in [2u32, 0, 1] { codes.push_u32_le(n) }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(23)
+    let from = 4 + 23 * 8u64
+    for i in 0..23u64 { out.push_u64_le(if i == 17 { from } else if i == 21 { from + net.len() } else if i == 22 { from + net.len() + letters.len() } else { std.u64.MAX }) }
+    out.push_bytes(net)
+    out.push_str(letters)
+    out.push_bytes(codes)
+    out
+}
+
+/// A line two pixels high with dark places where the text has an `x`.
+fn line(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    [if b[i % b.len()] == 120 { 0u8 } else { 255 } for i in 0..2 * b.len()]
+}
+
+test "each dark spot is a letter" {
+    let s = tesseract.Scribe.open(trained(false, false))?
+    let (text, sure) = s.read(line("..xx...x..xxx."), 14, 2)?
+    assert text == "aaa" && sure > 0.9
+    let (bad, _) = s.read(line("..xx"), 5, 2)?
+    assert bad == ""
+}
+
+test "light on dark is read too" {
+    let s = tesseract.Scribe.open(trained(false, false))?
+    let (text, _) = s.read([255 - p for p in line("..xx...x..xxx.")], 14, 2)?
+    assert text.contains("a")
+}
+
+test "a line of another height is brought to the network's" {
+    let s = tesseract.Scribe.open(trained(false, false))?
+    // Each pixel four by four.
+    let (small, big): (Vec<u8>, Vec<u8>) = (line("..xx...xx..xxx."), [])
+    for y in 0..8u64 { for x in 0..60u64 { big.push(small[y / 4 * 15 + x / 4]) } }
+    let (text, _) = s.read(big, 60, 8)?
+    assert text == "aaa"
+}
+
+test "the memory lasts to the end of the line, in the direction it goes" {
+    let dark = line("....xx....x...")
+    for back in [false, true] {
+        let odds = tesseract.Scribe.open(trained(true, back))?.outputs(dark, 14)?
+        assert odds.len() == 14 * 3
+        for t in 0..14u64 { assert (odds[t * 3 + 1] > odds[t * 3 + 2]) == (if back { t <= 10 } else { t >= 4 }) }
+    }
+}
+
+test "files that are cut short or something else are refused" {
+    let good = trained(true, true)
+    for n in 0..good.len() / 7 { try {
+        let _ = tesseract.Scribe.open(good.view_of()[0..n * 7])?
+        assert false
+    } catch { _ => {} } }
+    try {
+        let _ = tesseract.Scribe.open(std.bytes.of_str("This is a text and not a trained network at all."))?
+        assert false
+    } catch { _ => {} }
+}

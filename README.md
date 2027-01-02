@@ -1,6 +1,6 @@
 # blood-libs
 
-Libraries written in [Blood](https://blood-lang.org/). `milp`, `routing` and `llm` are pure Blood; the GPU libraries include a little C to reach the system's GPU driver.
+Libraries written in [Blood](https://blood-lang.org/). `milp`, `routing`, `llm` and `tesseract` are pure Blood; the GPU libraries include a little C to reach the system's GPU driver.
 
 | Library | What it does |
 |---|---|
@@ -9,6 +9,9 @@ Libraries written in [Blood](https://blood-lang.org/). `milp`, `routing` and `ll
 | [`metal`](pkg/metal) | Runs compute shaders on Apple GPUs, with common operations ready made |
 | [`cuda`](pkg/cuda) | The same for NVIDIA GPUs |
 | [`media`](pkg/media) | Turns picture, PDF and video files into pixels with the system's own decoders, on macOS |
+| [`vision`](pkg/vision) | Reads the text in pictures with the recognizer built into macOS |
+| [`ppocr`](pkg/ppocr), [`tesseract`](pkg/tesseract) | Read text with the networks of PaddleOCR and of Tesseract, without either program |
+| [`onnx`](pkg/onnx) | Runs small networks from ONNX files on the processor, on macOS |
 | [`milp-metal`](pkg/milp-metal), [`milp-cuda`](pkg/milp-cuda) | Run the relaxation of large `milp` models on a GPU |
 | [`llm`](pkg/llm) | Reads language-model files, turns text into tokens and back, writes out conversations with tools, and holds replies to a JSON Schema |
 | [`llm-metal`](pkg/llm-metal) | Runs a language model on an Apple GPU straight from its files: Qwen3, Qwen 3.5 to 3.8 and Qwen 4, several conversations at once, with pictures and videos |

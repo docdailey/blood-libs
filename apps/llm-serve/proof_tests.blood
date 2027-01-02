@@ -11,48 +11,48 @@ test "words come without marks, and numbers whole" {
 
 test "what the model left out goes where it was" {
     let lines = page(["Your bill", "Usage in May 412 units", "Amount due 88.20", "Pay by June 3"])
-    let p = llm_serve.proofread("# Your bill\n\nAmount due **88.20**\n\nPay by June 3", lines)
+    let p = llm_serve.proofread("# Your bill\n\nAmount due **88.20**\n\nPay by June 3", lines, [])
     assert p.added == ["Usage in May 412 units"] && p.unsure.len() == 0
     assert p.text == "# Your bill\n\nUsage in May 412 units\n\nAmount due **88.20**\n\nPay by June 3"
 }
 
 test "a complete text stays as it is, also when the recognizer misread a letter" {
     let text = "# Your bill\n\nAmount due **88.20**\n\nKilowatt hours consumed"
-    let p = llm_serve.proofread(text, page(["Your bill", "Amount due 88.20", "Kilowatt hours consurned"]))
+    let p = llm_serve.proofread(text, page(["Your bill", "Amount due 88.20", "Kilowatt hours consurned"]), [])
     assert p.text == text && p.added.len() == 0 && p.unsure.len() == 0
     assert llm_serve.covered(text, page(["Your bill", "Amount due 88.20"])) == 1.0
 }
 
 test "nothing is put inside a table" {
     let text = "<table>\n<tr><td>Rent</td><td>900</td></tr>\n<tr><td>Water</td><td>30</td></tr>\n</table>\n\nThank you"
-    let p = llm_serve.proofread(text, page(["Rent 900", "Heating 120", "Water 30", "Thank you"]))
+    let p = llm_serve.proofread(text, page(["Rent 900", "Heating 120", "Water 30", "Thank you"]), [])
     assert p.text == "<table>\n<tr><td>Rent</td><td>900</td></tr>\n<tr><td>Water</td><td>30</td></tr>\n</table>\n\nHeating 120\n\nThank you"
-    let piped = llm_serve.proofread("| a one | 11 |\n|---|---|\n| b two | 22 |\nend here", page(["a one 11", "lost line 33", "b two 22", "end here"]))
+    let piped = llm_serve.proofread("| a one | 11 |\n|---|---|\n| b two | 22 |\nend here", page(["a one 11", "lost line 33", "b two 22", "end here"]), [])
     assert piped.text == "| a one | 11 |\n|---|---|\n| b two | 22 |\n\nlost line 33\n\nend here"
 }
 
 test "pieces side by side stay in one row" {
     let lines = page(["Start", "Gas", "45.10", "Next row"])
     lines[2].top = lines[1].top
-    assert llm_serve.proofread("Start", lines).text == "Start\n\nGas | 45.10\nNext row"
+    assert llm_serve.proofread("Start", lines, []).text == "Start\n\nGas | 45.10\nNext row"
 }
 
 test "numbers only the model has are pointed out" {
-    let p = llm_serve.proofread("Paid 1,250.00 on 12 May, 7 items", page(["Paid 1,260.00 on 12 May", "7 items"]))
+    let p = llm_serve.proofread("Paid 1,250.00 on 12 May, 7 items", page(["Paid 1,260.00 on 12 May", "7 items"]), [])
     assert p.unsure == ["1,250.00"] && p.added.len() == 0
     // The same digits written otherwise are no disagreement.
-    assert llm_serve.proofread("Paid 1250", page(["Paid 1,250"])).unsure.len() == 0
+    assert llm_serve.proofread("Paid 1250", page(["Paid 1,250"]), []).unsure.len() == 0
 }
 
 test "doubtful lines and scraps aren't added" {
     let lines = page(["Hello there", "smudged words here", "x2", "|"])
     lines[1].sure = 0.3
-    assert llm_serve.proofread("Hello there", lines).added.len() == 0
+    assert llm_serve.proofread("Hello there", lines, []).added.len() == 0
 }
 
 test "an empty text gets all lines, and a page without text changes nothing" {
-    assert llm_serve.proofread("", page(["First line", "Second line"])).text == "First line\nSecond line"
-    assert llm_serve.proofread("Anything 55", []).text == "Anything 55"
+    assert llm_serve.proofread("", page(["First line", "Second line"]), []).text == "First line\nSecond line"
+    assert llm_serve.proofread("Anything 55", [], []).text == "Anything 55"
     assert llm_serve.covered("Anything", []) == 1.0 && llm_serve.covered("", page(["First line"])) == 0.0
 }
 
@@ -63,4 +63,17 @@ test "a text that has nothing to do with the page is noticed" {
     // Not when the recognizer itself is at a loss, as with handwriting.
     for i in 0..lines.len() { lines[i].sure = 0.3 }
     assert !llm_serve.made_up("Warning: this image contains sensitive information, please do not include any", lines)
+}
+
+test "further readers settle a number or point out one that was missed" {
+    let (text, first) = ("Paid 1,250.00 on 12 May", page(["Paid 1,260.00 on 12 May", "Ref 40177"]))
+    // Alone against one reader, then backed by another.
+    assert llm_serve.proofread(text, first, [page(["nothing much"])]).unsure == ["1,250.00"]
+    assert llm_serve.proofread(text, first, [page(["Paid 1250.00"])]).unsure.len() == 0
+    // One reader's number is that reader's word only; two agree.
+    assert llm_serve.proofread(text, first, [page(["Paid 1250.00"])]).missed.len() == 0
+    assert llm_serve.proofread(text, first, [page(["Paid 1,260.00"])]).missed == ["1,260.00"]
+    assert llm_serve.proofread(text, page(["Paid 1,250.00 on 12 May", "00", "see lines2and345"]), [page(["00", "lines2and345"])]).missed.len() == 0
+    // What was added as a line isn't missed any more.
+    assert llm_serve.proofread(text, first, [page(["Ref 40177"])]).missed.len() == 0
 }

@@ -1,0 +1,291 @@
+/// Reads a line of text with a network trained for Tesseract 4 or 5, such as `eng.traineddata`. Those files aren't part of this package.
+///
+/// It gets the same numbers from a network as Tesseract does, to the last one, but reads each letter for itself: it has no dictionary to lean on.
+/// It doesn't find lines on a page.
+namespace tesseract
+
+/// What goes from layer to layer: `deep` numbers from -127 to 127 for each place of a picture, row by row.
+priv struct Sheet { wide: u64, high: u64, deep: u64, cells: Vec<i8> }
+
+/// The numbers Tesseract fills the rim of a picture with: always the same ones, but without a pattern.
+priv struct Dice { seed: u64 }
+@overflow(wrap) priv fn Dice.roll(mut d: Dice) -> i8 {
+    d.seed = d.seed * 6364136223846793005 + 1442695040888963407
+    rounded(254.0 * (d.seed >> 33).to_f64() / 2147483647.0 - 127.0).to_i8()
+}
+
+@inline priv fn rounded(x: f64) -> i32 { if x >= 0.0 { (x + 0.5).to_i32() } else { -((-x + 0.5).to_i32()) } }
+@inline priv fn small(x: f32) -> i8 {
+    let y = x * 127.0
+    std.num.clamp(if y >= 0.0 { (y + 0.5).to_i32() } else { -((-y + 0.5).to_i32()) }, -127, 127).to_i8()
+}
+
+/// Reads a picture of a line, a byte of grey for each pixel, in rows from the top. Returns the text and how sure it is, from 0 to 1.
+///
+/// Light text on dark ground is read as well.
+pub fn Scribe.read(s: Scribe, grey: Vec<u8>, wide: u64, high: u64) -> (str, f64) fails { Error } {
+    if wide == 0 || high == 0 || grey.len() != wide * high { return ("", 0.0) }
+    let line = brought(grey, wide, high, s.high)
+    let w = line.len() / s.high
+    if w < 3 || w > 20_000 { return ("", 0.0) }
+    let (text, sure) = s.said(line, w)?
+    if sure >= 0.7 { return (text, sure) }
+    for i in 0..line.len() { line[i] = 255 - line[i] }
+    let (other, surer) = s.said(line, w)?
+    if surer > sure { (other, surer) } else { (text, sure) }
+}
+
+/// Takes the likeliest output of each step; the same one twice in a row counts once. Following whole paths instead, as Tesseract does, changed
+/// nothing for the better on printed lines.
+priv fn Scribe.said(s: Scribe, line: Vec<u8>, wide: u64) -> (str, f64) fails { Error } {
+    let odds = s.outputs(line, wide)?
+    let n = s.net.gives
+    let (sum, count, before) = (0.0f64, 0u64, s.none)
+    let codes: Vec<u32> = []
+    for t in 0..odds.len() / n {
+        let best: u64 = 0
+        for i in 1..n { if odds[t * n + i] > odds[t * n + best] { best = i } }
+        if best != s.none {
+            if best != before { codes.push(best.to_u32()) }
+            sum += odds[t * n + best].to_f64()
+            count += 1
+        }
+        before = best
+    }
+    (s.spelled_out(codes).trim().clone(), if count == 0 { 0.0 } else { sum / count.to_f64() })
+}
+
+/// The letters that some outputs stand for.
+priv fn Scribe.spelled_out(s: Scribe, codes: Vec<u32>) -> str {
+    let out = ""
+    let code: Vec<u32> = []
+    for c in codes {
+        code.push(c)
+        if s.spelled.get_view(code) is .Some(x) {
+            out.push(x)
+            code.clear()
+        } else if code.len() >= 9 { code.clear() }
+    }
+    out
+}
+
+/// For each step along a line that is already as high as the network wants it, how likely each output is.
+pub fn Scribe.outputs(s: Scribe, line: Vec<u8>, wide: u64) -> Vec<f32> fails { Error } {
+    if line.len() != wide * s.high || wide == 0 { return [] }
+    let (dark, light) = levels(line, wide, s.high)
+    let span = (light - dark) / 2.0
+    if span <= 0.0 { span = 1.0 }
+    let cells: Vec<i8> = Vec.with_capacity(line.len())
+    for p in line {
+        let x = 128.0 * ((p.to_f32() - dark) / span - 1.0)
+        cells.push(std.num.clamp(rounded(x.to_f64()), -127, 127).to_i8())
+    }
+    let d = Dice { seed: dice_of(s.seed) }
+    let _ = d.roll()
+    let odds: Vec<f32> = []
+    let _ = through(s.net, Sheet { wide, high: s.high, deep: 1, cells }, mut d, mut odds)?
+    odds
+}
+@overflow(wrap) priv fn dice_of(n: u64) -> u64 { n * 0x10000001 }
+
+/// How dark the ink is and how light the paper, from the ups and downs along the middle of the line.
+priv fn levels(line: Vec<u8>, wide: u64, high: u64) -> (f32, f32) {
+    let row = high / 2 * wide
+    let (lows, tops): (Vec<u64>, Vec<u64>) = (Vec.filled(256, 0), Vec.filled(256, 0))
+    let (any_low, any_top) = (false, false)
+    for x in 1..std.num.max(wide, 2) - 1 {
+        let (a, b, c) = (line[row + x - 1], line[row + x], line[row + x + 1])
+        if b < a && b <= c || b <= a && b < c { lows[b.to_u64()] += 1; any_low = true }
+        if b > a && b >= c || b >= a && b > c { tops[b.to_u64()] += 1; any_top = true }
+    }
+    if !any_low { lows[0] = 1 }
+    if !any_top { tops[255] = 1 }
+    (share(lows, 0.25).to_f32(), share(tops, 0.75).to_f32())
+}
+/// The value below which this part of all lie, between two whole ones where it falls inside a step.
+priv fn share(counts: Vec<u64>, part: f64) -> f64 {
+    let all: u64 = 0
+    for c in counts { all += c }
+    let target = std.num.clamp(part * all.to_f64(), 1.0, all.to_f64())
+    let (sum, i) = (0u64, 0u64)
+    while i < 256 && sum.to_f64() < target {
+        sum += counts[i]
+        i += 1
+    }
+    if i > 0 { i.to_f64() - (sum.to_f64() - target) / counts[i - 1].to_f64() } else { 0.0 }
+}
+
+priv fn through(l: Layer, x: Sheet, mut d: Dice, mut odds: Vec<f32>) -> Sheet fails { Error } {
+    if x.wide == 0 || x.high == 0 { fail .BadFile { why: "nothing is left of the line on the way" } }
+    match l.kind {
+        "Input" => x.clone(),
+        "Series" => {
+            let now = x.clone()
+            for k in l.inside { now = through(k, now, mut d, mut odds)? }
+            now
+        },
+        "RTLReversed" => turned(through(l.inside[0], turned(x, false), mut d, mut odds)?, false),
+        "XYTranspose" => turned(through(l.inside[0], turned(x, true), mut d, mut odds)?, true),
+        "Convolve" => around(l, x, mut d),
+        "Maxpool" => pooled(l, x),
+        "LSTM" => remembered(l, x, false)?,
+        "SummLSTM" => remembered(l, x, true)?,
+        "Tanh" => {
+            if x.deep != l.takes { fail .BadFile { why: "two layers don't fit together" } }
+            let out: Vec<i8> = Vec.with_capacity(x.wide * x.high * l.gives)
+            let line: Vec<f32> = Vec.filled(l.gives, 0.0f32)
+            let heard: Vec<i8> = Vec.filled(l.weights[0].apart, 0)
+            for t in 0..x.wide * x.high {
+                for i in 0..x.deep { heard[i] = x.cells[t * x.deep + i] }
+                product(l.weights[0], heard, mut line)
+                for v in line { out.push(small(tanh(v))) }
+            }
+            Sheet { wide: x.wide, high: x.high, deep: l.gives, cells: out }
+        },
+        "Softmax" => {
+            if x.deep != l.takes { fail .BadFile { why: "two layers don't fit together" } }
+            let line: Vec<f32> = Vec.filled(l.gives, 0.0f32)
+            let heard: Vec<i8> = Vec.filled(l.weights[0].apart, 0)
+            for t in 0..x.wide * x.high {
+                for i in 0..x.deep { heard[i] = x.cells[t * x.deep + i] }
+                product(l.weights[0], heard, mut line)
+                let top = std.f32.NEG_INFINITY
+                for v in line { top = std.f32.max(top, v) }
+                let sum: f32 = 0.0
+                for i in 0..line.len() { line[i] = std.f32.max(line[i] - top, -86.0).exp(); sum += line[i] }
+                for v in line { odds.push(v / sum) }
+            }
+            Sheet { wide: x.wide, high: x.high, deep: 0, cells: [] }
+        },
+        _ => fail .Unsupported { what: "a layer of kind ${l.kind}" },
+    }
+}
+
+/// Back to front, or with rows and columns swapped.
+priv fn turned(x: Sheet, swap: bool) -> Sheet {
+    let out: Vec<i8> = Vec.with_capacity(x.cells.len())
+    let (w, h) = if swap { (x.high, x.wide) } else { (x.wide, x.high) }
+    for r in 0..h { for c in 0..w {
+        let t = if swap { c * x.wide + r } else { r * x.wide + x.wide - 1 - c }
+        for v in x.cells[t * x.deep..(t + 1) * x.deep] { out.push(v) }
+    } }
+    Sheet { wide: w, high: h, deep: x.deep, cells: out }
+}
+
+/// Puts what is around each place next to each other, column by column.
+priv fn around(l: Layer, x: Sheet, mut d: Dice) -> Sheet {
+    let out: Vec<i8> = Vec.with_capacity(x.wide * x.high * l.gives)
+    for r in 0..x.high { for c in 0..x.wide {
+        for i in 0..2 * l.across + 1 { for k in 0..2 * l.down + 1 {
+            let inside = c + i >= l.across && c + i - l.across < x.wide && r + k >= l.down && r + k - l.down < x.high
+            if inside {
+                let t = (r + k - l.down) * x.wide + c + i - l.across
+                for v in x.cells[t * x.deep..(t + 1) * x.deep] { out.push(v) }
+            } else { for _ in 0..x.deep { out.push(d.roll()) } }
+        } }
+    } }
+    Sheet { wide: x.wide, high: x.high, deep: x.deep * (2 * l.across + 1) * (2 * l.down + 1), cells: out }
+}
+
+priv fn pooled(l: Layer, x: Sheet) -> Sheet {
+    let (w, h) = (x.wide / std.num.max(l.across, 1), x.high / std.num.max(l.down, 1))
+    let out: Vec<i8> = Vec.with_capacity(w * h * x.deep)
+    for r in 0..h { for c in 0..w { for k in 0..x.deep {
+        let top: i8 = -127
+        for i in 0..l.down { for j in 0..l.across { top = std.num.max(top, x.cells[((r * l.down + i) * x.wide + c * l.across + j) * x.deep + k]) } }
+        out.push(top)
+    } } }
+    Sheet { wide: w, high: h, deep: x.deep, cells: out }
+}
+
+/// A long short-term memory along each row; with `last`, only what it has at the row's end counts.
+priv fn remembered(l: Layer, x: Sheet, last: bool) -> Sheet fails { Error } {
+    if x.deep != l.takes { fail .BadFile { why: "two layers don't fit together" } }
+    let n = l.gives
+    let out: Vec<i8> = Vec.with_capacity(x.wide * x.high * n)
+    let heard: Vec<i8> = Vec.filled(l.weights[0].apart, 0)
+    let held: Vec<f32> = Vec.filled(n, 0.0f32)
+    let (new, take, keep, give) = (held.clone(), held.clone(), held.clone(), held.clone())
+    for r in 0..x.high {
+        for i in 0..n { held[i] = 0.0; heard[x.deep + i] = 0 }
+        for c in 0..x.wide {
+            let t = r * x.wide + c
+            for i in 0..x.deep { heard[i] = x.cells[t * x.deep + i] }
+            product(l.weights[0], heard, mut new)
+            product(l.weights[1], heard, mut take)
+            product(l.weights[2], heard, mut keep)
+            product(l.weights[3], heard, mut give)
+            for i in 0..n {
+                held[i] = std.f32.min(std.f32.max(held[i] * logistic(keep[i]) + tanh(new[i]) * logistic(take[i]), -100.0), 100.0)
+                heard[x.deep + i] = small(tanh(held[i]) * logistic(give[i]))
+            }
+            if !last || c + 1 == x.wide { for i in 0..n { out.push(heard[x.deep + i]) } }
+        }
+    }
+    Sheet { wide: if last { 1 } else { x.wide }, high: x.high, deep: n, cells: out }
+}
+
+/// What a layer's weights make of some numbers, which are filled up to a multiple of 16 like the rows.
+priv fn product(w: Weights, x: [i8], mut out: Vec<f32>) {
+    let cells: [i8] = w.cells.view_of()
+    for r in 0..w.rows {
+        let sum = std.simd.i32x4.splat(0)
+        let i: u64 = 0
+        while i < w.apart {
+            sum = std.simd.i8x16.sdot(sum, std.simd.i8x16.load_slice(cells, r * w.apart + i), std.simd.i8x16.load_slice(x, i))
+            i += 16
+        }
+        out[r] = (std.simd.i32x4.reduce_add(sum) + w.plus[r]).to_f32() * w.scales[r]
+    }
+}
+
+@inline priv fn tanh(x: f32) -> f32 { x.to_f64().tanh().to_f32() }
+@inline priv fn logistic(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+
+/// A line in another height, each new pixel the average of what it covers, or between its neighbours when it grows.
+priv fn brought(grey: Vec<u8>, wide: u64, high: u64, to: u64) -> Vec<u8> {
+    if high == to { return grey.clone() }
+    let by = high.to_f64() / to.to_f64()
+    let w = std.num.max((wide.to_f64() / by).round(), 1.0).to_u64()
+    let (cols, rows) = (covers(wide, w), covers(high, to))
+    // First along the rows, then down the columns.
+    let mid: Vec<f32> = Vec.with_capacity(w * high)
+    for r in 0..high { for c in cols {
+        let (from, shares) = c
+        let v: f32 = 0.0
+        for i in 0..shares.len() { v += shares[i] * grey[r * wide + from + i].to_f32() }
+        mid.push(v)
+    } }
+    let out: Vec<u8> = Vec.with_capacity(w * to)
+    for r in rows {
+        let (from, shares) = r
+        for c in 0..w {
+            let v: f32 = 0.0
+            for i in 0..shares.len() { v += shares[i] * mid[(from + i) * w + c] }
+            out.push(std.num.clamp(v.round().to_i32(), 0, 255).to_u8())
+        }
+    }
+    out
+}
+
+/// For each of `to` places the first of `from` places that goes into it, and the share of that one and the ones after it.
+priv fn covers(from: u64, to: u64) -> Vec<(u64, Vec<f32>)> {
+    let by = from.to_f64() / to.to_f64()
+    let reach = std.num.max(by, 1.0)
+    let out: Vec<(u64, Vec<f32>)> = []
+    for i in 0..to {
+        let middle = (i.to_f64() + 0.5) * by - 0.5
+        let first = std.num.max((middle - reach).ceil(), 0.0).to_u64()
+        let end = std.num.min((middle + reach).floor().to_u64() + 1, from)
+        let shares: Vec<f32> = []
+        let all: f32 = 0.0
+        for k in first..end {
+            let s = std.f32.max((1.0 - (k.to_f64() - middle).abs() / reach).to_f32(), 0.0)
+            shares.push(s)
+            all += s
+        }
+        for k in 0..shares.len() { shares[k] = shares[k] / all }
+        out.push((first, shares))
+    }
+    out
+}

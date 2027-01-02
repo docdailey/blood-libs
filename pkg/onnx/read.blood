@@ -1,0 +1,188 @@
+/// Takes apart the file: a few kinds of message in Protocol Buffers' format.
+namespace onnx
+
+/// Reads one message of `all`, from `at` up to `end`.
+@derive(Copy) priv struct Fields { at: u64, end: u64 }
+
+/// One field: its number, its value if it is a number, and where its bytes are if it has any.
+@derive(Copy) priv struct Field { number: u64, value: u64, from: u64, to: u64 }
+
+priv fn number_at(all: [u8], mut f: Fields) -> u64 fails { Error } {
+    let out: u64 = 0
+    for k in 0..10u64 {
+        if f.at >= f.end { fail .BadFile { why: "it ends too early" } }
+        let b = all[f.at].to_u64()
+        f.at += 1
+        if k == 9 && b > 1 { fail .BadFile { why: "a number is too long" } }
+        out |= (b & 127) << 7 * k
+        if b < 128 { return out }
+    }
+    fail .BadFile { why: "a number is too long" }
+}
+
+priv fn next_field(all: [u8], mut f: Fields) -> Option<Field> fails { Error } {
+    if f.at >= f.end { return .None }
+    let key = number_at(all, mut f)?
+    let n: u64 = match key & 7 {
+        0 => return .Some(Field { number: key >> 3, value: number_at(all, mut f)?, from: 0, to: 0 }),
+        1 => 8,
+        2 => number_at(all, mut f)?,
+        5 => 4,
+        _ => fail .BadFile { why: "it isn't an ONNX file" },
+    }
+    if n > f.end - f.at { fail .BadFile { why: "it ends too early" } }
+    let from = f.at
+    f.at += n
+    .Some(Field { number: key >> 3, value: 0, from, to: from + n })
+}
+
+priv fn inside(f: Field) -> Fields { Fields { at: f.from, end: f.to } }
+priv fn text_of(all: [u8], f: Field) -> str fails { Error } { std.text.from_utf8_slice(all[f.from..f.to]) catch { std.Malformed { .. } => fail .BadFile { why: "a name isn't text" } } }
+
+priv fn bits_at(all: [u8], at: u64) -> u32 { all[at].to_u32() | all[at + 1].to_u32() << 8 | all[at + 2].to_u32() << 16 | all[at + 3].to_u32() << 24 }
+priv fn float_at(all: [u8], at: u64) -> f32 { std.f32.from_bits(bits_at(all, at)) }
+
+/// A list of whole numbers comes as one field for each, or all in one.
+priv fn push_numbers(all: [u8], f: Field, mut out: Vec<i64>) fails { Error } {
+    if f.to == 0 {
+        out.push(signed(f.value))
+        return
+    }
+    let part = inside(f)
+    while part.at < part.end { out.push(signed(number_at(all, mut part)?)) }
+}
+@overflow(wrap) priv fn signed(x: u64) -> i64 { if x >> 63 == 1 { -((~x).to_i64()) - 1 } else { x.to_i64() } }
+
+priv fn tensor_of(all: [u8], f: Field) -> (str, Tensor) fails { Error } {
+    let part = inside(f)
+    let (name, kind) = ("", 0u64)
+    let dims: Vec<i64> = []
+    let out = Tensor { dims: [] }
+    let raw: Option<Field> = .None
+    while next_field(all, mut part)? is .Some(x) {
+        match x.number {
+            1 => push_numbers(all, x, mut dims)?,
+            2 => { kind = x.value },
+            4 => { if x.to == 0 { fail .BadFile { why: "numbers come in a way that isn't known here" } }; for i in 0..(x.to - x.from) / 4 { out.floats.push(float_at(all, x.from + 4 * i)) } },
+            7 => push_numbers(all, x, mut out.whole)?,
+            8 => { name = text_of(all, x)? },
+            9 => { raw = .Some(x) },
+            _ => {},
+        }
+    }
+    let n: u64 = 1
+    for d in dims {
+        if d < 0 || d > 1_000_000_000 || n > 1_000_000_000 { fail .BadFile { why: "$name has an impossible size" } }
+        out.dims.push(d.to_u64())
+        n *= d.to_u64()
+    }
+    if raw is .Some(r) {
+        let size = (r.to - r.from) / std.num.max(n, 1)
+        if size * n != r.to - r.from { fail .BadFile { why: "$name isn't as large as it says" } }
+        match (kind, size) {
+            (1, 4) => { for i in 0..n { out.floats.push(float_at(all, r.from + 4 * i)) } },
+            (6, 4) => { for i in 0..n { let b = bits_at(all, r.from + 4 * i); out.whole.push(signed(b.to_u64() | (if b >> 31 == 1 { 0xFFFF_FFFF_0000_0000 } else { 0u64 }))) } },
+            (7, 8) => { for i in 0..n { out.whole.push(signed(bits_at(all, r.from + 8 * i).to_u64() | bits_at(all, r.from + 8 * i + 4).to_u64() << 32)) } },
+            _ => { if n > 0 { fail .BadFile { why: "$name holds numbers of kind $kind, which isn't known here" } } },
+        }
+    }
+    if kind != 1 && kind != 6 && kind != 7 || (if kind == 1 { out.floats.len() } else { out.whole.len() }) != n { fail .BadFile { why: "$name holds numbers of kind $kind in a way that isn't known here" } }
+    out.is_whole = kind != 1
+    (name, out)
+}
+
+priv fn step_of(all: [u8], f: Field, mut slots: Map<str, u64>) -> Step fails { Error } {
+    let part = inside(f)
+    let s = Step { kind: "" }
+    while next_field(all, mut part)? is .Some(x) {
+        match x.number {
+            // An input without a name is one that was left out.
+            1 => { let n = text_of(all, x)?; s.from.push(if n.is_empty() { std.u64.MAX } else { slot_of(mut slots, n) }) },
+            2 => { let n = text_of(all, x)?; s.to.push(slot_of(mut slots, n)) },
+            4 => { s.kind = text_of(all, x)? },
+            5 => {
+                let a = inside(x)
+                let name = ""
+                let one = Setting {}
+                while next_field(all, mut a)? is .Some(y) {
+                    match y.number {
+                        1 => { name = text_of(all, y)? },
+                        2 => { one.float = float_at(all, y.from) },
+                        3 => { one.whole = signed(y.value) },
+                        4 => { one.text = std.text.from_utf8_slice(all[y.from..y.to]) catch { std.Malformed { .. } => "?" } },
+                        5 => { let (_, t) = tensor_of(all, y)?; one.tensor = .Some(t) },
+                        8 => push_numbers(all, y, mut one.list)?,
+                        _ => {},
+                    }
+                }
+                s.settings.insert(name, move one)
+            },
+            _ => {},
+        }
+    }
+    s
+}
+
+priv fn slot_of(mut slots: Map<str, u64>, name: str) -> u64 {
+    if slots.lookup(name) is .Some(i) { return i }
+    let i = slots.len()
+    slots.insert(name.clone(), i)
+    i
+}
+
+/// Reads a network from the contents of an ONNX file. One that needs something this package can't do is refused here, not when it runs.
+pub fn Net.open(bytes: [u8]) -> Net fails { Error } {
+    let top = Fields { at: 0, end: bytes.len() }
+    let net = Net {}
+    let slots: Map<str, u64> = Map.new()
+    let graphs: u64 = 0
+    while next_field(bytes, mut top)? is .Some(f) {
+        if f.number == 14 && f.to > 0 {
+            let part = inside(f)
+            let (k, v) = ("", "")
+            while next_field(bytes, mut part)? is .Some(x) { if x.number == 1 { k = text_of(bytes, x)? } else if x.number == 2 { v = text_of(bytes, x)? } }
+            net.notes.insert(k, v)
+        }
+        if f.number != 7 { continue }
+        graphs += 1
+        let graph = inside(f)
+        let inputs: Vec<u64> = []
+        while next_field(bytes, mut graph)? is .Some(x) {
+            match x.number {
+                1 => {
+                    let s = step_of(bytes, x, mut slots)?
+                    if s.kind == "Constant" {
+                        let found: Option<Tensor> = if s.settings.get_view("value") is .Some(v) { v.tensor.clone() } else { .None }
+                        let .Some(t) = found else { fail .BadFile { why: "a constant has no value" } }
+                        if s.to.len() != 1 { fail .BadFile { why: "a constant has no name" } }
+                        net.fixed.insert(s.to[0], t)
+                    } else {
+                        if !is_known(s.kind) { fail .Unsupported { what: s.kind.clone() } }
+                        net.steps.push(s)
+                    }
+                },
+                5 => { let (name, t) = tensor_of(bytes, x)?; net.fixed.insert(slot_of(mut slots, name), t) },
+                11 | 12 => {
+                    let part = inside(x)
+                    while next_field(bytes, mut part)? is .Some(y) {
+                        if y.number == 1 { let i = slot_of(mut slots, text_of(bytes, y)?); if x.number == 11 { inputs.push(i) } else { net.outputs.push(i) } }
+                    }
+                },
+                _ => {},
+            }
+        }
+        for i in inputs { if !net.fixed.contains(i) { net.inputs.push(i) } }
+    }
+    if graphs != 1 || net.steps.len() == 0 || net.inputs.len() != 1 || net.outputs.len() == 0 { fail .BadFile { why: "it isn't a network with one input" } }
+    net.slots = slots.len()
+    // After which step nobody needs a result any more.
+    net.last = Vec.filled(net.slots, 0)
+    for i in 0..net.steps.len() { for s in net.steps[i].from { if s < net.slots { net.last[s] = i } } }
+    for o in net.outputs { net.last[o] = std.u64.MAX }
+    net
+}
+
+priv fn is_known(kind: str) -> bool {
+    for k in KNOWN { if k == kind { return true } }
+    false
+}

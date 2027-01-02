@@ -73,7 +73,7 @@ pub fn rut(ids: [u32]) -> u64 {
 }
 
 /// One page read.
-priv struct Leaf { text: str = "", made: u64 = 0, asked: u64 = 0, why: str = "", ended: str = "stop", added: Vec<str> = [], unsure: Vec<str> = [] }
+priv struct Leaf { text: str = "", made: u64 = 0, asked: u64 = 0, why: str = "", ended: str = "stop", added: Vec<str> = [], unsure: Vec<str> = [], missed: Vec<str> = [] }
 
 /// How often a page is taken up again after the model went round in circles.
 priv const PICKUPS: u64 = 4
@@ -81,7 +81,7 @@ priv const PICKUPS: u64 = 4
 priv const ENOUGH: f64 = 0.9
 
 /// Has the model read one page, and checks what it says.
-priv fn leaf(shop: Shop, scan: Scan, page: u64, room: u64, jobs: std.sync.Channel<Job>) -> Leaf needs { media.Driver, vision.Reader } {
+priv fn leaf(shop: Shop, scan: Scan, page: u64, room: u64, jobs: std.sync.Channel<Job>) -> Leaf needs { media.Driver, vision.Reader, std.tasks.Tasks, onnx.Accelerate } {
     let .Some(eye) = shop.sight else { return Leaf { why: "this model can't see" } }
     let how = scan.how.clone()
     how.pages = [page]
@@ -89,7 +89,13 @@ priv fn leaf(shop: Shop, scan: Scan, page: u64, room: u64, jobs: std.sync.Channe
     try {
         // Only now, so that a long document isn't in memory as pixels all at once.
         let sketches = llm_metal.sketch(eye, scan.bytes, how)?
-        let first = written_by(shop, scan, sketches, jobs)?
+        // The model is on the GPU, so the processor can read along meanwhile.
+        let (first, along) = scope {
+            let other = fork { if scan.proof && sketches.len() == 1 { also_in(shop, sketches[0].view) } else { [] } }
+            errdefer std.tasks.Task.cancel(move other)
+            let w = written_by(shop, scan, sketches, jobs)?
+            (w, std.tasks.Task.join_ok(move other))
+        }
         if !first.why.is_empty() || !scan.proof || sketches.len() != 1 { return first }
         let lines = found_in(sketches[0].view)
         let doubt = made_up(first.text, lines) || lines.len() == 0 && words_of(first.text).len() >= 10
@@ -112,10 +118,11 @@ priv fn leaf(shop: Shop, scan: Scan, page: u64, room: u64, jobs: std.sync.Channe
             let empty = lines.len() == 0 && llm_metal.ink(others[0].view.pixels) < 0.01 && words_of(best.text).len() >= 10
             if empty || made_up(best.text, lines) { best.text = "" }
         }
-        let p = proofread(best.text, lines)
+        let p = proofread(best.text, lines, along)
         best.text = p.text.clone()
         best.added = p.added.clone()
         if lines.len() > 0 { best.unsure = p.unsure.clone() }
+        best.missed = p.missed.clone()
         best
     } catch {
         llm.Error.BadPicture { why } => Leaf { why },
@@ -127,6 +134,31 @@ priv fn leaf(shop: Shop, scan: Scan, page: u64, room: u64, jobs: std.sync.Channe
 /// The lines the system's recognizer finds; none if it fails, as the model's text is then all there is.
 priv fn found_in(v: llm_metal.View) -> Vec<vision.Line> needs { vision.Reader } {
     vision.Reader.read(v.pixels, v.across, v.down, vision.Options {}) catch { vision.Error.BadSize => [], vision.Error.Failed => [] }
+}
+
+/// What further readers find, a list for each. A reader that fails has nothing to say.
+priv fn also_in(shop: Shop, v: llm_metal.View) -> Vec<Vec<vision.Line>> needs { std.tasks.Tasks, onnx.Accelerate } {
+    let .Some(r) = shop.readers else { return [] }
+    let p = ppocr.Picture { pixels: v.pixels.clone(), wide: v.across, high: v.down }
+    let places = r.finder.find(p) catch { _ => return [] }
+    let read = std.tasks.for_n_bounded(places.len(), AT_ONCE) { i =>
+        let line = p.cut(places[i])
+        let first: (str, f64) = r.paddle.read(line) catch { _ => ("", 0.0) }
+        let second: (str, f64) = if r.tesseract is .Some(t) { t.read(grey_of(line), line.wide, line.high) catch { _ => ("", 0.0) } } else { ("", 0.0) }
+        let ((text, sure), (other, surer)) = (first, second)
+        [vision.Line { text, sure }, vision.Line { text: other, sure: surer }]
+    }
+    let out: Vec<Vec<vision.Line>> = [[], []]
+    for pair in read { for i in 0..2u64 { if pair[i].sure >= 0.5 { out[i].push(pair[i].clone()) } } }
+    out
+}
+/// Lines of one page that are read at the same time.
+priv const AT_ONCE: u64 = 8
+
+priv fn grey_of(p: ppocr.Picture) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(p.wide * p.high)
+    for i in 0..p.wide * p.high { out.push((p.pixels[4 * i].to_u32() * 77 + p.pixels[4 * i + 1].to_u32() * 150 + p.pixels[4 * i + 2].to_u32() * 29 >> 8).to_u8()) }
+    out
 }
 
 /// What the model writes for a page.
@@ -205,7 +237,7 @@ pub fn unfenced(text: str) -> str {
     if inner.contains("```") { t } else { inner }
 }
 
-priv fn transcribe(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.tasks.Tasks, media.Driver, vision.Reader } {
+priv fn transcribe(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.tasks.Tasks, media.Driver, vision.Reader, onnx.Accelerate } {
     let (scan, sizes) = try {
         let found = Scan.from_json(body)?
         if shop.sight.is_none() { fail Refused.Bad { why: "this model can't see, or was started without its picture encoder" } }
@@ -234,7 +266,7 @@ priv fn transcribe(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel
         made += r.made
         let (w, h) = sizes[pages[i]]
         // Not part of Mistral's form, whose readers pass over it.
-        let checked = if scan.proof { ",\"proof\":{\"added\":[${std.text.join([quoted(x) for x in r.added], ",")}],\"unsure\":[${std.text.join([quoted(x) for x in r.unsure], ",")}]}" } else { "" }
+        let checked = if scan.proof { ",\"proof\":{\"added\":[${std.text.join([quoted(x) for x in r.added], ",")}],\"unsure\":[${std.text.join([quoted(x) for x in r.unsure], ",")}],\"missed\":[${std.text.join([quoted(x) for x in r.missed], ",")}]}" } else { "" }
         out.push("{\"index\":${pages[i]},\"markdown\":${quoted(r.text)},\"images\":[],\"dimensions\":{\"dpi\":72,\"width\":$w,\"height\":$h},\"finish_reason\":\"${r.ended}\"$checked}")
     }
     reply(fd, 200, "{\"object\":\"ocr\",\"model\":${quoted(shop.name)},\"pages\":[${std.text.join(out, ",")}],\"usage_info\":{\"pages_processed\":${pages.len()},\"doc_size_bytes\":${scan.bytes.len()},\"prompt_tokens\":$asked,\"completion_tokens\":$made}}")

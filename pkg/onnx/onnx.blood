@@ -1,0 +1,272 @@
+/// Runs small neural networks from ONNX files on the processor.
+///
+/// It knows the steps that networks for finding and reading text are made of, and refuses others when a file is opened. Pictures go in as
+/// 1 x channels x height x width.
+namespace onnx
+
+@derive(Eq, Show) pub enum Error {
+    BadFile { why: str }
+    /// A kind of step, or a way of using it, that this package can't do.
+    Unsupported { what: str }
+    /// Sizes that don't go together, in a step of this kind.
+    BadShape { what: str }
+}
+
+/// Numbers in any number of dimensions, the last one closest together.
+pub struct Tensor {
+    pub dims: Vec<u64>
+    pub floats: Vec<f32> = []
+    /// Sizes and places are whole numbers and have no `floats`.
+    pub whole: Vec<i64> = []
+    pub is_whole: bool = false
+}
+
+pub fn Tensor.of(dims: Vec<u64>, floats: Vec<f32>) -> Tensor { Tensor { dims: dims.clone(), floats: floats.clone() } }
+pub fn Tensor.len(t: Tensor) -> u64 {
+    let n: u64 = 1
+    for d in t.dims { n *= d }
+    n
+}
+
+priv struct Setting { float: f32 = 0.0, whole: i64 = 0, text: str = "", list: Vec<i64> = [], tensor: Option<Tensor> = .None }
+priv struct Step { kind: str, from: Vec<u64> = [], to: Vec<u64> = [], settings: Map<str, Setting> = Map.new() }
+
+/// A network. Several tasks can run it at once.
+pub struct Net {
+    priv steps: Vec<Step> = []
+    priv fixed: Map<u64, Tensor> = Map.new()
+    priv inputs: Vec<u64> = []
+    priv outputs: Vec<u64> = []
+    priv slots: u64 = 0
+    priv last: Vec<u64> = []
+    /// What the file says about itself, by name.
+    pub notes: Map<str, str> = Map.new()
+}
+
+/// The matrix routines of macOS. Provide it once, near `main`.
+pub shareable extern service Accelerate {
+    priv fn sgemm(order: i32, ta: i32, tb: i32, m: i32, n: i32, k: i32, alpha: f32, @ptr a: [f32], lda: i32, @ptr b: [f32], ldb: i32, beta: f32, @ptr mut c: [f32], ldc: i32) = "cblas_sgemm";
+}
+
+priv const KNOWN: [str; 29] = ["Conv", "ConvTranspose", "BatchNormalization", "Mul", "Add", "Sub", "Div", "Pow", "Sqrt", "Clip", "Relu", "HardSigmoid", "Sigmoid", "GlobalAveragePool", "AveragePool", "MaxPool", "Resize", "Concat", "Shape", "Cast", "Slice", "Reshape", "Transpose", "ReduceMean", "MatMul", "Squeeze", "Unsqueeze", "Softmax", "Identity"]
+
+/// `c` = `a` times `b`: `m` rows of `k`, and `k` rows of `n`.
+priv fn times(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64) needs { Accelerate } requires a.len() >= m * k && b.len() >= k * n && c.len() >= m * n {
+    if m == 0 || n == 0 || k == 0 { return }
+    Accelerate.sgemm(101, 111, 111, m.to_i32(), n.to_i32(), k.to_i32(), 1.0, a, k.to_i32(), b, n.to_i32(), 0.0, mut c, n.to_i32())
+}
+
+priv fn list_in(s: Step, name: str) -> Vec<i64> { if s.settings.get_view(name) is .Some(x) { x.list.clone() } else { [] } }
+priv fn whole_in(s: Step, name: str, other: i64) -> i64 { if s.settings.get_view(name) is .Some(x) { x.whole } else { other } }
+priv fn float_in(s: Step, name: str, other: f32) -> f32 { if s.settings.get_view(name) is .Some(x) { x.float } else { other } }
+
+/// Which dimension an axis is that may count from the end.
+priv fn axis_of(a: i64, n: u64, what: str) -> u64 fails { Error } {
+    let x = if a < 0 { a + n.to_i64() } else { a }
+    if x < 0 || x >= n.to_i64() { fail .BadShape { what: what.clone() } }
+    x.to_u64()
+}
+
+/// Puts a picture or other numbers through the network. Returns what it gives, in the order of the file.
+pub fn Net.run(net: Net, x: Tensor) -> Vec<Tensor> needs { Accelerate } fails { Error } {
+    if x.floats.len() != x.len() { fail .BadShape { what: "the input" } }
+    let held: Vec<Option<Tensor>> = [.None for _ in 0..net.slots]
+    held[net.inputs[0]] = .Some(x.clone())
+    for i in 0..net.steps.len() {
+        let s = net.steps[i]
+        let made = {
+            let from: Vec<u64> = []
+            for f in s.from {
+                if f != std.u64.MAX && !net.fixed.contains(f) && held[f].is_none() { fail .BadFile { why: "a step uses what isn't there yet" } }
+                from.push(f)
+            }
+            step(net, s, held)?
+        }
+        if s.to.len() == 0 { fail .BadFile { why: "a step gives nothing" } }
+        held[s.to[0]] = .Some(made)
+        for f in s.from { if f < net.slots && net.last[f] == i { held[f] = .None } }
+    }
+    let out: Vec<Tensor> = []
+    for o in net.outputs {
+        if held[o] is .Some(t) { out.push(t.clone()) } else { fail .BadFile { why: "a result is never made" } }
+    }
+    out
+}
+
+/// What goes into a step as its `i`th input.
+priv fn input(net: Net, s: Step, held: Vec<Option<Tensor>>, i: u64) -> view Tensor fails { Error } {
+    if i >= s.from.len() || s.from[i] == std.u64.MAX { fail .BadFile { why: "${s.kind} lacks an input" } }
+    if net.fixed.get_view(s.from[i]) is .Some(t) { return t }
+    if held[s.from[i]] is .Some(t) { return t }
+    fail .BadFile { why: "${s.kind} lacks an input" }
+}
+
+priv fn step(net: Net, s: Step, held: Vec<Option<Tensor>>) -> Tensor needs { Accelerate } fails { Error } {
+    let a = input(net, s, held, 0)?
+    match s.kind {
+        "Conv" => conv(s, a, input(net, s, held, 1)?, if s.from.len() > 2 { input(net, s, held, 2)?.floats.clone() } else { [] })?,
+        "ConvTranspose" => spread(s, a, input(net, s, held, 1)?, if s.from.len() > 2 { input(net, s, held, 2)?.floats.clone() } else { [] })?,
+        "BatchNormalization" => normal(s, a, input(net, s, held, 1)?, input(net, s, held, 2)?, input(net, s, held, 3)?, input(net, s, held, 4)?)?,
+        "Mul" => both(.Mul, a, input(net, s, held, 1)?)?,
+        "Add" => both(.Add, a, input(net, s, held, 1)?)?,
+        "Sub" => both(.Sub, a, input(net, s, held, 1)?)?,
+        "Div" => both(.Div, a, input(net, s, held, 1)?)?,
+        "Pow" => {
+            let p = input(net, s, held, 1)?
+            if p.floats.len() != 1 || p.floats[0] != 2.0 { fail .Unsupported { what: "Pow other than squares" } }
+            both(.Mul, a, a)?
+        },
+        "Sqrt" => each(a) { x => x.sqrt() },
+        "Relu" => held_in(a, 1.0, 0.0, 0.0, std.f32.INFINITY),
+        "Clip" => {
+            let (lo, hi) = (float_in(s, "min", std.f32.NEG_INFINITY), float_in(s, "max", std.f32.INFINITY))
+            if s.from.len() > 1 && s.from[1] != std.u64.MAX { lo = one_of(input(net, s, held, 1)?)? }
+            if s.from.len() > 2 && s.from[2] != std.u64.MAX { hi = one_of(input(net, s, held, 2)?)? }
+            if !(lo <= hi) { fail .BadShape { what: "Clip" } }
+            held_in(a, 1.0, 0.0, lo, hi)
+        },
+        "HardSigmoid" => held_in(a, float_in(s, "alpha", 0.2), float_in(s, "beta", 0.5), 0.0, 1.0),
+        "Sigmoid" => each(a) { x => 1.0 / (1.0 + std.f32.exp(-x)) },
+        "GlobalAveragePool" => {
+            let (n, c, h, w) = four(a, "GlobalAveragePool")?
+            let out: Vec<f32> = Vec.with_capacity(n * c)
+            for i in 0..n * c { out.push(sum(a.floats[i * h * w..(i + 1) * h * w]) / (h * w).to_f32()) }
+            Tensor { dims: [n, c, 1, 1], floats: out }
+        },
+        "AveragePool" => pool(s, a, false)?,
+        "MaxPool" => pool(s, a, true)?,
+        "Resize" => resize(s, a, if s.from.len() > 2 && s.from[2] != std.u64.MAX { input(net, s, held, 2)?.floats.clone() } else { [] }, if s.from.len() > 3 && s.from[3] != std.u64.MAX { input(net, s, held, 3)?.whole.clone() } else { [] })?,
+        "Concat" => {
+            let axis = axis_of(whole_in(s, "axis", 0), a.dims.len(), "Concat")?
+            let out = Tensor { dims: a.dims.clone(), is_whole: a.is_whole }
+            out.dims[axis] = 0
+            let before: u64 = 1
+            for d in 0..axis { before *= a.dims[d] }
+            for i in 0..s.from.len() {
+                let t = input(net, s, held, i)?
+                if t.dims.len() != a.dims.len() || t.is_whole != a.is_whole { fail .BadShape { what: "Concat" } }
+                for d in 0..t.dims.len() { if d != axis && t.dims[d] != a.dims[d] { fail .BadShape { what: "Concat" } } }
+                out.dims[axis] += t.dims[axis]
+            }
+            for b in 0..before { for i in 0..s.from.len() {
+                let t = input(net, s, held, i)?
+                let n = t.len() / before
+                if t.is_whole { for k in b * n..(b + 1) * n { out.whole.push(t.whole[k]) } } else { for k in b * n..(b + 1) * n { out.floats.push(t.floats[k]) } }
+            } }
+            out
+        },
+        "Shape" => Tensor { dims: [a.dims.len()], whole: [d.to_i64() for d in a.dims], is_whole: true },
+        "Cast" => {
+            let to = whole_in(s, "to", 1)
+            if to == 1 { if a.is_whole { Tensor { dims: a.dims.clone(), floats: [x.to_f32() for x in a.whole] } } else { Tensor { dims: a.dims.clone(), floats: a.floats.clone() } } } else if to == 6 || to == 7 {
+                if a.is_whole { Tensor { dims: a.dims.clone(), whole: a.whole.clone(), is_whole: true } } else { Tensor { dims: a.dims.clone(), whole: [x.to_i64() for x in a.floats], is_whole: true } }
+            } else { fail .Unsupported { what: "Cast to kind $to" } }
+        },
+        "Slice" => {
+            let axes = if s.from.len() > 3 { input(net, s, held, 3)?.whole.clone() } else { [i.to_i64() for i in 0..input(net, s, held, 1)?.whole.len()] }
+            if s.from.len() > 4 { for x in input(net, s, held, 4)?.whole { if x != 1 { fail .Unsupported { what: "Slice with gaps" } } } }
+            part(a, input(net, s, held, 1)?.whole, input(net, s, held, 2)?.whole, axes)?
+        },
+        "Reshape" => reshape(a, input(net, s, held, 1)?.whole)?,
+        "Transpose" => turn(a, list_in(s, "perm"))?,
+        "ReduceMean" => {
+            let n = a.dims.len()
+            let axes = list_in(s, "axes")
+            if axes.len() != 1 || axis_of(axes[0], n, "ReduceMean")? != n - 1 { fail .Unsupported { what: "ReduceMean over other than the last dimension" } }
+            let w = a.dims[n - 1]
+            if w == 0 { fail .BadShape { what: "ReduceMean" } }
+            let dims = a.dims.clone()
+            if whole_in(s, "keepdims", 1) == 1 { dims[n - 1] = 1 } else { dims.truncate(n - 1) }
+            Tensor { dims, floats: [sum(a.floats[i * w..(i + 1) * w]) / w.to_f32() for i in 0..a.floats.len() / w] }
+        },
+        "MatMul" => product(a, input(net, s, held, 1)?)?,
+        "Squeeze" | "Unsqueeze" => {
+            let axes = if s.from.len() > 1 { input(net, s, held, 1)?.whole.clone() } else { list_in(s, "axes") }
+            let out = a.to_owned()
+            if s.kind == "Squeeze" {
+                let gone: Vec<u64> = []
+                for x in axes { gone.push(axis_of(x, a.dims.len(), "Squeeze")?) }
+                out.dims = []
+                for d in 0..a.dims.len() {
+                    if axes.len() == 0 && a.dims[d] == 1 { continue }
+                    if gone.contains(d) { if a.dims[d] != 1 { fail .BadShape { what: "Squeeze" } } } else { out.dims.push(a.dims[d]) }
+                }
+            } else {
+                let n = a.dims.len() + axes.len()
+                let fresh: Vec<u64> = []
+                for x in axes { fresh.push(axis_of(x, n, "Unsqueeze")?) }
+                out.dims = []
+                let k: u64 = 0
+                for d in 0..n { if fresh.contains(d) { out.dims.push(1) } else { if k >= a.dims.len() { fail .BadShape { what: "Unsqueeze" } }; out.dims.push(a.dims[k]); k += 1 } }
+            }
+            out
+        },
+        "Softmax" => {
+            let n = a.dims.len()
+            if axis_of(whole_in(s, "axis", -1), n, "Softmax")? != n - 1 { fail .Unsupported { what: "Softmax over other than the last dimension" } }
+            let w = a.dims[n - 1]
+            let out = a.to_owned()
+            for i in 0..a.floats.len() / std.num.max(w, 1) {
+                let most = std.f32.NEG_INFINITY
+                for k in i * w..(i + 1) * w { most = std.f32.max(most, a.floats[k]) }
+                let all: f32 = 0.0
+                for k in i * w..(i + 1) * w {
+                    let e = std.f32.exp(a.floats[k] - most)
+                    out.floats[k] = e
+                    all += e
+                }
+                for k in i * w..(i + 1) * w { out.floats[k] /= all }
+            }
+            out
+        },
+        "Identity" => a.to_owned(),
+        _ => fail .Unsupported { what: s.kind.clone() },
+    }
+}
+
+priv fn one_of(t: Tensor) -> f32 fails { Error } { if t.floats.len() == 1 { t.floats[0] } else { fail .BadShape { what: "Clip" } } }
+
+/// Every number times `by` plus `plus`, kept from `lo` to `hi`.
+priv fn held_in(a: Tensor, by: f32, plus: f32, lo: f32, hi: f32) -> Tensor {
+    let n = a.floats.len()
+    let out: Vec<f32> = Vec.filled(n, 0.0f32)
+    let to = out.slice_mut(0, n)
+    let x: [f32] = a.floats.view_of()
+    let (b, p) = (std.simd.f32x8.splat(by), std.simd.f32x8.splat(plus))
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.clamp(std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i), b, p), lo, hi), mut to, i)
+        i += 8
+    }
+    while i < n {
+        to[i] = std.f32.min(std.f32.max(x[i] * by + plus, lo), hi)
+        i += 1
+    }
+    Tensor { dims: a.dims.clone(), floats: out }
+}
+
+@inline priv fn each(a: Tensor, f: |f32| -> f32) -> Tensor {
+    let out: Vec<f32> = Vec.with_capacity(a.floats.len())
+    for x in a.floats { out.push(f(x)) }
+    Tensor { dims: a.dims.clone(), floats: out }
+}
+
+priv fn sum(x: [f32]) -> f32 {
+    let (n, i) = (x.len(), 0u64)
+    let all = std.simd.f32x8.splat(0.0)
+    while i + 8 <= n {
+        all = std.simd.f32x8.add(all, std.simd.f32x8.load_slice(x, i))
+        i += 8
+    }
+    let out = std.simd.f32x8.reduce_add(all)
+    while i < n {
+        out += x[i]
+        i += 1
+    }
+    out
+}
+
+priv fn four(a: Tensor, what: str) -> (u64, u64, u64, u64) fails { Error } {
+    if a.dims.len() != 4 || a.is_whole { fail .BadShape { what: what.clone() } }
+    (a.dims[0], a.dims[1], a.dims[2], a.dims[3])
+}

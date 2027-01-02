@@ -1,0 +1,398 @@
+/// The larger steps of a network.
+namespace onnx
+
+@derive(Copy) priv enum Sum { Mul, Add, Sub, Div }
+
+@inline priv fn eight(how: Sum, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    match how { .Mul => std.simd.f32x8.mul(a, b), .Add => std.simd.f32x8.add(a, b), .Sub => std.simd.f32x8.sub(a, b), .Div => std.simd.f32x8.div(a, b) }
+}
+@inline priv fn single(how: Sum, a: f32, b: f32) -> f32 { match how { .Mul => a * b, .Add => a + b, .Sub => a - b, .Div => a / b } }
+
+/// `n` results from `a` at `i` and `b` at `k`; either may be one number for all.
+priv fn run_of(how: Sum, a: [f32], i: u64, many_a: bool, b: [f32], k: u64, many_b: bool, mut out: [f32], at: u64, n: u64) {
+    let j: u64 = 0
+    while j + 8 <= n {
+        let x = if many_a { std.simd.f32x8.load_slice(a, i + j) } else { std.simd.f32x8.splat(a[i]) }
+        let y = if many_b { std.simd.f32x8.load_slice(b, k + j) } else { std.simd.f32x8.splat(b[k]) }
+        std.simd.f32x8.store_slice(eight(how, x, y), mut out, at + j)
+        j += 8
+    }
+    while j < n {
+        out[at + j] = single(how, a[if many_a { i + j } else { i }], b[if many_b { k + j } else { k }])
+        j += 1
+    }
+}
+
+/// Number by number, where a dimension of 1 goes with any size.
+priv fn both(how: Sum, a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    if a.is_whole || b.is_whole { fail .Unsupported { what: "sums with whole numbers" } }
+    let n = std.num.max(a.dims.len(), b.dims.len())
+    let (da, db, dims): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for d in 0..n {
+        let x = if d + a.dims.len() < n { 1u64 } else { a.dims[d + a.dims.len() - n] }
+        let y = if d + b.dims.len() < n { 1u64 } else { b.dims[d + b.dims.len() - n] }
+        if x != y && x != 1 && y != 1 { fail .BadShape { what: "a sum of ${a.dims.len()} and ${b.dims.len()} dimensions" } }
+        da.push(x)
+        db.push(y)
+        dims.push(std.num.max(x, y))
+    }
+    let out = Tensor { dims: dims.clone() }
+    let all = out.len()
+    out.floats = Vec.filled(all, 0.0f32)
+    if all == 0 { return out }
+    // The dimensions at the end that go the same way for both are one run.
+    let (run, d, many_a, many_b) = (1u64, n, true, true)
+    while d > 0 {
+        let (x, y) = (da[d - 1] == dims[d - 1], db[d - 1] == dims[d - 1])
+        if dims[d - 1] != 1 {
+            if run == 1 { many_a = x; many_b = y } else if many_a != x || many_b != y { break }
+            run *= dims[d - 1]
+        }
+        d -= 1
+    }
+    let place: Vec<u64> = Vec.filled(d, 0)
+    let at: u64 = 0
+    while at < all {
+        let (i, k) = (0u64, 0u64)
+        for e in 0..d {
+            i = i * da[e] + (if da[e] == 1 { 0u64 } else { place[e] })
+            k = k * db[e] + (if db[e] == 1 { 0u64 } else { place[e] })
+        }
+        let (wa, wb) = (if many_a { run } else { 1u64 }, if many_b { run } else { 1u64 })
+        run_of(how, a.floats, i * wa, many_a, b.floats, k * wb, many_b, mut out.floats.slice_mut(0, all), at, run)
+        at += run
+        let e = d
+        while e > 0 {
+            place[e - 1] += 1
+            if place[e - 1] < dims[e - 1] { break }
+            place[e - 1] = 0
+            e -= 1
+        }
+    }
+    out
+}
+
+/// Two numbers of a setting, or `other` for both.
+priv fn two(list: Vec<i64>, other: u64, what: str) -> (u64, u64) fails { Error } {
+    if list.len() == 0 { return (other, other) }
+    if list.len() != 2 || list[0] < 0 || list[1] < 0 { fail .Unsupported { what: what.clone() } }
+    (list[0].to_u64(), list[1].to_u64())
+}
+/// What is added above, left, below and right.
+priv fn edges(s: Step) -> (u64, u64, u64, u64) fails { Error } {
+    let auto = if s.settings.get_view("auto_pad") is .Some(x) { x.text.clone() } else { "NOTSET" }
+    let p = list_in(s, "pads")
+    if auto != "NOTSET" && auto != "" { fail .Unsupported { what: "${s.kind} with auto_pad" } }
+    if p.len() == 0 { return (0, 0, 0, 0) }
+    if p.len() != 4 || p.any({ x => x < 0 }) { fail .Unsupported { what: "${s.kind} in other than two dimensions" } }
+    (p[0].to_u64(), p[1].to_u64(), p[2].to_u64(), p[3].to_u64())
+}
+
+priv fn conv(s: Step, x: Tensor, k: Tensor, plus: Vec<f32>) -> Tensor needs { Accelerate } fails { Error } {
+    let (n, c, h, w) = four(x, "Conv")?
+    let (out_c, per, kh, kw) = four(k, "Conv")?
+    let (sh, sw) = two(list_in(s, "strides"), 1, "Conv")?
+    let (dh, dw) = two(list_in(s, "dilations"), 1, "Conv")?
+    let (top, left, bottom, right) = edges(s)?
+    let groups = std.num.max(whole_in(s, "group", 1), 1).to_u64()
+    if dh != 1 || dw != 1 || sh == 0 || sw == 0 { fail .Unsupported { what: "Conv with gaps" } }
+    if per * groups != c || out_c % groups != 0 || kh == 0 || kw == 0 || h + top + bottom < kh || w + left + right < kw || plus.len() != 0 && plus.len() != out_c { fail .BadShape { what: "Conv" } }
+    let (oh, ow) = ((h + top + bottom - kh) / sh + 1, (w + left + right - kw) / sw + 1)
+    let out: Vec<f32> = Vec.filled(n * out_c * oh * ow, 0.0f32)
+    let each_out = out_c / groups
+    for b in 0..n {
+        if groups == c && per == 1 && each_out == 1 {
+            for g in 0..c { by_itself(x.floats[(b * c + g) * h * w..(b * c + g + 1) * h * w], h, w, k.floats[g * kh * kw..(g + 1) * kh * kw], kh, kw, sh, sw, top, left, mut out.slice_mut((b * c + g) * oh * ow, (b * c + g + 1) * oh * ow), oh, ow) }
+            continue
+        }
+        for g in 0..groups {
+            let here = x.floats[(b * c + g * per) * h * w..(b * c + (g + 1) * per) * h * w]
+            let kernel = k.floats[g * each_out * per * kh * kw..(g + 1) * each_out * per * kh * kw]
+            let to = (b * out_c + g * each_out) * oh * ow
+            if kh == 1 && kw == 1 && sh == 1 && sw == 1 && top + left + bottom + right == 0 {
+                times(kernel, here, mut out.slice_mut(to, to + each_out * oh * ow), each_out, per, oh * ow)
+                continue
+            }
+            // Every place of the kernel as a row of its own, then one multiplication.
+            let rows: Vec<f32> = Vec.filled(per * kh * kw * oh * ow, 0.0f32)
+            let all = rows.slice_mut(0, per * kh * kw * oh * ow)
+            for i in 0..per { for ky in 0..kh { for kx in 0..kw {
+                let row = ((i * kh + ky) * kw + kx) * oh * ow
+                for y in 0..oh {
+                    let from = y * sh + ky
+                    if from < top || from - top >= h { continue }
+                    let line = (i * h + from - top) * w
+                    let (first, end) = reach(kx, sw, left, w, ow)
+                    let z = first
+                    if sw == 1 {
+                        while z + 8 <= end {
+                            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(here, line + z + kx - left), mut all, row + y * ow + z)
+                            z += 8
+                        }
+                    }
+                    while z < end {
+                        all[row + y * ow + z] = here[line + z * sw + kx - left]
+                        z += 1
+                    }
+                }
+            } } }
+            times(kernel, rows, mut out.slice_mut(to, to + each_out * oh * ow), each_out, per * kh * kw, oh * ow)
+        }
+    }
+    if plus.len() > 0 { for b in 0..n { for i in 0..out_c {
+        more(mut out.slice_mut((b * out_c + i) * oh * ow, (b * out_c + i + 1) * oh * ow), plus[i])
+    } } }
+    Tensor { dims: [n, out_c, oh, ow], floats: out }
+}
+
+/// Adds the same to all numbers.
+priv fn more(mut x: [f32], by: f32) {
+    let (n, i, b) = (x.len(), 0u64, std.simd.f32x8.splat(by))
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(x, i), b), mut x, i)
+        i += 8
+    }
+    while i < n {
+        x[i] += by
+        i += 1
+    }
+}
+
+/// For which results, from the first to before the last, column `kx` of a kernel lies on a picture `w` wide.
+priv fn reach(kx: u64, sw: u64, left: u64, w: u64, ow: u64) -> (u64, u64) {
+    let first = if kx >= left { 0u64 } else { (left - kx + sw - 1) / sw }
+    let end = if w + left <= kx { 0u64 } else { std.num.min((w + left - kx - 1) / sw + 1, ow) }
+    (first, end)
+}
+
+/// A channel with a kernel of its own.
+priv fn by_itself(x: [f32], h: u64, w: u64, k: [f32], kh: u64, kw: u64, sh: u64, sw: u64, top: u64, left: u64, mut out: [f32], oh: u64, ow: u64) {
+    // Where the whole width of the kernel is on the picture, 32 results are made at a time.
+    let (from_z, _) = reach(0, sw, left, w, ow)
+    let (_, to_z) = reach(kw - 1, sw, left, w, ow)
+    for y in 0..oh {
+        let first_row = std.u64.saturating_sub(top, y * sh)
+        let last_row = std.num.min(kh, std.u64.saturating_sub(h + top, y * sh))
+        let z = from_z
+        if sw == 1 && first_row < last_row {
+            while z + 32 <= to_z {
+                let zero = std.simd.f32x8.splat(0.0)
+                let (a, b, c, d) = (zero, zero, zero, zero)
+                for ky in first_row..last_row {
+                    let line = (y * sh + ky - top) * w + z - left
+                    for kx in 0..kw {
+                        let by = std.simd.f32x8.splat(k[ky * kw + kx])
+                        a = std.simd.f32x8.fma(by, std.simd.f32x8.load_slice(x, line + kx), a)
+                        b = std.simd.f32x8.fma(by, std.simd.f32x8.load_slice(x, line + kx + 8), b)
+                        c = std.simd.f32x8.fma(by, std.simd.f32x8.load_slice(x, line + kx + 16), c)
+                        d = std.simd.f32x8.fma(by, std.simd.f32x8.load_slice(x, line + kx + 24), d)
+                    }
+                }
+                std.simd.f32x8.store_slice(a, mut out, y * ow + z)
+                std.simd.f32x8.store_slice(b, mut out, y * ow + z + 8)
+                std.simd.f32x8.store_slice(c, mut out, y * ow + z + 16)
+                std.simd.f32x8.store_slice(d, mut out, y * ow + z + 24)
+                z += 32
+            }
+        }
+        let done = z
+        for ky in first_row..last_row {
+            let line = (y * sh + ky - top) * w
+            for kx in 0..kw {
+                let by = k[ky * kw + kx]
+                let (first, end) = reach(kx, sw, left, w, ow)
+                let some = std.num.min(end, from_z)
+                for i in first..std.num.max(some, first) { out[y * ow + i] += by * x[line + i * sw + kx - left] }
+                for i in std.num.max(done, first)..std.num.max(end, std.num.max(done, first)) { out[y * ow + i] += by * x[line + i * sw + kx - left] }
+            }
+        }
+    }
+}
+
+/// The reverse of a convolution: every number is spread over a kernel's area.
+priv fn spread(s: Step, x: Tensor, k: Tensor, plus: Vec<f32>) -> Tensor needs { Accelerate } fails { Error } {
+    let (n, c, h, w) = four(x, "ConvTranspose")?
+    let (kc, out_c, kh, kw) = four(k, "ConvTranspose")?
+    let (sh, sw) = two(list_in(s, "strides"), 1, "ConvTranspose")?
+    if whole_in(s, "group", 1) != 1 || edges(s)? != (0, 0, 0, 0) || list_in(s, "output_padding").any({ p => p != 0 }) || list_in(s, "dilations").any({ p => p != 1 }) || list_in(s, "output_shape").len() > 0 { fail .Unsupported { what: "ConvTranspose with more than strides" } }
+    if kc != c || h == 0 || w == 0 || plus.len() != 0 && plus.len() != out_c { fail .BadShape { what: "ConvTranspose" } }
+    let (oh, ow) = ((h - 1) * sh + kh, (w - 1) * sw + kw)
+    let out: Vec<f32> = Vec.filled(n * out_c * oh * ow, 0.0f32)
+    // For each place of the kernel, what it gives at every pixel is one row of a product; the rows are then put where they belong.
+    let places = out_c * kh * kw
+    let turned: Vec<f32> = Vec.filled(places * c, 0.0f32)
+    for i in 0..c { for j in 0..places { turned[j * c + i] = k.floats[i * places + j] } }
+    let rows: Vec<f32> = Vec.filled(places * h * w, 0.0f32)
+    for b in 0..n {
+        times(turned, x.floats[b * c * h * w..(b + 1) * c * h * w], mut rows.slice_mut(0, places * h * w), places, c, h * w)
+        for o in 0..out_c {
+            let to = (b * out_c + o) * oh * ow
+            for ky in 0..kh { for kx in 0..kw { for y in 0..h {
+                let from = ((o * kh + ky) * kw + kx) * h * w + y * w
+                let row = to + (y * sh + ky) * ow + kx
+                for z in 0..w { out[row + z * sw] += rows[from + z] }
+            } } }
+            if plus.len() > 0 { more(mut out.slice_mut(to, to + oh * ow), plus[o]) }
+        }
+    }
+    Tensor { dims: [n, out_c, oh, ow], floats: out }
+}
+
+priv fn normal(s: Step, x: Tensor, scale: Tensor, plus: Tensor, mean: Tensor, spread: Tensor) -> Tensor fails { Error } {
+    if x.dims.len() < 2 || x.dims[0] == 0 { fail .BadShape { what: "BatchNormalization" } }
+    let (n, c) = (x.dims[0], x.dims[1])
+    if c == 0 || scale.floats.len() != c || plus.floats.len() != c || mean.floats.len() != c || spread.floats.len() != c { fail .BadShape { what: "BatchNormalization" } }
+    let least = float_in(s, "epsilon", 0.00001)
+    let size = x.floats.len() / (n * c)
+    let out: Vec<f32> = Vec.with_capacity(x.floats.len())
+    for b in 0..n { for i in 0..c {
+        let by = scale.floats[i] / (spread.floats[i] + least).sqrt()
+        let add = plus.floats[i] - mean.floats[i] * by
+        for v in x.floats[(b * c + i) * size..(b * c + i + 1) * size] { out.push(v * by + add) }
+    } }
+    Tensor { dims: x.dims.clone(), floats: out }
+}
+
+priv fn pool(s: Step, x: Tensor, most: bool) -> Tensor fails { Error } {
+    let (n, c, h, w) = four(x, s.kind)?
+    let (kh, kw) = two(list_in(s, "kernel_shape"), 1, s.kind)?
+    let (sh, sw) = two(list_in(s, "strides"), 1, s.kind)?
+    if edges(s)? != (0, 0, 0, 0) || whole_in(s, "ceil_mode", 0) != 0 { fail .Unsupported { what: "${s.kind} with edges" } }
+    if h < kh || w < kw || kh == 0 || kw == 0 || sh == 0 || sw == 0 { fail .BadShape { what: s.kind.clone() } }
+    let (oh, ow) = ((h - kh) / sh + 1, (w - kw) / sw + 1)
+    let out: Vec<f32> = Vec.with_capacity(n * c * oh * ow)
+    for i in 0..n * c { for y in 0..oh { for z in 0..ow {
+        let (all, top) = (0.0f32, std.f32.NEG_INFINITY)
+        for ky in 0..kh { for kx in 0..kw {
+            let v = x.floats[(i * h + y * sh + ky) * w + z * sw + kx]
+            all += v
+            top = std.f32.max(top, v)
+        } }
+        out.push(if most { top } else { all / (kh * kw).to_f32() })
+    } } }
+    Tensor { dims: [n, c, oh, ow], floats: out }
+}
+
+/// Enlarges a picture by whole numbers, or to multiples of its size, by repeating pixels.
+priv fn resize(s: Step, x: Tensor, scales: Vec<f32>, sizes: Vec<i64>) -> Tensor fails { Error } {
+    let (n, c, h, w) = four(x, "Resize")?
+    if (if s.settings.get_view("mode") is .Some(v) { v.text != "nearest" } else { false }) { fail .Unsupported { what: "Resize other than by the nearest pixel" } }
+    let (oh, ow) = (h, w)
+    if sizes.len() == 4 { oh = std.num.max(sizes[2], 0).to_u64(); ow = std.num.max(sizes[3], 0).to_u64() } else if scales.len() == 4 { oh = (h.to_f32() * scales[2]).to_u64(); ow = (w.to_f32() * scales[3]).to_u64() } else { fail .BadShape { what: "Resize" } }
+    if h == 0 || w == 0 || oh % h != 0 || ow % w != 0 || oh * ow > 1_000_000_000 { fail .Unsupported { what: "Resize by other than whole numbers" } }
+    let (by, bx) = (oh / h, ow / w)
+    let out: Vec<f32> = Vec.with_capacity(n * c * oh * ow)
+    for i in 0..n * c { for y in 0..oh {
+        let line = (i * h + y / by) * w
+        for z in 0..w { let v = x.floats[line + z]; for _ in 0..bx { out.push(v) } }
+    } }
+    Tensor { dims: [n, c, oh, ow], floats: out }
+}
+
+/// A block out of a tensor.
+priv fn part(a: Tensor, starts: Vec<i64>, ends: Vec<i64>, axes: Vec<i64>) -> Tensor fails { Error } {
+    let n = a.dims.len()
+    if starts.len() != axes.len() || ends.len() != axes.len() { fail .BadShape { what: "Slice" } }
+    let from: Vec<u64> = Vec.filled(n, 0)
+    let out = Tensor { dims: a.dims.clone(), is_whole: a.is_whole }
+    for i in 0..axes.len() {
+        let d = axis_of(axes[i], n, "Slice")?
+        let size = a.dims[d].to_i64()
+        let lo = std.num.clamp(if starts[i] < 0 { starts[i] + size } else { starts[i] }, 0, size)
+        let hi = std.num.clamp(if ends[i] < 0 { ends[i] + size } else { ends[i] }, lo, size)
+        from[d] = lo.to_u64()
+        out.dims[d] = (hi - lo).to_u64()
+    }
+    let gaps = gaps_of(a.dims)
+    let place: Vec<u64> = Vec.filled(n, 0)
+    for _ in 0..out.len() {
+        let at: u64 = 0
+        for d in 0..n { at += (from[d] + place[d]) * gaps[d] }
+        if a.is_whole { out.whole.push(a.whole[at]) } else { out.floats.push(a.floats[at]) }
+        onward(mut place, out.dims)
+    }
+    out
+}
+
+/// How far apart neighbours in each dimension are.
+priv fn gaps_of(dims: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(dims.len(), 1)
+    for d in 1..dims.len() { let k = dims.len() - 1 - d; out[k] = out[k + 1] * dims[k + 1] }
+    out
+}
+priv fn onward(mut place: Vec<u64>, dims: Vec<u64>) {
+    let d = dims.len()
+    while d > 0 {
+        place[d - 1] += 1
+        if place[d - 1] < dims[d - 1] { return }
+        place[d - 1] = 0
+        d -= 1
+    }
+}
+
+priv fn reshape(a: Tensor, to: Vec<i64>) -> Tensor fails { Error } {
+    let out = a.clone()
+    out.dims = []
+    let (rest, known) = (std.u64.MAX, 1u64)
+    for i in 0..to.len() {
+        if to[i] == -1 && rest == std.u64.MAX {
+            rest = i
+            out.dims.push(1)
+            continue
+        }
+        if to[i] < 0 || to[i] > 1_000_000_000 || to[i] == 0 && i >= a.dims.len() { fail .BadShape { what: "Reshape" } }
+        let n = if to[i] == 0 { a.dims[i] } else { to[i].to_u64() }
+        known *= n
+        if known > 1_000_000_000_000 { fail .BadShape { what: "Reshape" } }
+        out.dims.push(n)
+    }
+    if rest != std.u64.MAX && known > 0 { out.dims[rest] = a.len() / known }
+    if out.len() != a.len() { fail .BadShape { what: "Reshape" } }
+    out
+}
+
+priv fn turn(a: Tensor, order: Vec<i64>) -> Tensor fails { Error } {
+    let n = a.dims.len()
+    let perm: Vec<u64> = []
+    for x in order { perm.push(axis_of(x, n, "Transpose")?) }
+    if perm.len() == 0 { perm = [n - 1 - d for d in 0..n] }
+    if perm.len() != n || a.is_whole { fail .BadShape { what: "Transpose" } }
+    for d in 0..n { if !perm.contains(d) { fail .BadShape { what: "Transpose" } } }
+    let gaps = gaps_of(a.dims)
+    let dims = [a.dims[p] for p in perm]
+    let out: Vec<f32> = Vec.with_capacity(a.floats.len())
+    if n == 0 || a.floats.len() == 0 { return Tensor { dims, floats: a.floats.clone() } }
+    let (run, gap) = (dims[n - 1], gaps[perm[n - 1]])
+    let outer = dims.slice(0, n - 1)
+    let place: Vec<u64> = Vec.filled(n - 1, 0)
+    for _ in 0..a.floats.len() / run {
+        let at: u64 = 0
+        for d in 0..n - 1 { at += place[d] * gaps[perm[d]] }
+        for k in 0..run { out.push(a.floats[at + k * gap]) }
+        onward(mut place, outer)
+    }
+    Tensor { dims, floats: out }
+}
+
+/// Multiplies matrices: the last two dimensions, for all others alike.
+priv fn product(a: Tensor, b: Tensor) -> Tensor needs { Accelerate } fails { Error } {
+    let (na, nb) = (a.dims.len(), b.dims.len())
+    if na < 2 || nb < 2 || a.is_whole || b.is_whole || a.dims[na - 1] != b.dims[nb - 2] { fail .BadShape { what: "MatMul" } }
+    let (k, n) = (b.dims[nb - 2], b.dims[nb - 1])
+    let dims = a.dims.clone()
+    dims[na - 1] = n
+    if nb == 2 {
+        // One matrix for all, so all rows at once.
+        let m = a.floats.len() / std.num.max(k, 1)
+        let out: Vec<f32> = Vec.filled(m * n, 0.0f32)
+        times(a.floats, b.floats, mut out.slice_mut(0, m * n), m, k, n)
+        return Tensor { dims, floats: out }
+    }
+    if na != nb { fail .Unsupported { what: "MatMul of $na with $nb dimensions" } }
+    for d in 0..na - 2 { if a.dims[d] != b.dims[d] { fail .Unsupported { what: "MatMul of stacks that differ" } } }
+    let m = a.dims[na - 2]
+    let all = a.floats.len() / std.num.max(m * k, 1)
+    let out: Vec<f32> = Vec.filled(all * m * n, 0.0f32)
+    for i in 0..all { times(a.floats[i * m * k..(i + 1) * m * k], b.floats[i * k * n..(i + 1) * k * n], mut out.slice_mut(i * m * n, (i + 1) * m * n), m, k, n) }
+    Tensor { dims, floats: out }
+}
