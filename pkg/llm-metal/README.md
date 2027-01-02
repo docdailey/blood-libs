@@ -11,9 +11,9 @@ It knows three families of model:
 - **Qwen 4** (`qwen4` and `qwen4_moe`), which adds to that four streams of numbers between layers instead of one, attention that first picks which blocks of earlier positions to look at, tables looked up by the last few tokens, and in `qwen4_moe` 256 small feed-forward steps ("experts") of which each token goes through 8.
 
 ```sh
-blood pkg add github:docdailey/blood-libs@v0.7.0 --path pkg/llm --name llm
-blood pkg add github:docdailey/blood-libs@v0.7.0 --path pkg/metal --name metal --allow-ffi
-blood pkg add github:docdailey/blood-libs@v0.7.0 --path pkg/llm-metal --name llm_metal --caps Fs --allow-ffi
+blood pkg add github:docdailey/blood-libs@v0.8.0 --path pkg/llm --name llm
+blood pkg add github:docdailey/blood-libs@v0.8.0 --path pkg/metal --name metal --allow-ffi
+blood pkg add github:docdailey/blood-libs@v0.8.0 --path pkg/llm-metal --name llm_metal --caps Fs --allow-ffi
 ```
 
 ```blood
