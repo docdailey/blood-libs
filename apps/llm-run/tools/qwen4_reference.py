@@ -6,7 +6,8 @@ usage: python3 qwen4_reference.py make OUT_FOLDER dense|experts [SEED]
 `make` writes a tiny model with random weights, packed to 4 bits and laid out as MLX lays such models out. `answers`
 unpacks a model of that layout, tiny or not, into Transformers' own code, and writes OUT_FOLDER/forward.json and
 last-N.f32 as `reference.py` does. CASES.json: a list of prompts, each a text or a list of token numbers; otherwise
-random tokens. Needs `torch`, `mlx`, and a `transformers` that knows Qwen 4. The model is unpacked in full, at 4 bytes
+random tokens, and a few prompts with pictures: made-up rows in rows-N.f32 that take the place of tokens, where
+`scenes` says, as [first token, rows across, rows down]. Needs `torch`, `mlx`, and a `transformers` that knows Qwen 4. The model is unpacked in full, at 4 bytes
 a weight.
 """
 import json
@@ -63,6 +64,8 @@ def make(out, kind, seed):
                      make_ngram_vocab_size_divisible_by=128)
     else:
         text |= dict(model_type="qwen4_text", intermediate_size=192)
+    sees = dict(image_token_id=5, video_token_id=6, vision_start_token_id=7, vision_end_token_id=8,
+                vision_config=dict(depth=1, hidden_size=64, num_heads=4, intermediate_size=64, patch_size=16, num_position_embeddings=16, out_hidden_size=128))
     model, _ = build(text)
     text.setdefault("layer_types", ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(8)])
     rng, tables, w = np.random.default_rng(seed), heads(model), {}
@@ -105,7 +108,7 @@ def make(out, kind, seed):
             pack(base, noise * (1 if "embed" in name else 0.1))
     os.makedirs(out, exist_ok=True)
     mx.save_safetensors(os.path.join(out, "model.safetensors"), w)
-    json.dump(dict(model_type=text["model_type"].removesuffix("_text"), eos_token_id=[3], tie_word_embeddings=False, text_config=text, quantization=dict(group_size=64, bits=4)),
+    json.dump(dict(model_type=text["model_type"].removesuffix("_text"), eos_token_id=[3], tie_word_embeddings=False, text_config=text, quantization=dict(group_size=64, bits=4)) | sees,
               open(os.path.join(out, "config.json"), "w"), indent=1)
     print(len(w), "tensors")
 
@@ -159,12 +162,32 @@ def load(folder):
     left = [k for k in files if not k.startswith(("vision_tower", "model.vision_tower", "model.visual", "mtp."))]
     if extra or left or [m for m in missing if m in state]:
         sys.exit(f"tensors that don't fit: {extra[:5]} {left[:5]} {missing[:5]}")
-    return model, config
+    return model, config, settings
+
+
+def places(n, scenes):
+    """Where each token is for its turning, as frame, row and column: what `get_rope_index` in Transformers comes to."""
+    out, at, now = [], 0, 0
+    for first, wide, high in scenes + [[n, 0, 0]]:
+        out += [(now + i,) * 3 for i in range(first - at)]
+        now += first - at
+        out += [(now, now + y, now + x) for y in range(high) for x in range(wide)]
+        now, at = now + max(wide, high), first + wide * high
+    return out, now
 
 
 def answers(folder, out, cases):
-    model, config = load(folder)
-    rng = random.Random(5)
+    model, config, settings = load(folder)
+    rng, pictures = random.Random(5), {}
+    rows = {}
+
+    def inlay(module, given, out):
+        for at, x in rows.items():
+            if out.shape[1] > at:
+                out[0, at:at + len(x)] = x
+        return out
+
+    model.get_input_embeddings().register_forward_hook(inlay)
     if cases:
         cases = json.load(open(cases))
         if any(isinstance(c, str) for c in cases):
@@ -174,21 +197,33 @@ def answers(folder, out, cases):
     else:
         # The end mark now and then: n-grams don't reach back over it.
         cases = [[config.eos_token_id if rng.random() < 0.05 else rng.randrange(config.vocab_size) for _ in range(n)] for n in (5, 40, 90, 300, 700)]
+        for n, scenes in ((60, [[3, 5, 4]]), (420, [[1, 6, 9], [56, 7, 2], [150, 3, 11]]), (800, [[10, 20, 9], [300, 8, 30]])):
+            cases.append([rng.randrange(config.vocab_size) for _ in range(n)])
+            pictures[len(cases) - 1] = scenes
     os.makedirs(out, exist_ok=True)
     done = []
     with torch.no_grad():
         for i, ids in enumerate(cases):
-            r = model(input_ids=torch.tensor([ids]), use_cache=True)
+            scenes, now, made = pictures.get(i, []), 0, []
+            for at, wide, high in scenes:
+                ids[at:at + wide * high] = [settings["image_token_id"]] * (wide * high)
+                made.append(torch.randn(wide * high, config.hidden_size, generator=torch.Generator().manual_seed(at)))
+            rows = {s[0]: x for s, x in zip(scenes, made)}
+            if scenes:
+                torch.cat(made).numpy().astype("<f4").tofile(os.path.join(out, f"rows-{i}.f32"))
+            where, now = places(len(ids), scenes)
+            r = model(input_ids=torch.tensor([ids]), position_ids=torch.tensor(where).T[:, None], use_cache=True)
+            rows = {}
             scores = r.logits[0].float()
             top = scores.topk(5, dim=-1)
             scores[-1].numpy().astype("<f4").tofile(os.path.join(out, f"last-{i}.f32"))
             cache = r.get("cache") if r.get("cache") is not None else r.past_key_values
             key = "cache" if r.get("cache") is not None else "past_key_values"
             greedy, last = [], scores[-1]
-            for _ in range(48):
+            for j in range(48):
                 greedy.append(int(last.argmax()))
-                last = model(input_ids=torch.tensor([[greedy[-1]]]), use_cache=True, **{key: cache}).logits[0, -1]
-            done.append(dict(name=f"case {i}", ids=ids, exact=dict(top_ids=top.indices.tolist(), top_vals=top.values.tolist(), greedy=greedy)))
+                last = model(input_ids=torch.tensor([[greedy[-1]]]), position_ids=torch.full((3, 1, 1), now + j), use_cache=True, **{key: cache}).logits[0, -1]
+            done.append(dict(name=f"case {i}", ids=ids, scenes=scenes, exact=dict(top_ids=top.indices.tolist(), top_vals=top.values.tolist(), greedy=greedy)))
             print(f"case {i}: {len(ids)} tokens, then {greedy[:8]}", flush=True)
     json.dump(dict(cases=done), open(os.path.join(out, "forward.json"), "w"))
 

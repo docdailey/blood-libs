@@ -1,0 +1,117 @@
+/// How a model sees: the shape of its picture encoder, and how large it takes a picture to be.
+namespace llm
+
+/// The shape of a picture encoder, from the `vision_config` in a model's `config.json`. It cuts a picture into square
+/// patches, runs them through layers in which every patch sees every other, and makes each square of `merge` by
+/// `merge` patches into one row for the language model, in place of a token's.
+@derive(Copy)
+pub struct Sight {
+    pub layers: u64
+    /// Numbers running through the encoder for each patch.
+    pub width: u64
+    pub heads: u64
+    pub inner: u64
+    /// Pixels along a patch's side.
+    pub patch: u64
+    /// How many frames of a video go into one patch. A still picture counts as that many equal frames.
+    pub frames: u64
+    pub merge: u64
+    /// The learned places lie on a grid of this many by as many, stretched over the picture.
+    pub side: u64
+    /// Numbers in a row for the language model.
+    pub out: u64
+    /// The tokens that stand for a part of a picture or of a video, and those put before and after it.
+    pub picture: u32
+    pub video: u32
+    pub before: u32
+    pub after: u32
+}
+
+priv fn sight(json: [u8]) -> Option<Sight> fails { Error, std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    let .Some(c) = root.opt_field("vision_config")? else { return .None }
+    if c.kind()? != .Object { return .None }
+    // Encoders of other families have other fields; the model still works for text.
+    let .Some(places) = c.opt_u64("num_position_embeddings")? else { return .None }
+    if root.opt_field("image_token_id")? is .None { return .None }
+    if c.opt_field("deepstack_visual_indexes")? is .Some(found) {
+        let list = found
+        if list.kind()? == .Array && list.next_elem()? is .Some(_) { return .None }
+    }
+    let side: u64 = 0
+    while (side + 1) * (side + 1) <= places { side += 1 }
+    let s = Sight {
+        layers: c.field("depth")?.as_u64()?,
+        width: c.field("hidden_size")?.as_u64()?,
+        heads: c.field("num_heads")?.as_u64()?,
+        inner: c.field("intermediate_size")?.as_u64()?,
+        patch: c.field("patch_size")?.as_u64()?,
+        frames: c.u64_or("temporal_patch_size", 2)?,
+        merge: c.u64_or("spatial_merge_size", 2)?,
+        side,
+        out: c.field("out_hidden_size")?.as_u64()?,
+        picture: root.field("image_token_id")?.as_u64()?.to_u32(),
+        video: root.field("video_token_id")?.as_u64()?.to_u32(),
+        before: root.field("vision_start_token_id")?.as_u64()?.to_u32(),
+        after: root.field("vision_end_token_id")?.as_u64()?.to_u32(),
+    }
+    let sane = s.layers > 0 && s.width > 0 && s.heads > 0 && s.width % s.heads == 0 && s.width / s.heads % 4 == 0 && s.inner > 0 && s.patch > 0 && s.patch <= 64 && s.frames > 0 && s.frames <= 8 && s.merge > 0 && s.merge <= 8 && side > 1 && side * side == places && s.out > 0
+    if !sane { fail .BadSettings { why: "its picture encoder has sizes that make no sense" } }
+    .Some(s)
+}
+
+/// Reads the encoder's shape from a `config.json`. `None`: the model has none, or one of a kind that isn't known.
+pub fn Sight.from_json(json: [u8]) -> Option<Sight> fails { Error } {
+    try { sight(json)? } catch {
+        std.json.Bad { at, expected, .. } => fail .BadSettings { why: "in the picture encoder's settings, at byte $at it needed $expected" },
+        _ => ?,
+    }
+}
+
+/// Pixels along the side of the square that becomes one row.
+pub fn Sight.step(s: Sight) -> u64 { s.patch * s.merge }
+
+/// How many rows a picture of this size becomes, if its sides are multiples of [[Sight.step]].
+pub fn Sight.rows(s: Sight, wide: u64, high: u64) -> u64 { wide / s.step() * (high / s.step()) }
+
+/// To the nearest whole number, and from halfway to the even one, as Python rounds.
+priv fn even(a: u64, by: u64) -> u64 {
+    let whole = a / by
+    let rest = a % by * 2
+    if rest > by || rest == by && whole % 2 == 1 { whole + 1 } else { whole }
+}
+
+/// The size to bring a picture to: sides that are multiples of `step`, from `least` to `most` pixels in all, and as near
+/// its own shape and size as that allows. The rule the models were trained with.
+pub fn fit(wide: u64, high: u64, step: u64, least: u64, most: u64) -> (u64, u64) fails { Error } {
+    if wide == 0 || high == 0 || std.num.max(wide, high) > 200 * std.num.min(wide, high) { fail .BadPicture { why: "it is $wide by $high; the longer side can be at most 200 times the shorter" } }
+    let w = even(wide, step) * step
+    let h = even(high, step) * step
+    let all = (wide * high).to_f64()
+    if w * h > most {
+        let by = (all / most.to_f64()).sqrt()
+        w = std.num.max(step, (wide.to_f64() / by / step.to_f64()).floor().to_u64() * step)
+        h = std.num.max(step, (high.to_f64() / by / step.to_f64()).floor().to_u64() * step)
+    } else if w * h < least {
+        let by = (least.to_f64() / all).sqrt()
+        w = (wide.to_f64() * by / step.to_f64()).ceil().to_u64() * step
+        h = (high.to_f64() * by / step.to_f64()).ceil().to_u64() * step
+    }
+    (w, h)
+}
+
+/// Tokens from here on aren't in any vocabulary: each stands for one row made from a picture. What it is made of decides the number,
+/// so two texts only look alike where their pictures are too.
+pub const SEEN: u32 = 0x8000_0000
+
+/// The token for row `i` of the picture, or the frames of a video, whose pixels have the hash `of`.
+@overflow(wrap)
+pub fn seen_token(of: u64, i: u64, video: bool) -> u32 {
+    let h = of ^ (i + 1) * 0x9E37_79B9_7F4A_7C15
+    h = (h ^ h >> 30) * 0xBF58_476D_1CE4_E5B9
+    h = (h ^ h >> 27) * 0x94D0_49BB_1331_11EB
+    SEEN | (if video { 0x4000_0000 } else { 0 }) | (h ^ h >> 31).to_u32() & 0x3FFF_FFFF
+}
+
+/// The same as the model's own vocabulary has it: a token for any part of a picture, or of a video.
+pub fn Sight.plain(s: Sight, token: u32) -> u32 { if token < SEEN { token } else if token & 0x4000_0000 != 0 { s.video } else { s.picture } }

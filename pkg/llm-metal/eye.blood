@@ -1,0 +1,481 @@
+/// The picture encoder: turns pixels into rows that go into the language model in place of tokens.
+namespace llm_metal
+
+/// Compiled after lines that set `WIDTH`, `HEADS`, `EACH` (numbers in a head), `PATCH`, `FRAMES`, `MERGE`, `SIDE` and
+/// `FAST`, 1 on GPUs with hardware for matrix products. Everything between the steps is kept as halves, apart from `x`,
+/// which the steps add to. Rows are handled 32 at a time, so each buffer has room for a multiple of that.
+priv const SEEING: str = r#"
+#include <metal_stdlib>
+#if FAST
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+#endif
+using namespace metal;
+#define ROWS 32
+#define UNROLL _Pragma("clang loop unroll(full)")
+#define KEYS 32
+#if FAST
+#define STEP 32
+#define PAD ((EACH + 15) / 16 * 16)
+#else
+#define PAD EACH
+#endif
+struct See { uint rows, cols, count, wide, high, frames; };
+
+// Weights as halves, whatever the file has: KIND 0 is bfloat16, 1 half, 2 float. `from` is in numbers.
+kernel void soften(device const ushort *a [[buffer(0)]], device half *y [[buffer(1)]], constant uint &kind [[buffer(29)]], uint i [[thread_position_in_grid]]) {
+  y[i] = kind == 0u ? half(as_type<float>(uint(a[i]) << 16)) : kind == 1u ? as_type<half>(a[i]) : half(((device const float *)a)[i]);
+}
+// A patch's weights from frame, row, column, colour to colour, frame, row, column.
+kernel void reorder(device const half *a [[buffer(0)]], device half *y [[buffer(1)]], uint2 at [[thread_position_in_grid]]) {
+  const uint all = 3u * FRAMES * PATCH * PATCH, area = FRAMES * PATCH * PATCH;
+  y[at.y * all + at.x] = a[at.y * all + at.x % area * 3u + at.x / area];
+}
+
+struct Fit { uint from, to, rows, across; };
+// A picture brought from `from` to `to` pixels along one side, by the cubic rule that image libraries share (Keys, with a = -0.5, widened when
+// shrinking so that every pixel counts). `across`: along its rows, and the numbers stay as they are; otherwise down its columns, and they are rounded.
+inline float cubic(float x) { x = fabs(x); return x < 1.0f ? (1.5f * x - 2.5f) * x * x + 1.0f : x < 2.0f ? ((-0.5f * x + 2.5f) * x - 4.0f) * x + 2.0f : 0.0f; }
+#define FIT(NAME, IN, OUT, READ, WRITE) \
+kernel void NAME(device const IN *a [[buffer(0)]], device OUT *y [[buffer(1)]], constant Fit &d [[buffer(29)]], uint2 at [[thread_position_in_grid]]) { \
+  const float scale = float(d.from) / float(d.to), wide = max(scale, 1.0f), here = (float(d.across ? at.x : at.y) + 0.5f) * scale; \
+  const int first = max(int(here - 2.0f * wide + 0.5f), 0), last = min(int(here + 2.0f * wide + 0.5f), int(d.from)); \
+  float4 sum = 0.0f; float all = 0.0f; \
+  for (int i = first; i < last; i++) { \
+    const float w = cubic((float(i) + 0.5f - here) / wide); \
+    sum += w * READ(a[d.across ? ulong(at.y) * d.from + i : ulong(i) * d.rows + at.x]); all += w; \
+  } \
+  sum /= all; y[ulong(at.y) * (d.across ? d.to : d.rows) + at.x] = WRITE; \
+}
+FIT(fit_rows, uchar4, packed_float4, float4, sum)
+FIT(fit_columns, packed_float4, uchar4, float4, uchar4(clamp(rint(sum), 0.0f, 255.0f)))
+
+// Which patch of the picture comes at place `i`: squares of MERGE by MERGE patches stay together.
+inline uint2 patch_at(uint i, uint wide) {
+  const uint inside = i % (MERGE * MERGE), square = i / (MERGE * MERGE), across = wide / MERGE;
+  return uint2(square % across * MERGE + inside % MERGE, square / across * MERGE + inside / MERGE);
+}
+// Each patch's pixels from -1 to 1: all of one colour, frame by frame, before the next.
+kernel void cut(device const uchar4 *pixels [[buffer(0)]], device half *y [[buffer(1)]], constant See &d [[buffer(29)]], uint2 at [[thread_position_in_grid]]) {
+  const uint area = PATCH * PATCH, colour = at.x / (area * FRAMES), frame = min(at.x / area % FRAMES, d.frames - 1u), in = at.x % area;
+  const uint2 p = patch_at(at.y, d.wide) * PATCH + uint2(in % PATCH, in / PATCH);
+  const ulong row = ulong(frame) * d.high * PATCH + p.y;
+  y[ulong(at.y) * d.cols + at.x] = half(float(pixels[row * d.wide * PATCH + p.x][colour]) / 127.5f - 1.0f);
+}
+// Adds what was learned about a patch's place, read between the points of the grid it was learned on.
+kernel void place(device const half *table [[buffer(0)]], device float *x [[buffer(1)]], constant See &d [[buffer(29)]], uint2 at [[thread_position_in_grid]]) {
+  const float2 p = float2(patch_at(at.y, d.wide)) * float(SIDE - 1) / max(float2(d.wide, d.high) - 1.0f, 1.0f);
+  const uint2 a = min(uint2(p), uint2(SIDE - 1)), b = min(a + 1u, uint2(SIDE - 1));
+  const float2 f = p - float2(a);
+#define SPOT(X, Y) float(table[((Y) * SIDE + (X)) * WIDTH + at.x])
+  x[ulong(at.y) * WIDTH + at.x] += mix(mix(SPOT(a.x, a.y), SPOT(b.x, a.y), f.x), mix(SPOT(a.x, b.y), SPOT(b.x, b.y), f.x), f.y);
+}
+
+kernel void level(device const float *x [[buffer(0)]], device half *y [[buffer(1)]], device const half *w [[buffer(2)]], device const half *b [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  device const float *v = x + ulong(tg.y) * WIDTH; device half *out = y + ulong(tg.y) * WIDTH;
+  float sum = 0.0f;
+  for (uint i = lane; i < WIDTH; i += 32u) sum += v[i];
+  const float mean = simd_sum(sum) / float(WIDTH);
+  float all = 0.0f;
+  for (uint i = lane; i < WIDTH; i += 32u) { const float a = v[i] - mean; all += a * a; }
+  const float by = rsqrt(simd_sum(all) / float(WIDTH) + 1e-6f);
+  for (uint i = lane; i < WIDTH; i += 32u) out[i] = half((v[i] - mean) * by * float(w[i]) + float(b[i]));
+}
+
+// The bell curve's share below x, to seven digits (Abramowitz and Stegun 7.1.26).
+inline float below(float x) {
+  const float z = fabs(x) * M_SQRT1_2_F, t = 1.0f / (1.0f + 0.3275911f * z);
+  const float tail = 0.5f * t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f)))) * exp(-z * z);
+  return x < 0.0f ? tail : 1.0f - tail;
+}
+inline float bend(float x) { return 0.5f * x * (1.0f + tanh(clamp(0.7978845608f * (x + 0.044715f * x * x * x), -20.0f, 20.0f))); }
+
+// y = W x + b, and then what each step needs. A SIMD group works out 32 rows of 32 numbers.
+#if FAST
+#define LINEAR(NAME, OUT, LEAVE) \
+kernel void NAME(device half *w [[buffer(0)]], device const half *b [[buffer(1)]], device half *x [[buffer(2)]], device OUT *y [[buffer(3)]], constant See &d [[buffer(29)]], uint2 tg [[threadgroup_position_in_grid]]) { \
+  const uint first = tg.y * ROWS, from = tg.x * 32u; const int K = d.cols; \
+  constexpr auto one = matmul2d_descriptor(ROWS, 32, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply); \
+  matmul2d<one, execution_simdgroup> op; \
+  const uint start = min(from, d.rows - 32u); \
+  tensor<device half, dextents<int, 2>, tensor_inline> A(x + ulong(first) * K, dextents<int, 2>{K, ROWS}, array<int, 2>{1, K}); \
+  tensor<device half, dextents<int, 2>, tensor_inline> B(w + ulong(start) * K, dextents<int, 2>{K, 32}, array<int, 2>{1, K}); \
+  auto out = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>(); \
+  op.run(A, B, out); \
+  for (ushort i = 0; i < out.get_capacity(); i++) if (out.is_valid_element(i)) { \
+    const auto at = out.get_multidimensional_index(i); const uint r = start + at[0]; \
+    if (r < from) continue; \
+    const float v = out[i] + float(b[r]); device OUT &to = y[(ulong(first) + at[1]) * d.rows + r]; LEAVE; \
+  } \
+}
+#else
+#define LINEAR(NAME, OUT, LEAVE) \
+kernel void NAME(device const half *w [[buffer(0)]], device const half *b [[buffer(1)]], device const half *x [[buffer(2)]], device OUT *y [[buffer(3)]], constant See &d [[buffer(29)]], uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
+  const uint first = tg.y * ROWS, from = tg.x * 32u, start = min(from, d.rows - 32u); \
+  threadgroup float part[16][64]; \
+  simdgroup_half8x8 A[4], B[4]; simdgroup_float8x8 sum[4][4]; \
+  for (uint i = 0; i < 4; i++) for (uint j = 0; j < 4; j++) sum[i][j] = simdgroup_float8x8(0.0f); \
+  for (uint k = 0; k < d.cols; k += 8u) { \
+    for (uint i = 0; i < 4; i++) { A[i] = simdgroup_half8x8(0.0h); B[i] = simdgroup_half8x8(0.0h); simdgroup_load(A[i], x + (ulong(first) + i * 8u) * d.cols + k, ulong(d.cols)); simdgroup_load(B[i], w + (ulong(start) + i * 8u) * d.cols + k, ulong(d.cols), ulong2(0), true); } \
+    for (uint i = 0; i < 4; i++) for (uint j = 0; j < 4; j++) simdgroup_multiply_accumulate(sum[i][j], A[i], B[j], sum[i][j]); \
+  } \
+  for (uint i = 0; i < 4; i++) for (uint j = 0; j < 4; j++) simdgroup_store(sum[i][j], part[i * 4u + j], 8ul); \
+  simdgroup_barrier(mem_flags::mem_threadgroup); \
+  for (uint i = lane; i < 1024u; i += 32u) { \
+    const uint t = i / 32u, n = i % 32u, r = start + n; \
+    if (r < from) continue; \
+    const float v = part[t / 8u * 4u + n / 8u][t % 8u * 8u + n % 8u] + float(b[r]); device OUT &to = y[(ulong(first) + t) * d.rows + r]; LEAVE; \
+  } \
+}
+#endif
+LINEAR(linear_start, float, to = v)
+LINEAR(linear_keep, half, to = half(v))
+LINEAR(linear_bend, half, to = half(bend(v)))
+LINEAR(linear_bell, half, to = half(v * below(v)))
+LINEAR(linear_add, float, to += v)
+
+// Queries, keys and values of all heads, each head's together. The first two are turned by the patch's row, in the first half
+// of the numbers that turn together, and by its column in the second.
+kernel void deal(device const half *x [[buffer(0)]], device half *q [[buffer(1)]], device half *k [[buffer(2)]], device half *v [[buffer(3)]], constant See &d [[buffer(29)]], uint3 at [[thread_position_in_grid]]) {
+  const uint half_ = EACH / 2u, quarter = EACH / 4u;
+  const ulong to = (ulong(at.z) * d.count + at.y) * PAD;
+  if (at.x == 0u) for (uint i = EACH; i < PAD; i++) q[to + i] = k[to + i] = v[to + i] = 0.0h;
+  device const half *from = x + ulong(at.y) * 3u * WIDTH + at.z * EACH;
+  v[to + at.x] = from[2u * WIDTH + at.x]; v[to + half_ + at.x] = from[2u * WIDTH + half_ + at.x];
+  const uint2 p = patch_at(at.y, d.wide);
+  const float angle = float(at.x < quarter ? p.y : p.x) * pow(10000.0f, -float(at.x % quarter) / float(quarter)), c = cos(angle), s = sin(angle);
+  for (uint i = 0; i < 2; i++) {
+    const float a = from[i * WIDTH + at.x], b = from[i * WIDTH + half_ + at.x]; device half *y = i == 0u ? q : k;
+    y[to + at.x] = half(a * c - b * s); y[to + half_ + at.x] = half(b * c + a * s);
+  }
+}
+
+#if !FAST
+// What ROWS patches draw from all of them, for one head. Keys go by KEYS at a time, and what was drawn so far shrinks whenever a better match
+// turns up, so nothing has to be known beforehand. Four SIMD groups have 8 rows each, which is as much as fits in registers, and share one copy
+// of the keys and then of the values.
+kernel void gaze(device const half4 *q [[buffer(0)]], device const half4 *k [[buffer(1)]], device const half4 *v [[buffer(2)]], device half *y [[buffer(3)]], constant See &d [[buffer(29)]], uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint crew [[simdgroup_index_in_threadgroup]], uint me [[thread_index_in_threadgroup]]) {
+  const uint first = tg.x * ROWS + crew * 8u; const ulong head = ulong(tg.y) * d.count * EACH;
+  threadgroup half4 held[KEYS * EACH / 4]; threadgroup float all[4][8 * KEYS]; threadgroup half weights[4][8 * KEYS];
+  threadgroup float *s = all[crew]; threadgroup half *w = weights[crew];
+  const float scale = rsqrt(float(EACH));
+  const uint row = lane / 4u, col = lane % 4u * (KEYS / 4u);
+  // A thread's row: its best match so far, and the sum of what all matches count for next to that.
+  float top = -INFINITY, total = 0.0f;
+  simdgroup_half8x8 Q[EACH / 8]; simdgroup_float8x8 sum[EACH / 8];
+  for (uint l = 0; l < EACH / 8; l++) { simdgroup_load(Q[l], (device const half *)q + head + ulong(first) * EACH + l * 8u, ulong(EACH)); sum[l] = simdgroup_float8x8(0.0f); }
+  for (uint at = 0; at < d.count; at += KEYS) {
+    const ulong from = (head + ulong(at) * EACH) / 4u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = me; i < KEYS * EACH / 4; i += 128u) held[i] = k[from + i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 found[KEYS / 8];
+    for (uint j = 0; j < KEYS / 8; j++) {
+      found[j] = simdgroup_float8x8(0.0f);
+      for (uint l = 0; l < EACH / 8; l++) {
+        simdgroup_half8x8 K; simdgroup_load(K, (threadgroup const half *)held + j * 8u * EACH + l * 8u, ulong(EACH), ulong2(0), true);
+        simdgroup_multiply_accumulate(found[j], Q[l], K, found[j]);
+      }
+    }
+    for (uint j = 0; j < KEYS / 8; j++) simdgroup_store(found[j], s + j * 8u, ulong(KEYS));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = me; i < KEYS * EACH / 4; i += 128u) held[i] = v[from + i];
+    float a[KEYS / 4], most = top;
+    for (uint j = 0; j < KEYS / 4; j++) { a[j] = at + col + j < d.count ? s[row * KEYS + col + j] * scale : -INFINITY; most = max(most, a[j]); }
+    most = quad_max(most);
+    const float by = top == -INFINITY ? 0.0f : exp(top - most);
+    float here = 0.0f;
+    for (uint j = 0; j < KEYS / 4; j++) { const half x = exp(half(a[j] - most)); here += x; w[row * KEYS + col + j] = x; }
+    total = total * by + quad_sum(here); top = most;
+    for (uint j = lane; j < 64u; j += 32u) s[j] = 0.0f;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane % 4u == 0u) s[row * 9u] = by;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 less; simdgroup_load(less, s, 8ul);
+    simdgroup_half8x8 W[KEYS / 8];
+    for (uint j = 0; j < KEYS / 8; j++) simdgroup_load(W[j], w + j * 8u, ulong(KEYS));
+    for (uint l = 0; l < EACH / 8; l++) {
+      simdgroup_float8x8 next; simdgroup_multiply(next, less, sum[l]);
+      for (uint j = 0; j < KEYS / 8; j++) { simdgroup_half8x8 V; simdgroup_load(V, (threadgroup const half *)held + j * 8u * EACH + l * 8u, ulong(EACH)); simdgroup_multiply_accumulate(next, W[j], V, next); }
+      sum[l] = next;
+    }
+  }
+  for (uint l = 0; l < EACH / 8; l++) {
+    simdgroup_store(sum[l], s, 8ul);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = lane % 4u; j < 8u; j += 4u) y[ulong(first + row) * WIDTH + tg.y * EACH + l * 8u + j] = half(s[row * 8u + j] / total);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+#else
+// The same with matrix hardware: 16 patches by STEP keys, and everything in registers. Two SIMD groups go together, so that they
+// read the same keys at about the same time.
+kernel void gaze(device half *q [[buffer(0)]], device half *k [[buffer(1)]], device half *v [[buffer(2)]], device half *y [[buffer(3)]], constant See &d [[buffer(29)]], uint2 tg [[threadgroup_position_in_grid]], uint crew [[simdgroup_index_in_threadgroup]]) {
+  const uint first = (tg.x * 2u + crew) * 16u;
+  if (first >= d.count) return; const ulong head = ulong(tg.y) * d.count * PAD;
+  constexpr auto matching = matmul2d_descriptor(16, STEP, PAD, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto mixing = matmul2d_descriptor(16, PAD, STEP, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<matching, execution_simdgroup> match; matmul2d<mixing, execution_simdgroup> mixer;
+  typedef tensor<device half, extents<int, PAD, 16>, tensor_inline> rows_t;
+  typedef tensor<device half, extents<int, PAD, STEP>, tensor_inline> keys_t;
+  const array<int, 2> far{1, PAD};
+  rows_t Q(q + head + ulong(first) * PAD, extents<int, PAD, 16>(), far);
+  auto s = match.template get_destination_cooperative_tensor<rows_t, keys_t, float>();
+  auto w = mixer.template get_left_input_cooperative_tensor<half, half, float>();
+  typedef decltype(w) weights_t;
+  auto sum = mixer.template get_destination_cooperative_tensor<weights_t, keys_t, float>();
+  UNROLL for (ushort i = 0; i < sum.get_capacity(); i++) sum[i] = 0.0f;
+  // A thread has parts of two patches' matches, 8 rows apart, and shares those with the threads whose numbers differ
+  // from its own in the bits 1 and 8. Should a GPU ever do it in another way, the answer is not a number.
+  const ushort low = s.get_multidimensional_index(ushort(0))[1] & 7;
+  bool usual = low == simd_shuffle_xor(low, 1) && low == simd_shuffle_xor(low, 8) && s.get_capacity() == w.get_capacity();
+  UNROLL for (ushort i = 0; i < s.get_capacity(); i++) {
+    const auto a = s.get_multidimensional_index(i); const auto b = w.get_multidimensional_index(i);
+    usual = usual && s.is_valid_element(i) && a[0] == b[0] && a[1] == b[1] && (a[1] & 7) == low;
+  }
+  UNROLL for (ushort i = 0; i < sum.get_capacity(); i++) usual = usual && (!sum.is_valid_element(i) || (sum.get_multidimensional_index(i)[1] & 7) == low);
+  usual = simd_all(usual);
+  const float scale = rsqrt(float(EACH));
+  float2 top = -INFINITY, total = 0.0f;
+  for (uint at = 0; at < d.count; at += STEP) {
+    keys_t K(k + head + ulong(at) * PAD, extents<int, PAD, STEP>(), far);
+    match.run(Q, K, s);
+    const bool all_there = at + STEP <= d.count;
+    float2 most = top;
+    UNROLL for (ushort i = 0; i < s.get_capacity(); i++) {
+      const auto here = s.get_multidimensional_index(i);
+      s[i] = all_there || at + here[0] < d.count ? s[i] * scale : -INFINITY;
+      if (here[1] < 8) most.x = max(most.x, s[i]); else most.y = max(most.y, s[i]);
+    }
+    most = max(most, simd_shuffle_xor(most, 1)); most = max(most, simd_shuffle_xor(most, 8));
+    const float2 by = select(exp(top - most), float2(0.0f), top == -INFINITY);
+    float2 here = 0.0f;
+    UNROLL for (ushort i = 0; i < s.get_capacity(); i++) {
+      const bool upper = s.get_multidimensional_index(i)[1] < 8;
+      const half a = exp(half(s[i] - (upper ? most.x : most.y)));
+      w[i] = a; if (upper) here.x += a; else here.y += a;
+    }
+    here += simd_shuffle_xor(here, 1); here += simd_shuffle_xor(here, 8);
+    total = total * by + here; top = most;
+    UNROLL for (ushort i = 0; i < sum.get_capacity(); i++) sum[i] *= sum.get_multidimensional_index(i)[1] < 8 ? by.x : by.y;
+    keys_t V(v + head + ulong(at) * PAD, extents<int, PAD, STEP>(), far);
+    mixer.run(w, V, sum);
+  }
+  if (!usual) total = NAN;
+  UNROLL for (ushort i = 0; i < sum.get_capacity(); i++) if (sum.is_valid_element(i)) {
+    const auto a = sum.get_multidimensional_index(i);
+    if (a[0] < EACH) y[ulong(first + a[1]) * WIDTH + tg.y * EACH + a[0]] = half(sum[i] / (a[1] < 8 ? total.x : total.y));
+  }
+}
+#endif
+"#
+
+/// Lets go of the files. Parts of them can't be used any more.
+priv fn close_shelf(s: Shelf, g: metal.Gpu) needs { metal.Driver } {
+    for b in s.files { g.free(b) }
+    for b in s.copies { g.free(b) }
+}
+
+priv struct Joint { w: metal.Buffer, b: metal.Buffer, rows: u64, cols: u64 }
+priv struct Lens { first: Joint, second: Joint, deal: Joint, join: Joint, in: Joint, out: Joint }
+
+priv struct Lenses { fit_rows: metal.Kernel, fit_columns: metal.Kernel, cut: metal.Kernel, place: metal.Kernel, level: metal.Kernel, linear_start: metal.Kernel, linear_keep: metal.Kernel, linear_bend: metal.Kernel, linear_bell: metal.Kernel, linear_add: metal.Kernel, deal: metal.Kernel, gaze: metal.Kernel }
+
+/// A model's picture encoder on a GPU. Pictures go through one at a time.
+pub struct Eye {
+    pub shape: llm.Sight
+    priv k: Lenses
+    priv start: Joint
+    priv places: metal.Buffer
+    priv layers: Vec<Lens>
+    priv last: Joint
+    priv merge: Joint
+    priv leave: Joint
+    /// How many patches a SIMD group looks after, and the numbers a head takes up.
+    priv strip: u64
+    priv pad: u64
+    /// Room for this many patches, in `rooms`.
+    priv most: u64
+    priv rooms: Vec<metal.Buffer>
+}
+
+priv fn up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+/// A tensor of the encoder's as halves, and its shape.
+priv fn softened(mut s: Shelf, g: metal.Gpu, k: metal.Kernel, name: str) -> (metal.Buffer, Vec<u64>) needs { metal.Driver } fails { llm.Error, metal.Error } {
+    let .Some(i) = s.by_name.lookup(name) else { fail .BadWeights { why: "there is no tensor called $name" } }
+    let t = s.tensors[i]
+    let kind: u32 = match t.kind {
+        .BF16 => 0,
+        .F16 => 1,
+        .F32 => 2,
+        _ => fail .BadWeights { why: "$name is stored as ${t.kind.name()}, which isn't what this engine reads there" },
+    }
+    let n = t.count()
+    let from = t.from - s.skipped[s.file_of[i]]
+    let file = s.files[s.file_of[i]]
+    let whole = from % 4 == 0
+    let copy = file
+    if !whole {
+        copy = g.buffer_bytes(up(t.bytes, 4))?
+        g.write_u8(copy, 0, g.read_u8(file, from, t.bytes)?)?
+    }
+    let y = g.hidden(up(n, 2) / 2)?
+    let p = metal.Plan.new()
+    p.pass(metal.Pass { kernel: k, threads: metal.Grid { x: n }, buffers: [copy, y], offsets: [if whole { from } else { 0 }, 0], values: [kind] })
+    let _ = g.run(p, 1)?
+    if !whole { g.free(copy) }
+    (y, t.shape.clone())
+}
+
+priv fn joint(mut s: Shelf, g: metal.Gpu, k: metal.Kernel, name: str, rows: u64, cols: u64) -> Joint needs { metal.Driver } fails { llm.Error, metal.Error } {
+    let (w, shape) = softened(mut s, g, k, "$name.weight")?
+    let (b, plus) = softened(mut s, g, k, "$name.bias")?
+    let want: Vec<u64> = if cols == 0 { [rows] } else { [rows, cols] }
+    let long: Vec<u64> = [rows]
+    if shape != want || plus != long { fail .BadWeights { why: "$name should be $rows rows of ${std.num.max(cols, 1)} numbers and as many to add" } }
+    Joint { w, b, rows, cols }
+}
+
+/// Opens the picture encoder of the model in `dir`. `None`: it has none this engine knows.
+pub fn Eye.open(g: metal.Gpu, dir: str) -> Option<Eye> needs { metal.Driver, std.sys.Fs } fails { llm.Error, metal.Error, std.sys.IoError } {
+    let .Some(c) = llm.Sight.from_json(std.sys.Fs.read(std.path.join(dir, "config.json"))?)? else { return .None }
+    let shelf = open_shelf(g, dir)?
+    // Everything is copied, as halves, so the files needn't stay.
+    defer close_shelf(shelf, g)
+    let root = ""
+    for r in ["model.vision_tower.", "vision_tower.", "model.visual.", "visual."] { if shelf.by_name.contains("${r}pos_embed.weight") { root = r.clone() } }
+    if root == "" { return .None }
+    let each = c.width / c.heads
+    let wide = c.width * c.merge * c.merge
+    if each % 8 != 0 || c.width % 32 != 0 || c.out < 32 || c.inner < 32 { fail .BadSettings { why: "a picture encoder of ${c.width} numbers in ${c.heads} heads; this engine needs a multiple of 32, and heads of a multiple of 8" } }
+    let fast: u64 = if g.info().tensors { 1 } else { 0 }
+    g.compile("#define WIDTH ${c.width}u\n#define HEADS ${c.heads}u\n#define EACH $each\n#define PATCH ${c.patch}u\n#define FRAMES ${c.frames}u\n#define MERGE ${c.merge}u\n#define SIDE ${c.side}u\n#define FAST $fast\n$SEEING")?
+    let k = Lenses { fit_rows: g.kernel("fit_rows")?, fit_columns: g.kernel("fit_columns")?, cut: g.kernel("cut")?, place: g.kernel("place")?, level: g.kernel("level")?, linear_start: g.kernel("linear_start")?, linear_keep: g.kernel("linear_keep")?, linear_bend: g.kernel("linear_bend")?, linear_bell: g.kernel("linear_bell")?, linear_add: g.kernel("linear_add")?, deal: g.kernel("deal")?, gaze: g.kernel("gaze")? }
+    let soft = g.kernel("soften")?
+
+    // Files differ in how they lay out a patch's weights.
+    let (w, shape) = softened(mut shelf, g, soft, "${root}patch_embed.proj.weight")?
+    let (b, _) = softened(mut shelf, g, soft, "${root}patch_embed.proj.bias")?
+    let pixels = 3 * c.frames * c.patch * c.patch
+    let last: Vec<u64> = [c.width, c.frames, c.patch, c.patch, 3]
+    let flat: Vec<u64> = [c.width, pixels]
+    let first: Vec<u64> = [c.width, 3, c.frames, c.patch, c.patch]
+    if shape == last {
+        let turned = g.hidden(c.width * pixels / 2)?
+        let p = metal.Plan.new()
+        p.pass(metal.Pass { kernel: g.kernel("reorder")?, threads: metal.Grid { x: pixels, y: c.width }, buffers: [w, turned] })
+        let _ = g.run(p, 1)?
+        g.free(w)
+        w = turned
+    } else if shape != flat && shape != first { fail .BadWeights { why: "the picture encoder's first weights have an unknown shape" } }
+    let (places, grid) = softened(mut shelf, g, soft, "${root}pos_embed.weight")?
+    let want: Vec<u64> = [c.side * c.side, c.width]
+    if grid != want { fail .BadWeights { why: "the picture encoder's places should be ${want[0]} rows of ${want[1]}" } }
+    let layers: Vec<Lens> = []
+    for i in 0..c.layers {
+        let at = "${root}blocks.$i."
+        layers.push(Lens {
+            first: joint(mut shelf, g, soft, "${at}norm1", c.width, 0)?,
+            second: joint(mut shelf, g, soft, "${at}norm2", c.width, 0)?,
+            deal: joint(mut shelf, g, soft, "${at}attn.qkv", 3 * c.width, c.width)?,
+            join: joint(mut shelf, g, soft, "${at}attn.proj", c.width, c.width)?,
+            in: joint(mut shelf, g, soft, "${at}mlp.linear_fc1", c.inner, c.width)?,
+            out: joint(mut shelf, g, soft, "${at}mlp.linear_fc2", c.width, c.inner)?,
+        })
+    }
+    .Some(Eye {
+        shape: c,
+        k,
+        start: Joint { w, b, rows: c.width, cols: pixels },
+        places,
+        layers,
+        last: joint(mut shelf, g, soft, "${root}merger.norm", c.width, 0)?,
+        merge: joint(mut shelf, g, soft, "${root}merger.linear_fc1", wide, wide)?,
+        leave: joint(mut shelf, g, soft, "${root}merger.linear_fc2", c.out, wide)?,
+        strip: if fast == 1 { 16 } else { 8 },
+        pad: if fast == 1 { up(each, 16) } else { each },
+        most: 0,
+        rooms: [],
+    })
+}
+
+priv fn Eye.linear(e: Eye, mut p: metal.Plan, kernel: metal.Kernel, j: Joint, x: metal.Buffer, y: metal.Buffer, n: u64) {
+    p.pass(metal.Pass { kernel, threads: metal.Grid { x: up(j.rows, 32), y: up(n, 32) / 32 }, group: metal.Grid { x: 32, y: 1, z: 1 }, buffers: [j.w, j.b, x, y], values: [j.rows.to_u32(), j.cols.to_u32()] })
+}
+priv fn Eye.level(e: Eye, mut p: metal.Plan, j: Joint, x: metal.Buffer, y: metal.Buffer, n: u64) {
+    p.pass(metal.Pass { kernel: e.k.level, threads: metal.Grid { x: 32, y: n }, group: metal.Grid { x: 32, y: 1, z: 1 }, buffers: [x, y, j.w, j.b] })
+}
+
+/// What to look at: `frames` pictures one after the other, each of `across` by `down` pixels of red, green, blue and a byte that isn't
+/// used. They are brought to `wide` by `high` pixels first, which are multiples of [[llm.Sight.step]].
+pub struct View { pub pixels: Vec<u8>, pub across: u64, pub down: u64, pub wide: u64, pub high: u64, pub frames: u64 = 1 }
+
+/// Turns pixels into rows for the language model. A still picture is one frame, and a video goes through a few frames at a time, as many as
+/// [[llm.Sight]] says go into one patch. The rows are written to `y` from row `at` on, and up to 31 more of no use after them. Returns how
+/// long the GPU took, in nanoseconds.
+pub fn Eye.look(mut e: Eye, g: metal.Gpu, what: View, y: metal.Buffer, at: u64) -> u64 needs { metal.Driver } fails { llm.Error, metal.Error } {
+    let c = e.shape
+    let (wide, high, frames) = (what.wide, what.high, what.frames)
+    let n = wide / c.patch * (high / c.patch)
+    if n == 0 || wide % c.step() != 0 || high % c.step() != 0 || frames == 0 || frames > c.frames || what.pixels.len() == 0 || what.pixels.len() != frames * what.across * what.down * 4 { fail .BadPicture { why: "${what.pixels.len()} bytes aren't $frames frames of ${what.across} by ${what.down}, or they can't be made $wide by $high" } }
+    let rows = n / (c.merge * c.merge)
+    if y.bytes < (at + up(rows, 32)) * c.out * 4 { fail .BadPicture { why: "there is no room for its $rows rows" } }
+    if n > e.most {
+        for b in e.rooms { g.free(b) }
+        e.rooms.clear()
+        e.most = 0
+        let m = up(n, 32 * c.merge * c.merge)
+        let heads = m * c.heads * e.pad / 2
+        // What runs through, then halves: the patches or what is dealt out, the level row, three for the heads, what was drawn, and the middle.
+        let wide_most = std.num.max(3 * c.width, 3 * c.frames * c.patch * c.patch)
+        for count in [m * c.width, m * wide_most / 2, m * c.width / 2, heads, heads, heads, m * c.width / 2, m * std.num.max(c.inner, c.width) / 2] { e.rooms.push(g.hidden(count)?) }
+        e.most = m
+    }
+    let given = g.buffer_bytes(what.pixels.len())?
+    defer g.free(given)
+    g.write_u8(given, 0, what.pixels.view_of())?
+    // Brought to its size along the rows first, and then down the columns.
+    let fits = what.across == wide && what.down == high
+    let half = g.hidden(if fits { 1 } else { frames * what.down * wide * 4 })?
+    defer g.free(half)
+    let sized = g.hidden(if fits { 1 } else { frames * high * wide })?
+    defer g.free(sized)
+    let source = if fits { given } else { sized }
+    let (x, big, flat, q) = (e.rooms[0], e.rooms[1], e.rooms[2], e.rooms[3])
+    let (k, v, drawn, inner) = (e.rooms[4], e.rooms[5], e.rooms[6], e.rooms[7])
+    let about: Vec<u32> = [v.to_u32() for v in [c.width, 3 * c.frames * c.patch * c.patch, n, wide / c.patch, high / c.patch, frames]]
+    let p = metal.Plan.new()
+    if !fits {
+        for f in 0..frames {
+            p.pass(metal.Pass { kernel: e.k.fit_rows, threads: metal.Grid { x: wide, y: what.down }, buffers: [given, half], offsets: [f * what.across * what.down * 4, f * wide * what.down * 16], values: [what.across.to_u32(), wide.to_u32(), 0, 1] })
+            p.pass(metal.Pass { kernel: e.k.fit_columns, threads: metal.Grid { x: wide, y: high }, buffers: [half, sized], offsets: [f * wide * what.down * 16, f * wide * high * 4], values: [what.down.to_u32(), high.to_u32(), wide.to_u32(), 0] })
+        }
+    }
+    p.pass(metal.Pass { kernel: e.k.cut, threads: metal.Grid { x: e.start.cols, y: n }, buffers: [source, big], values: about.clone() })
+    e.linear(mut p, e.k.linear_start, e.start, big, x, n)
+    p.pass(metal.Pass { kernel: e.k.place, threads: metal.Grid { x: c.width, y: n }, buffers: [e.places, x], values: about.clone() })
+    let spent: u64 = 0
+    // Jobs of a moderate length let others have the GPU in between.
+    let work: u64 = 0
+    for l in e.layers {
+        e.level(mut p, l.first, x, flat, n)
+        e.linear(mut p, e.k.linear_keep, l.deal, flat, big, n)
+        p.pass(metal.Pass { kernel: e.k.deal, threads: metal.Grid { x: c.width / c.heads / 2, y: n, z: c.heads }, buffers: [big, q, k, v], values: about.clone() })
+        p.pass(metal.Pass { kernel: e.k.gaze, threads: metal.Grid { x: up(n, 32) * 32 / e.strip, y: c.heads }, group: metal.Grid { x: 32 * 32 / e.strip, y: 1, z: 1 }, buffers: [q, k, v, drawn], values: about.clone() })
+        e.linear(mut p, e.k.linear_add, l.join, drawn, x, n)
+        e.level(mut p, l.second, x, flat, n)
+        e.linear(mut p, e.k.linear_bend, l.in, flat, inner, n)
+        e.linear(mut p, e.k.linear_add, l.out, inner, x, n)
+        work += n * (n + 4096)
+        if work > 200_000_000 {
+            spent += g.run(p, 1)?
+            p = metal.Plan.new()
+            work = 0
+        }
+    }
+    e.level(mut p, e.last, x, flat, n)
+    e.linear(mut p, e.k.linear_bell, e.merge, flat, inner, rows)
+    p.pass(metal.Pass { kernel: e.k.linear_start, threads: metal.Grid { x: up(c.out, 32), y: up(rows, 32) / 32 }, group: metal.Grid { x: 32, y: 1, z: 1 }, buffers: [e.leave.w, e.leave.b, inner, y], offsets: [0, 0, 0, at * c.out * 4], values: [c.out.to_u32(), e.leave.cols.to_u32()] })
+    spent + g.run(p, 1)?
+}

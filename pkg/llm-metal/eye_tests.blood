@@ -1,0 +1,328 @@
+/// The picture encoder, checked on small made-up ones against plain sums in double precision.
+namespace llm_metal.tests
+
+/// The shape of a made-up encoder.
+@derive(Copy) struct Small { width: u64, heads: u64 }
+const DEEP: u64 = 2
+const BETWEEN: u64 = 48
+const SQUARE: u64 = 4
+const GRID: u64 = 5
+const OUT: u64 = 40
+const PIXELS: u64 = 3 * 2 * SQUARE * SQUARE
+
+/// Number `i` of tensor `id`, which a half holds exactly.
+fn part(id: u64, i: u64) -> f64 { ((((id * 1_000_003 + i * 10_007 + 12_345) * 2_654_435_761) >> 13) % 512).to_f64() / 1024.0 - 0.25 }
+/// Number `i` of what is added: the same, smaller.
+fn plus(id: u64, i: u64) -> f64 { part(id + 500, i) / 4.0 }
+
+struct Tower { header: str, data: std.bytes.Bytes }
+fn Tower.put(mut t: Tower, name: str, shape: str, numbers: Vec<f64>) {
+    let from = t.data.len()
+    for x in numbers { t.data.push_u32_le(x.to_f32().to_bits()) }
+    if t.header.len() > 1 { t.header.push(",") }
+    t.header.push("\"vision_tower.$name\":{\"dtype\":\"F32\",\"shape\":$shape,\"data_offsets\":[$from,${t.data.len()}]}")
+}
+fn Tower.joint(mut t: Tower, name: str, id: u64, rows: u64, cols: u64) {
+    t.put("$name.weight", if cols == 0 { "[$rows]" } else { "[$rows,$cols]" }, [(if cols == 0 { 1.0 } else { 0.0 }) + part(id, i) for i in 0..rows * std.num.max(cols, 1)])
+    t.put("$name.bias", "[$rows]", [plus(id, i) for i in 0..rows])
+}
+
+fn write_tower(dir: str, c: Small) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, "config.json"), "{\"image_token_id\":5,\"video_token_id\":6,\"vision_start_token_id\":7,\"vision_end_token_id\":8,\"vision_config\":{\"depth\":$DEEP,\"hidden_size\":${c.width},\"num_heads\":${c.heads},\"intermediate_size\":$BETWEEN,\"patch_size\":$SQUARE,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":${GRID * GRID},\"out_hidden_size\":$OUT}}")?
+    let t = Tower { header: "{", data: std.bytes.Bytes.new() }
+    // Laid out from frame to colour, as these files have it.
+    let first: Vec<f64> = []
+    for r in 0..c.width { for i in 0..PIXELS { first.push(part(1, r * PIXELS + i % 3 * (PIXELS / 3) + i / 3)) } }
+    t.put("patch_embed.proj.weight", "[${c.width},2,$SQUARE,$SQUARE,3]", first)
+    t.put("patch_embed.proj.bias", "[${c.width}]", [plus(1, i) for i in 0..c.width])
+    t.put("pos_embed.weight", "[${GRID * GRID},${c.width}]", [part(2, i) for i in 0..GRID * GRID * c.width])
+    for l in 0..DEEP {
+        let (at, id) = ("blocks.$l", 10 + 10 * l)
+        t.joint("$at.norm1", id, c.width, 0)
+        t.joint("$at.attn.qkv", id + 1, 3 * c.width, c.width)
+        t.joint("$at.attn.proj", id + 2, c.width, c.width)
+        t.joint("$at.norm2", id + 3, c.width, 0)
+        t.joint("$at.mlp.linear_fc1", id + 4, BETWEEN, c.width)
+        t.joint("$at.mlp.linear_fc2", id + 5, c.width, BETWEEN)
+    }
+    t.joint("merger.norm", 3, c.width, 0)
+    t.joint("merger.linear_fc1", 4, 4 * c.width, 4 * c.width)
+    t.joint("merger.linear_fc2", 5, OUT, 4 * c.width)
+    t.header.push("}")
+    while t.header.len() % 8 != 0 { t.header.push(" ") }
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(t.header.len())
+    out.push_str(t.header)
+    out.push_bytes(t.data.view_of())
+    std.sys.Fs.write(std.path.join(dir, "model.safetensors"), std.bytes.Bytes.into_vec(move out))?
+}
+
+fn straight(id: u64, rows: u64, x: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for r in 0..rows {
+        let sum = plus(id, r)
+        for i in 0..x.len() { sum += part(id, r * x.len() + i) * x[i] }
+        out.push(sum)
+    }
+    out
+}
+fn leveled(id: u64, x: Vec<f64>) -> Vec<f64> {
+    let n = x.len().to_f64()
+    let (mean, all) = (0.0f64, 0.0f64)
+    for v in x { mean += v / n }
+    for v in x { all += (v - mean) * (v - mean) / n }
+    let by = (all + 1.0e-6).sqrt()
+    [(x[i] - mean) / by * (1.0 + part(id, i)) + plus(id, i) for i in 0..x.len()]
+}
+/// The bell curve's share below x, by adding up its series.
+fn share(x: f64) -> f64 {
+    if x < -8.0 { return 0.0 }
+    if x > 8.0 { return 1.0 }
+    let (term, sum, n) = (x, x, 1.0f64)
+    for _ in 0..200u64 {
+        n += 2.0
+        term *= x * x / n
+        sum += term
+    }
+    0.5 + sum * std.f64.exp(-x * x / 2.0) / 2.506_628_274_631_000_5
+}
+
+/// What the encoder makes of a picture of `wide` by `high` patches, with one or two frames.
+fn by_hand(c: Small, pixels: Vec<u8>, wide: u64, high: u64, frames: u64) -> Vec<f64> {
+    let spots: Vec<(u64, u64)> = []
+    for y in 0..high / 2 { for x in 0..wide / 2 { for i in 0..4u64 { spots.push((2 * x + i % 2, 2 * y + i / 2)) } } }
+    let rows: Vec<Vec<f64>> = []
+    for (px, py) in spots {
+        let seen: Vec<f64> = []
+        for colour in 0..3u64 { for f in 0..2u64 { for y in 0..SQUARE { for x in 0..SQUARE {
+            let at = ((std.num.min(f, frames - 1) * high + py) * SQUARE + y) * wide * SQUARE + px * SQUARE + x
+            seen.push(pixels[4 * at + colour].to_f64() / 127.5 - 1.0)
+        } } } }
+        let x = straight(1, c.width, seen.view_of())
+        // Places between those of the grid, whose corners are the picture's.
+        let (gx, gy) = (px.to_f64() * (GRID - 1).to_f64() / (wide - 1).to_f64(), py.to_f64() * (GRID - 1).to_f64() / (high - 1).to_f64())
+        for (a, b) in [(0u64, 0u64), (1, 0), (0, 1), (1, 1)] {
+            let (u, v) = (gx.floor().to_u64() + a, gy.floor().to_u64() + b)
+            let by = (1.0 - (gx - u.to_f64()).abs()) * (1.0 - (gy - v.to_f64()).abs())
+            if by > 0.0 { for i in 0..c.width { x[i] += by * part(2, (v * GRID + u) * c.width + i) } }
+        }
+        rows.push(x)
+    }
+    let each = c.width / c.heads
+    for l in 0..DEEP {
+        let id = 10 + 10 * l
+        let all: Vec<Vec<f64>> = []
+        for r in 0..rows.len() {
+            let x = straight(id + 1, 3 * c.width, leveled(id, rows[r]).view_of())
+            // Queries and keys are turned: one half of the pairs by the row, the other by the column.
+            for h in 0..2 * c.heads { for i in 0..each / 2 {
+                let quarter = each / 4
+                let place = if i < quarter { spots[r].1 } else { spots[r].0 }
+                let angle = place.to_f64() * std.f64.pow(10000.0, -(i % quarter).to_f64() / quarter.to_f64())
+                let (a, b) = (x[h * each + i], x[h * each + each / 2 + i])
+                x[h * each + i] = a * angle.cos() - b * angle.sin()
+                x[h * each + each / 2 + i] = b * angle.cos() + a * angle.sin()
+            } }
+            all.push(x)
+        }
+        let next: Vec<Vec<f64>> = []
+        for r in 0..rows.len() {
+            let drawn: Vec<f64> = []
+            for h in 0..c.heads {
+                let weights: Vec<f64> = []
+                let total = 0.0
+                for o in 0..rows.len() {
+                    let match_ = 0.0
+                    for i in 0..each { match_ += all[r][h * each + i] * all[o][c.width + h * each + i] }
+                    weights.push(std.f64.exp(match_ / each.to_f64().sqrt()))
+                    total += weights[o]
+                }
+                for i in 0..each {
+                    let sum = 0.0
+                    for o in 0..rows.len() { sum += weights[o] / total * all[o][2 * c.width + h * each + i] }
+                    drawn.push(sum)
+                }
+            }
+            let x = rows[r].clone()
+            let more = straight(id + 2, c.width, drawn.view_of())
+            for i in 0..c.width { x[i] += more[i] }
+            let inner = [0.5 * v * (1.0 + (0.797_884_560_8 * (v + 0.044_715 * v * v * v)).tanh()) for v in straight(id + 4, BETWEEN, leveled(id + 3, x).view_of())]
+            let back = straight(id + 5, c.width, inner.view_of())
+            for i in 0..c.width { x[i] += back[i] }
+            next.push(x)
+        }
+        rows = next
+    }
+    let out: Vec<f64> = []
+    for s in 0..rows.len() / 4 {
+        let four: Vec<f64> = []
+        for i in 0..4u64 { four.append_cloned(leveled(3, rows[4 * s + i])) }
+        let inner = [v * share(v) for v in straight(4, 4 * c.width, four.view_of())]
+        out.append_cloned(straight(5, OUT, inner.view_of()))
+    }
+    out
+}
+
+/// How far off the rows are on the whole, next to how large they are.
+fn rough(got: Vec<f32>, want: Vec<f64>) -> f64 {
+    let (off, all) = (0.0f64, 0.0f64)
+    for i in 0..want.len() {
+        off += (got[i].to_f64() - want[i]) * (got[i].to_f64() - want[i])
+        all += want[i] * want[i]
+    }
+    (off / all).sqrt()
+}
+
+fn speckled(n: u64, seed: u64) -> Vec<u8> { [((part(seed, i) * 1024.0 + 256.0).to_u64() % 256).to_u8() for i in 0..n * 4] }
+
+fn tower_matches(c: Small) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("blood-eye")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    write_tower(dir.path(), c)?
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let .Some(e) = llm_metal.Eye.open(g, dir.path())? else {
+        assert false
+        return
+    }
+    // A few patches, more than one lot of them, and a video's two frames; the later ones go after rows that must stay.
+    for (wide, high, frames) in [(4u64, 2u64, 1u64), (14, 12, 1), (6, 8, 2)] {
+        let pixels = speckled(wide * high * SQUARE * SQUARE * frames, 90 + wide)
+        let want = by_hand(c, pixels, wide, high, frames)
+        let n = wide * high / 4
+        let y = g.buffer((n + 40) * OUT)?
+        defer g.free(y)
+        let marks: Vec<f32> = Vec.filled(3 * OUT, 7.0f32)
+        g.write(y, 0, marks)?
+        let _ = e.look(g, llm_metal.View { pixels, across: wide * SQUARE, down: high * SQUARE, wide: wide * SQUARE, high: high * SQUARE, frames }, y, 3)?
+        assert g.read(y, 0, 3 * OUT)? == marks
+        // As near as halves get.
+        assert rough(g.read(y, 3 * OUT, n * OUT)?, want) < 0.003
+    }
+}
+
+test "a made-up picture encoder gives the rows worked out by hand" {
+    provide { metal.Driver, std.sys.Host } {
+        tower_matches(Small { width: 64, heads: 4 })?
+        // Heads that matrix hardware has to have padded.
+        tower_matches(Small { width: 64, heads: 8 })?
+    }
+}
+
+/// One side brought to another length by the cubic rule, in double precision.
+fn stretched(x: Vec<f64>, to: u64) -> Vec<f64> {
+    let by = x.len().to_f64() / to.to_f64()
+    let wide = std.num.max(by, 1.0)
+    let out: Vec<f64> = []
+    for t in 0..to {
+        let here = (t.to_f64() + 0.5) * by
+        let (sum, all) = (0.0f64, 0.0f64)
+        for i in 0..x.len() {
+            let d = ((i.to_f64() + 0.5 - here) / wide).abs()
+            let w = if d < 1.0 { (1.5 * d - 2.5) * d * d + 1.0 } else if d < 2.0 { ((-0.5 * d + 2.5) * d - 4.0) * d + 2.0 } else { 0.0 }
+            sum += w * x[i]
+            all += w
+        }
+        out.push(sum / all)
+    }
+    out
+}
+
+test "a picture is brought to size like one sized beforehand" {
+    provide { metal.Driver, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-eye")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_tower(dir.path(), Small { width: 64, heads: 4 })?
+        let g = metal.Gpu.open()?
+        defer metal.Gpu.close(move g)
+        let .Some(e) = llm_metal.Eye.open(g, dir.path())? else {
+            assert false
+            return
+        }
+        // Smaller one way and larger the other.
+        let (across, down, wide, high) = (37u64, 19u64, 24u64, 32u64)
+        let given = speckled(across * down, 77)
+        let sized: Vec<u8> = Vec.filled(wide * high * 4, 255u8)
+        for colour in 0..3u64 {
+            let rows = [stretched([given[4 * (y * across + x) + colour].to_f64() for x in 0..across], wide) for y in 0..down]
+            for x in 0..wide {
+                let line = stretched([rows[y][x] for y in 0..down], high)
+                for y in 0..high { sized[4 * (y * wide + x) + colour] = std.num.clamp(line[y].round(), 0.0, 255.0).to_u8() }
+            }
+        }
+        let y = g.buffer(64 * OUT)?
+        let n = wide * high / 64
+        let _ = e.look(g, llm_metal.View { pixels: given.clone(), across, down, wide, high }, y, 0)?
+        let got = g.read(y, 0, n * OUT)?
+        let _ = e.look(g, llm_metal.View { pixels: sized, across: wide, down: high, wide, high }, y, 0)?
+        assert between(got, g.read(y, 0, n * OUT)?) < 0.01
+        let wrong = llm_metal.View { pixels: given, across, down, wide: 20, high }
+        assert (try { let _ = e.look(g, wrong, y, 0)?; false } catch { llm.Error.BadPicture { .. } => true, _ => ? })
+    }
+}
+
+/// The scores after all of `text`, of which the engine has the first `has` tokens.
+fn after(mut e: llm_metal.Engine, g: metal.Gpu, text: Vec<u32>, has: u64) -> Vec<f32> needs { metal.Driver } fails { llm.Error, metal.Error } {
+    let last = text.len() - 1
+    if has < last { e.read(g, text[has..last])? }
+    e.push(g, text[last], true)?
+    e.scores(g)?
+}
+
+/// Rows in place of tokens: a picture of one row that is a token's own numbers is that token, and larger ones read the same in any lots.
+fn pictures_in_text(made: Made) needs { metal.Driver, std.sys.Fs, std.sys.Env } fails { llm.Error, metal.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("blood-eye")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    write(dir.path(), .F16, false, made)?
+    let path = std.path.join(dir.path(), "config.json")
+    let old = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => "", _ => ? }
+    std.sys.write_text(path, "{\"image_token_id\":5,\"video_token_id\":6,\"vision_start_token_id\":7,\"vision_end_token_id\":8,\"vision_config\":{\"depth\":1,\"hidden_size\":64,\"num_heads\":4,\"intermediate_size\":64,\"patch_size\":4,\"num_position_embeddings\":4,\"out_hidden_size\":$WIDTH},${old[1..old.len()]}")?
+    let g = metal.Gpu.open()?
+    defer metal.Gpu.close(move g)
+    let e = llm_metal.Engine.open(g, dir.path(), 256)?
+    defer e.close(g)
+    let rows = g.buffer(40 * WIDTH)?
+    // The placeholder's own numbers, so that what n-grams see is the same too.
+    let own = embedded(5)
+    g.write(rows, 0, [own[i].to_f32() for i in 0..WIDTH])?
+    g.write(rows, WIDTH, [(part(33, i) * 4.0).to_f32() for i in 0..39 * WIDTH])?
+    let text: Vec<u32> = [9, 4, 5, 11, 2, 5, 13, 1, 10]
+    let want = after(mut e, g, text, 0)?
+    e.rewind(0)?
+    let seen = text.clone()
+    for at in [2u64, 5] { seen[at] = llm.seen_token(1, at, false) }
+    e.watch([llm_metal.Scene { at: 2, wide: 1, high: 1, rows }, llm_metal.Scene { at: 5, wide: 1, high: 1, rows }])?
+    assert (between(after(mut e, g, seen, 0)?, want)) < 0.001
+    // Two pictures of 5 by 3 and 2 by 4.
+    let long: Vec<u32> = [9, 4]
+    for i in 0..15u64 { long.push(llm.seen_token(2, i, false)) }
+    for t in [3u32, 12] { long.push(t) }
+    for i in 0..8u64 { long.push(llm.seen_token(3, i, true)) }
+    for t in [1u32, 2, 10, 4, 4, 9] { long.push(t) }
+    let scenes: Vec<llm_metal.Scene> = [llm_metal.Scene { at: 2, wide: 5, high: 3, rows, from: 1 }, llm_metal.Scene { at: 19, wide: 2, high: 4, rows, from: 20 }]
+    e.rewind(0)?
+    e.watch(scenes)?
+    for i in 0..long.len() { e.push(g, long[i], i + 1 == long.len())? }
+    let single = e.scores(g)?
+    let worst: f64 = 0.0
+    for cut in [0u64, 1, 9, 20, 30] {
+        e.rewind(0)?
+        e.watch(scenes)?
+        if cut > 0 { e.read(g, long[0..cut])? }
+        worst = std.num.max(worst, between(after(mut e, g, long, cut)?, single))
+    }
+    assert worst < 0.01
+    // The shape counts, not only the rows.
+    e.rewind(0)?
+    e.watch([llm_metal.Scene { at: 2, wide: 15, high: 1, rows, from: 1 }, scenes[1].clone()])?
+    let other = between(after(mut e, g, long, 0)?, single)
+    assert other > 4.0 * worst && other > 0.0001
+    // A picture's token without its picture.
+    e.rewind(0)?
+    e.watch([])?
+    assert (try { e.read(g, long.view_of())?; false } catch { llm.Error.NoSuchToken { .. } => true, _ => ? })
+}
+
+test "pictures in a text, with running layers" { provide { metal.Driver, std.sys.Host } { pictures_in_text(.Hybrid)? } }
+test "pictures in a text, with streams" { provide { metal.Driver, std.sys.Host } { pictures_in_text(.Streams)? } }
+test "pictures in a text, with experts" { provide { metal.Driver, std.sys.Host } { pictures_in_text(.Experts)? } }

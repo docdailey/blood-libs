@@ -8,9 +8,10 @@ Libraries written in [Blood](https://blood-lang.org/). `milp`, `routing` and `ll
 | [`routing`](pkg/routing) | Plans delivery routes for mixed fleets, with depots, time windows and capacities |
 | [`metal`](pkg/metal) | Runs compute shaders on Apple GPUs, with common operations ready made |
 | [`cuda`](pkg/cuda) | The same for NVIDIA GPUs |
+| [`media`](pkg/media) | Turns picture, PDF and video files into pixels with the system's own decoders, on macOS |
 | [`milp-metal`](pkg/milp-metal), [`milp-cuda`](pkg/milp-cuda) | Run the relaxation of large `milp` models on a GPU |
 | [`llm`](pkg/llm) | Reads language-model files, turns text into tokens and back, writes out conversations with tools, and holds replies to a JSON Schema |
-| [`llm-metal`](pkg/llm-metal) | Runs a language model on an Apple GPU straight from its files: Qwen3, Qwen 3.5 to 3.8 and Qwen 4, several conversations at once |
+| [`llm-metal`](pkg/llm-metal) | Runs a language model on an Apple GPU straight from its files: Qwen3, Qwen 3.5 to 3.8 and Qwen 4, several conversations at once, with pictures and videos |
 
 [Benchmarks](BENCHMARKS.md) compare five GPUs, cuOpt and HiGHS.
 

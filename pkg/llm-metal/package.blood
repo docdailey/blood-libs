@@ -6,6 +6,7 @@ Package {
     test_caps: [.Fs, .Env]
     deps: [
         Dep { name: "llm" }
+        Dep { name: "media", allow_ffi: true }
         Dep { name: "metal", allow_ffi: true }
     ]
 }

@@ -16,6 +16,8 @@ namespace llm
     NoSuchToken { id: u32 }
     /// The model blends its past into a running memory, so it can't return to `kept` tokens: only to none.
     Blended { kept: u64 }
+    /// A picture can't be read, or has a shape the model can't take.
+    BadPicture { why: str }
 }
 
 /// How each number of a tensor is stored.

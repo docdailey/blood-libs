@@ -1,0 +1,161 @@
+/// From a file's contents to what the picture encoder takes: pages and frames picked, sized and turned into pixels.
+namespace llm_metal
+
+/// A picture on its way into a text: what to look at, and words that go before it. A long PDF or a video becomes several.
+pub struct Sketch {
+    pub view: View
+    /// For a part of a video: when it is, as the models expect it.
+    pub note: str = ""
+    pub video: bool = false
+    /// Tells it apart from others, see [[llm.seen_token]].
+    pub of: u64
+}
+
+/// How closely to look. More pixels show smaller print, and take longer: every 1,024 of them are a token.
+pub struct Closeness {
+    /// Pixels of a picture or a page.
+    pub least: u64 = 65_536
+    pub most: u64 = 2_359_296
+    /// Dots per inch a page of a PDF is drawn with at most.
+    pub dpi: f64 = 200.0
+    /// Pages of a PDF to take, counting from 0. Empty: all.
+    pub pages: Vec<u64> = []
+    /// Frames of a video for each second, how many in all at most, and pixels for all of them together.
+    pub pace: f64 = 2.0
+    pub frames: u64 = 128
+    pub film: u64 = 16_777_216
+    /// Rows there is room for. More is refused before any work is done.
+    pub room: u64 = 0xFFFF_FFFF
+}
+
+/// How many of a PDF's pages are taken at once at most, so that a small file can't ask for endless work.
+pub const MOST_LEAVES: u64 = 500
+
+/// Rows along the sides of what the encoder makes of it.
+pub fn Sketch.grid(s: Sketch, eye: llm.Sight) -> (u64, u64) { (s.view.wide / eye.step(), s.view.high / eye.step()) }
+
+/// A number that stands for these contents and what was made of them.
+priv fn mark_of(contents: [u8; 32], parts: [u64]) -> u64 {
+    let h = std.hash.Blake3.new()
+    h.update(contents)
+    for p in parts { for i in 0..8u64 { h.update([(p >> 8 * i & 255).to_u8()]) } }
+    let all = h.finish()
+    let out: u64 = 0
+    for i in 0..8u64 { out = out << 8 | all[i].to_u64() }
+    out
+}
+
+/// When each part of a video is, one decimal place, as `<3.5 seconds>`.
+priv fn clock_note(seconds: f64) -> str {
+    let tenths = (std.num.max(seconds, 0.0) * 10.0).round().to_u64()
+    "<${tenths / 10}.${tenths % 10} seconds>"
+}
+
+/// Which frames of a video to take, given when each is shown: `pace` a second, evenly from the first to the last, at least 4 if there are as
+/// many, and at most `most`.
+pub fn frames_of(times: Vec<f64>, pace: f64, most: u64) -> Vec<u64> {
+    let all = times.len()
+    if all < 2 { return [i for i in 0..all] }
+    // The last frame is shown for as long as the others.
+    let lasts = (times[all - 1] - times[0]) * all.to_f64() / (all - 1).to_f64()
+    let n = std.num.min(std.num.min(std.num.max((lasts * pace).to_u64(), 4), most), all)
+    if n < 2 { return [0] }
+    [(i.to_f64() * (all - 1).to_f64() / (n - 1).to_f64()).round().to_u64() for i in 0..n]
+}
+
+/// What a file holds, ready to be looked at: a picture, the pages of a PDF, or a video.
+pub fn sketch(eye: llm.Sight, bytes: [u8], how: Closeness) -> Vec<Sketch> needs { media.Driver } fails { llm.Error } {
+    try { drawn(eye, bytes, how)? } catch {
+        media.Error.Unreadable => fail .BadPicture { why: "it isn't a picture, PDF or video that can be read here, or it is too large or locked" },
+        media.Error.BadPage { page } => fail .BadPicture { why: "page or frame ${page + 1} isn't there or can't be drawn" },
+        _ => ?,
+    }
+}
+
+priv fn too_much(room: u64) -> llm.Error { llm.Error.BadPicture { why: "there is only room for $room more tokens" } }
+
+priv fn drawn(eye: llm.Sight, bytes: [u8], how: Closeness) -> Vec<Sketch> needs { media.Driver } fails { llm.Error, media.Error } {
+    let file = media.File.open(bytes)?
+    defer media.File.close(move file)
+    let contents = std.hash.blake3(bytes)
+    let out: Vec<Sketch> = []
+    let rows: u64 = 0
+    match file.kind {
+        .Picture => {
+            let (a, b) = file.size(0)?
+            let (across, down) = (a.round().to_u64(), b.round().to_u64())
+            let (wide, high) = llm.fit(across, down, eye.step(), how.least, how.most)?
+            if eye.rows(wide, high) > how.room { fail too_much(how.room) }
+            out.push(Sketch { view: View { pixels: file.draw(0, across, down)?, across, down, wide, high }, of: mark_of(contents, [0, wide, high]) })
+        },
+        .Pdf => {
+            let pages = how.pages.clone()
+            if pages.len() == 0 { pages = [i for i in 0..file.pages] }
+            if pages.len() > MOST_LEAVES { fail .BadPicture { why: "${pages.len()} pages are more than the $MOST_LEAVES that can be taken at once" } }
+            for page in pages {
+                let (a, b) = file.size(page)?
+                let (across, down) = ((a / 72.0 * how.dpi).ceil().to_u64(), (b / 72.0 * how.dpi).ceil().to_u64())
+                let (wide, high) = llm.fit(across, down, eye.step(), how.least, how.most)?
+                rows += eye.rows(wide, high)
+                if rows > how.room { fail too_much(how.room) }
+                // Drawn at its size at once, so that print stays sharp.
+                out.push(Sketch { view: View { pixels: file.draw(page, wide, high)?, across: wide, down: high, wide, high }, of: mark_of(contents, [page + 1, wide, high]) })
+            }
+        },
+        .Video => {
+            let times = file.times()
+            let frames = frames_of(times, how.pace, how.frames)
+            let (a, b) = file.size(0)?
+            let n = (frames.len() + eye.frames - 1) / eye.frames * eye.frames
+            let step = eye.step()
+            let (wide, high) = llm.fit(a.round().to_u64(), b.round().to_u64(), step, std.num.min(4096, how.film / n), std.num.max(how.film / n, step * step))?
+            if eye.rows(wide, high) * (n / eye.frames) > how.room { fail too_much(how.room) }
+            let at: u64 = 0
+            while at < frames.len() {
+                // A group that isn't full gets its last frame again.
+                let group = [frames[std.num.min(at + i, frames.len() - 1)] for i in 0..eye.frames]
+                let pixels: Vec<u8> = []
+                let last: Vec<u8> = []
+                for i in 0..group.len() {
+                    if i == 0 || group[i] != group[i - 1] { last = file.frame(group[i], wide, high)? }
+                    pixels.append_cloned(last)
+                }
+                let when = (times[group[0]] + times[group[group.len() - 1]]) / 2.0 - times[0]
+                out.push(Sketch { view: View { pixels, across: wide, down: high, wide, high, frames: eye.frames }, note: clock_note(when), video: true, of: mark_of(contents, [group[0], group[group.len() - 1], wide, high]) })
+                at += eye.frames
+            }
+        },
+    }
+    out
+}
+
+/// Encodes sketches into one new buffer, one after the other. Returns it, and how long the GPU took in nanoseconds.
+pub fn Eye.look_all(mut e: Eye, g: metal.Gpu, sketches: [Sketch]) -> (metal.Buffer, u64) needs { metal.Driver } fails { llm.Error, metal.Error } {
+    let n: u64 = 0
+    for s in sketches { n += e.shape.rows(s.view.wide, s.view.high) }
+    let rows = g.hidden((n + 32) * e.shape.out)?
+    let (at, ns) = (0u64, 0u64)
+    for s in sketches {
+        ns += e.look(g, s.view, rows, at)?
+        at += e.shape.rows(s.view.wide, s.view.high)
+    }
+    (rows, ns)
+}
+
+/// Puts the tokens of `sketches` in place of the single ones that a written text has for them, in order. Returns the tokens, and for each sketch where its own start.
+pub fn unfold(eye: llm.Sight, ids: [u32], sketches: [Sketch]) -> (Vec<u32>, Vec<u64>) fails { llm.Error } {
+    let out: Vec<u32> = []
+    let starts: Vec<u64> = []
+    for t in ids {
+        if t != eye.picture && t != eye.video {
+            out.push(t)
+            continue
+        }
+        if starts.len() == sketches.len() { fail .BadPicture { why: "the text has more places for pictures than there are pictures" } }
+        let s = sketches[starts.len()]
+        starts.push(out.len())
+        for i in 0..eye.rows(s.view.wide, s.view.high) { out.push(llm.seen_token(s.of, i, s.video)) }
+    }
+    if starts.len() != sketches.len() { fail .BadPicture { why: "there are more pictures than places for them in the text" } }
+    (out, starts)
+}

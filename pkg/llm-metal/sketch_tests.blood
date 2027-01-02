@@ -1,0 +1,60 @@
+namespace llm_metal.tests
+
+fn usual() -> llm.Sight { llm.Sight { layers: 1, width: 64, heads: 4, inner: 64, patch: 16, frames: 2, merge: 2, side: 4, out: 64, picture: 5, video: 6, before: 7, after: 8 } }
+
+/// A picture file without compression: `wide` by `high` pixels of the same colour but for a white left column.
+fn plain_picture(wide: u64, high: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let row = (wide * 3 + 3) / 4 * 4
+    b.push_str("BM")
+    b.push_u32_le((54 + row * high).to_u32())
+    b.push_u32_le(0)
+    b.push_u32_le(54)
+    b.push_u32_le(40)
+    b.push_u32_le(wide.to_u32())
+    b.push_u32_le(high.to_u32())
+    b.push_u16_le(1)
+    b.push_u16_le(24)
+    for _ in 0..6u64 { b.push_u32_le(0) }
+    for _ in 0..high { for x in 0..row { b.push_byte(if x < 3 { 255 } else if x % 3 == 2 { 200 } else { 10 }) } }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "a picture file becomes a sketch" {
+    provide { media.Driver } {
+        let found = llm_metal.sketch(usual(), plain_picture(100, 60), llm_metal.Closeness { least: 1024 })?
+        assert found.len() == 1 && found[0].grid(usual()) == (3, 2) && !found[0].video && found[0].note == ""
+        let v = found[0].view.clone()
+        assert v.across == 100 && v.down == 60 && v.wide == 96 && v.high == 64 && v.pixels.len() == 100 * 60 * 4
+        assert v.pixels[0] == 255 && v.pixels[2] == 255 && v.pixels[40] > 150 && v.pixels[41] < 60
+        // The same file is the same picture, unless it is looked at in another way.
+        let again = llm_metal.sketch(usual(), plain_picture(100, 60), llm_metal.Closeness { least: 1024 })?
+        let closer = llm_metal.sketch(usual(), plain_picture(100, 60), llm_metal.Closeness {})?
+        assert again[0].of == found[0].of && closer[0].of != found[0].of && closer[0].view.wide * closer[0].view.high >= 65_536
+        for (bytes, room) in [(plain_picture(100, 60), 5u64), (std.bytes.of_str("not a picture at all"), 99), (plain_picture(4, 1000), 99)] {
+            assert (try { let _ = llm_metal.sketch(usual(), bytes, llm_metal.Closeness { least: 1024, room })?; false } catch { llm.Error.BadPicture { .. } => true, _ => false })
+        }
+    }
+}
+
+test "frames are spread over a video" {
+    let times: Vec<f64> = [i.to_f64() / 30.0 for i in 0..180u64]
+    let some = llm_metal.frames_of(times, 2.0, 128)
+    assert some.len() == 12 && some[0] == 0 && some[11] == 179
+    for i in 1..some.len() { assert some[i] > some[i - 1] }
+    assert llm_metal.frames_of(times, 2.0, 5).len() == 5
+    assert llm_metal.frames_of(times.slice(0, 20), 2.0, 128).len() == 4
+    assert llm_metal.frames_of(times.slice(0, 3), 2.0, 128) == [0, 1, 2]
+    assert llm_metal.frames_of(times.slice(0, 1), 2.0, 128) == [0] && llm_metal.frames_of([], 2.0, 128).len() == 0
+}
+
+test "pictures unfold into their tokens" {
+    let eye = usual()
+    let blank = llm_metal.View { pixels: [], across: 1, down: 1, wide: 96, high: 64 }
+    let two: Vec<llm_metal.Sketch> = [llm_metal.Sketch { view: blank.clone(), of: 1 }, llm_metal.Sketch { view: blank, of: 2, video: true }]
+    let (ids, starts) = llm_metal.unfold(eye, [9, 7, 5, 8, 3, 7, 6, 8, 2], two.view_of())?
+    assert ids.len() == 7 + 12 && starts == [2, 11]
+    for i in 0..6u64 { assert eye.plain(ids[2 + i]) == 5 && eye.plain(ids[11 + i]) == 6 }
+    assert ids[0] == 9 && ids[1] == 7 && ids[8] == 8 && ids[9] == 3 && ids[18] == 2 && ids[2] != ids[3]
+    for text in [[5u32, 1, 1], [5u32, 5, 6]] { assert (try { let _ = llm_metal.unfold(eye, text, two.view_of())?; false } catch { llm.Error.BadPicture { .. } => true, _ => false }) }
+}

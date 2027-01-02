@@ -1,13 +1,13 @@
 /// Serves a language model over HTTP, in the form of OpenAI's chat completions, to programs on this machine.
 namespace llm_serve
 
-priv const USAGE: str = "usage: llm-serve MODEL [--port N] [--room N] [--draft HEAD] [--guesses N] [--talks N] [--memory N] [--name NAME] [--also HOST]... [--reading quick|exact] [--idle keep|free]"
+priv const USAGE: str = "usage: llm-serve MODEL [--port N] [--room N] [--draft HEAD] [--guesses N] [--talks N] [--memory N] [--name NAME] [--also HOST]... [--reading quick|exact] [--idle keep|free] [--sight on|off]"
 /// How often the system is asked to keep the model ready for the GPU. It lets go after a second or two without work.
 priv const HOLD_MS: u32 = 500
 /// How many connections are looked after at a time. More wait their turn.
 priv const CLERKS: u64 = 64
 
-priv struct Setup { dir: str, port: u16 = 8080, room: u64 = 32_768, draft: str = "", guesses: u64 = 0, talks: u64 = 8, memory: u64 = 0, name: str = "", also: Vec<str> = [], exact: bool = false, keep: bool = true }
+priv struct Setup { dir: str, port: u16 = 8080, room: u64 = 32_768, draft: str = "", guesses: u64 = 0, talks: u64 = 8, memory: u64 = 0, name: str = "", also: Vec<str> = [], exact: bool = false, keep: bool = true, sight: bool = true }
 
 priv fn setup(args: Vec<str>) -> Option<Setup> {
     if args.len() == 0 || args.len() % 2 == 0 || args[0].starts_with("--") { return .None }
@@ -26,6 +26,7 @@ priv fn setup(args: Vec<str>) -> Option<Setup> {
             "--name" => s.name = value.clone(),
             "--also" => s.also.push(value.clone()),
             "--reading" => { if value != "quick" && value != "exact" { return .None }; s.exact = value == "exact" },
+            "--sight" => { if value != "on" && value != "off" { return .None }; s.sight = value == "on" },
             "--idle" => { if value != "keep" && value != "free" { return .None }; s.keep = value == "keep" },
             _ => return .None,
         }
@@ -41,7 +42,7 @@ priv fn setup(args: Vec<str>) -> Option<Setup> {
 priv fn ms(ns: u64) -> u64 { ns / 1_000_000 }
 
 /// Takes connections one after the other for as long as the server runs.
-priv fn clerk(shop: Shop, listener: std.os.Fd, jobs: std.sync.Channel<Job>, count: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn clerk(shop: Shop, listener: std.os.Fd, jobs: std.sync.Channel<Job>, count: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, media.Driver } {
     while !jobs.is_closed() {
         let fd = std.sys.Net.accept(listener) catch {
             std.sys.IoError { .. } => {
@@ -55,12 +56,14 @@ priv fn clerk(shop: Shop, listener: std.os.Fd, jobs: std.sync.Channel<Job>, coun
     }
 }
 
-priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, metal.Driver } fails { std.sys.IoError, llm.Error, metal.Error } {
+priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, metal.Driver, media.Driver } fails { std.sys.IoError, llm.Error, metal.Error } {
     let from = std.perf.now_ns()
     let tok = llm.Tokenizer.from_json(std.sys.Fs.read(std.path.join(s.dir, "tokenizer.json"))?)?
     let g = metal.Gpu.open()?
     defer metal.Gpu.close(move g)
     let e = llm_metal.Engine.open_with(g, s.dir, s.room, llm_metal.Options { draft: s.draft.clone(), talks: s.talks, pool: std.num.max(s.memory, s.room), exact: s.exact })?
+    let eye: Option<llm_metal.Eye> = if s.sight { llm_metal.Eye.open(g, s.dir)? } else { .None }
+    let sight: Option<llm.Sight> = if eye is .Some(x) { .Some(x.shape) } else { .None }
     // Otherwise whoever asks after a pause waits half a second longer. Going without is no harm.
     if s.keep { let _ = g.hold(HOLD_MS) }
     let stop: Vec<u32> = e.settings.stop.clone()
@@ -72,11 +75,11 @@ priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.
         if template.is_empty() && std.sys.Fs.exists(path)? { template = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => "", _ => ? } }
     }
     let style = llm.Style.of(e.settings.family, template)
-    let shop = Shop { name: s.name.clone(), also: s.also.clone(), style, room: s.room, thought: tok.mark("</think>"), tok }
+    let shop = Shop { name: s.name.clone(), also: s.also.clone(), style, room: s.room, thought: tok.mark("</think>"), tok, sight }
     // Bringing the weights in takes a while the first time, so do it before anyone waits.
     e.push(g, stop[0], true)?
     e.rewind(0)?
-    let w = Worker { engine: e, stop, bets: Bets.up_to(if s.draft.is_empty() { 0 } else if s.guesses > 0 { s.guesses } else if g.info().tensors { 5 } else { 3 }), seats: [] }
+    let w = Worker { engine: e, eye, blank: g.hidden(1)?, stop, bets: Bets.up_to(if s.draft.is_empty() { 0 } else if s.guesses > 0 { s.guesses } else if g.info().tensors { 5 } else { 3 }), seats: [] }
     for _ in 0..s.talks { w.seats.push(Seat {}) }
     let listener = http.listen(s.port)?
     defer { std.sys.Net.close(move listener) catch { std.sys.IoError { .. } => () } }
@@ -97,7 +100,7 @@ priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, metal.Driver } {
+    provide { std.sys.Host, std.tasks.PoolTasks, metal.Driver, media.Driver } {
         let .Some(s) = setup(std.os.args()) else {
             std.sys.Stdio.eprintln(USAGE)
             return 2
@@ -112,6 +115,7 @@ pub fn main() -> u8 {
             llm.Error.TooLong { most } => { std.sys.Stdio.eprintln("llm-serve: more than the $most tokens there is room for; raise --room"); 1 },
             llm.Error.NoSuchToken { id } => { std.sys.Stdio.eprintln("llm-serve: the model has no token $id"); 1 },
             llm.Error.Blended { kept } => { std.sys.Stdio.eprintln("llm-serve: this model can't go back to its first $kept tokens"); 1 },
+            llm.Error.BadPicture { why } => { std.sys.Stdio.eprintln("llm-serve: that picture can't be used: $why"); 1 },
             metal.Error.Compile { why } => { std.sys.Stdio.eprintln("llm-serve: a kernel didn't compile: $why"); 1 },
             metal.Error.Failed { why } => { std.sys.Stdio.eprintln("llm-serve: the GPU stopped: $why"); 1 },
             metal.Error.NoGpu => { std.sys.Stdio.eprintln("llm-serve: this machine has no GPU that Metal can use"); 1 },

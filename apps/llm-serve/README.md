@@ -13,14 +13,51 @@ curl localhost:8080/v1/chat/completions -d '{"messages":[{"role":"user","content
 - `--also HOST` also answers requests that name this host, for when something on this machine passes them on from elsewhere. Give it once for each name or address. The server itself still only listens on this machine.
 - `--idle keep` (the usual) keeps the model ready for the GPU, so that the first text after a pause comes after 0.1 seconds rather than 0.7. That memory is then never free for other programs. `--idle free` leaves it to the system.
 - `--reading quick` (the usual) rounds more while a long prompt is read on an M5, as [`llm-metal`](../../pkg/llm-metal) describes, and `--reading exact` doesn't.
+- `--sight off` leaves out the picture encoder, for a model that has one (0.9 GB for Qwen 4 35B-A3B).
 - `--talks N` conversations kept in the model at once (8), and `--memory N` tokens for all of them together (as many as `--room`).
 
 ## What it answers
 
 - `POST /v1/chat/completions`, with `stream` or without. It reads `messages`, `max_tokens` or `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stop`, `stream_options.include_usage`, `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `reasoning_effort`, and `chat_template_kwargs.enable_thinking`. Thinking comes apart from the reply, as `reasoning_content`. `reasoning_effort` may be `low`, `medium`, `high` or `xhigh`; a model that knows fewer steps takes the nearest.
+- `POST /v1/ocr` reads documents, see below.
 - `GET /v1/models` and `GET /health`.
 
-Without a `temperature` it always takes the best token, where OpenAI's would use 1. Images and more than one reply are refused rather than ignored. The `model` in a request is not looked at.
+Without a `temperature` it always takes the best token, where OpenAI's would use 1. More than one reply, sound, and files by web address are refused rather than ignored. The `model` in a request is not looked at.
+
+## Pictures, PDFs and videos
+
+Messages from the user or a tool can have parts besides `text`, for models with a picture encoder that [`llm-metal`](../../pkg/llm-metal) knows:
+
+- `image_url`, with a `detail` of `low` (at most 0.26 million pixels), `auto` (2.4) or `high` (4.2). JPEG, PNG, WebP, HEIC, GIF, TIFF and whatever else the system reads; photos are turned the way up they were taken, and see-through parts are white.
+- `video_url`: two frames a second, at most 128 in all, each pair with its time before it. There is no sound.
+- `file` with `file_data`: a PDF, every page as a picture.
+
+Files come along in the request as `data:` URLs in base64, up to 128 MB in all. The server never fetches an address. Every 1,024 pixels are a token (a video's pair of frames counts once), so a picture takes 64 to 4,096. A follow-up doesn't look at its pictures again, and neither does another conversation that starts with the same ones.
+
+## Reading documents
+
+`POST /v1/ocr` turns pictures and PDFs into Markdown, in the form of Mistral's OCR interface:
+
+```sh
+echo "{\"document\":{\"type\":\"document_url\",\"document_url\":\"data:application/pdf;base64,$(base64 -i letter.pdf)\"}}" > ask.json
+curl localhost:8080/v1/ocr -d @ask.json
+```
+
+- `document` is a `document_url` or an `image_url`. `pages` picks pages, from 0. `prompt` replaces the built-in instructions, `max_pixels` a page's 4.2 million, and `max_tokens` its 8,192. Annotations and cut-out images are refused.
+- Each page is a short conversation of its own, and four go through the model side by side, always with the best-scoring token. `pages` in the reply has each one's `markdown`, and a `finish_reason`: `stop`, `length`, or `repetition` for a page where the model went round in circles, which is then cut there.
+- The reply comes when all pages are done.
+
+A trial with made-up pages of random dictionary words and numbers, so that nothing can be guessed from what is around it. Qwen 4 35B-A3B at 4 bits on an M5 Max with its draft head; characters wrong, of all:
+
+| page | 1.6 million pixels | 4.2 million (the usual) |
+|---|---|---|
+| prose, 11 point | 1.5% | 0.3% |
+| two columns, 7.5 point | 5.6% | 1.1% |
+| table of 28 rows | 0.2% | 0.1% |
+| scan at 150 dots an inch, noisy and a degree off | 0.8% | 0.6% |
+| seconds for the first three together | 15 | 21 |
+
+Mistakes look plausible: a rare word becomes a commoner one, or a name loses a letter. Check what matters.
 
 ## Tools
 
@@ -72,5 +109,7 @@ The first text after a prompt of 8,000 tokens comes in 1.2 seconds, and after on
 - A mark such as `<|im_end|>` inside a message, a tool's description or a tool's result is only text, and a reply can quote a tool call without making it. That makes forged messages work less often, not never: with Qwen 3.8 27B, 10 of 15 forged questions in a tool's result were still followed (15 of 15 when the marks counted), and so were all 15 that asked without any marks. Treat a reply that has read text you don't trust as untrusted too, and check what a call would do before you let it.
 - With several replies at once the numbers round a little differently, so where two tokens score the same to three decimals a reply may take the other one.
 - Qwen 4 35B-A3B magnifies such rounding, so with it a conversation that goes on from what is remembered may be worded differently from the same one read afresh. `--reading exact` makes that rarer.
+- A picture is encoded in one go, which takes up to about 3 seconds for the largest, and replies being written wait for it.
+- A video or a long PDF is turned into pixels before its request gets in line, in memory of its own.
 - No keys and no encryption, so it only listens on this machine, and refuses requests under another host name, which a web page could otherwise make a browser send.
 - One request for each connection.

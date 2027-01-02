@@ -84,6 +84,24 @@ A pass over several tokens reads the weights once, so it costs little more than 
 
 When the model's two best tokens are nearly tied, a shift that small can choose the other one. After the 4,024-token prompt that happened once in 48 tokens on the M5 Max, at a gap of 0.03, and not on the M3 Ultra. To avoid it, open the engine with `together: 1`, which reads one token at a time and is many times slower.
 
+## Pictures and videos
+
+`Eye` is the picture encoder that comes with Qwen 3.5 and later. `sketch` turns a file into what it looks at, `Eye.look` turns that into rows of numbers, and `Engine.watch` tells the engine which tokens of a text those rows stand in for. Such tokens come from `llm.seen_token`, which makes them from the picture's contents, so two texts only look alike where their pictures are too, and pictures can be remembered and shared like any other text.
+
+- The size is set by the rule the models were trained with, and pictures are brought to it on the GPU by the usual cubic rule.
+- Against MLX in 32 bits, on a made-up page through the 35B's encoder: rows 0.5% off on an M3 Ultra and 0.4% on an M5 Max, next to their size. MLX's own run at 16 bits is 6% off.
+- Three texts with pictures through two tiny models with random weights, against Transformers: the same 48 tokens after each, and scores within 0.0003.
+- On chips without matrix hardware four SIMD groups share each block of keys and values. On those with it, the encoder uses that.
+
+| pixels | M3 Ultra | M5 Max | MLX, M5 Max |
+|---|---|---|---|
+| 608 x 416 | 0.07 s | 0.03 s | 0.04 s |
+| 1024 x 1024 | | 0.17 s | 0.18 s |
+| 1536 x 2048 | | 0.97 s | 0.97 s |
+| 1700 x 2339 | 2.3 s | | |
+
+Only Qwen 4 35B-A3B's encoder was compared like this. Qwen 3.8 27B's has the same layout, and that model read the made-up page without a mistake.
+
 ## Is it right
 
 The tests build small made-up models of all three families and compare the engine with the same arithmetic done plainly on the processor, for 4-bit and 8-bit weights and for each way the small numbers can be stored.

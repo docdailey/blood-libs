@@ -1,0 +1,15 @@
+/// `media`: turns pictures, PDF pages and video frames into pixels, with the system's own decoders. macOS only.
+Package {
+    name: "media"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs, .Env]
+    ffi: .Some { value: Ffi {
+        symbols: ["blood_media_*"]
+        macos: Link {
+            c_sources: ["media.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["Accelerate", "Foundation", "CoreGraphics", "ImageIO", "Quartz", "AVFoundation", "CoreMedia", "CoreVideo", "UniformTypeIdentifiers"]
+        }
+    } }
+}

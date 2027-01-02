@@ -11,6 +11,8 @@ pub struct Shop {
     pub tok: llm.Tokenizer
     /// The mark that ends a model's thinking, if it has one.
     pub thought: Option<u32>
+    /// How the model sees, if it does.
+    pub sight: Option<llm.Sight>
 }
 
 /// The request a connection sent, once it is all there.
@@ -29,6 +31,8 @@ impl http.Handler for Inbox {
     }
 }
 
+/// The largest request: pictures, PDFs and videos come within it.
+priv const MOST_BYTES: u64 = 128 * 1024 * 1024
 /// How many seconds a request may take to arrive, and a piece of a reply to be taken.
 priv const PATIENCE: i64 = 30
 
@@ -66,7 +70,7 @@ priv fn refuse(fd: std.os.Fd, status: u16, why: str) needs { std.sys.Net, std.ta
 
 /// Reads until a whole request is there, or the parser has written why it won't have it.
 priv fn gather(fd: std.os.Fd) -> (Inbox, std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let config = http.Config { max_body: 16 * 1024 * 1024, max_requests: 1 }
+    let config = http.Config { max_body: MOST_BYTES, max_requests: 1 }
     let cache = http.DateCache.new()
     let c = http.Conn.open(config, cache.now().ms)
     let inbox = Inbox {}
@@ -106,7 +110,39 @@ priv fn tool_named(tools: Vec<str>, name: str) -> str {
     ""
 }
 
-priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>, id: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+/// Turns the files in a request into what the encoder takes, and marks their places in the messages.
+priv fn look_at(shop: Shop, mut ask: Ask) -> Vec<llm_metal.Sketch> needs { media.Driver } fails { Refused } {
+    let out: Vec<llm_metal.Sketch> = []
+    if ask.shown.len() == 0 { return out }
+    let .Some(eye) = shop.sight else { fail .Bad { why: "this model can't see, or was started without its picture encoder" } }
+    let room = shop.room
+    for x in ask.shown {
+        let how = x.how.clone()
+        how.room = room
+        let found = llm_metal.sketch(eye, x.bytes, how) catch {
+            llm.Error.BadPicture { why } => fail .Bad { why: "a file can't be used: $why" },
+            _ => fail .Bad { why: "a file can't be used" },
+        }
+        for s in found {
+            room = std.u64.saturating_sub(room, eye.rows(s.view.wide, s.view.high))
+            ask.turns[x.turn].insets.push(llm.Inset { at: x.at, note: s.note.clone(), video: s.video })
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// The tokens of a written text with its pictures, and where each of those starts.
+priv fn tokens_of(shop: Shop, text: llm.Written, sketches: Vec<llm_metal.Sketch>) -> (Vec<u32>, Vec<u64>) fails { Refused } {
+    let ids = shop.tok.encode_written(text)
+    let .Some(eye) = shop.sight else { return (ids, []) }
+    llm_metal.unfold(eye, ids.view_of(), sketches.view_of()) catch {
+        llm.Error.BadPicture { why } => fail .Bad { why },
+        _ => fail .Bad { why: "the pictures don't fit the text" },
+    }
+}
+
+priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>, id: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, media.Driver } {
     let ask = try { Ask.from_json(body)? } catch {
         Refused.Bad { why } => {
             refuse(fd, 400, why)
@@ -116,6 +152,12 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
     if ask.tools.len() > 0 && !shop.style.calls {
         refuse(fd, 400, "this model wasn't trained to call tools in a way this server knows")
         return
+    }
+    let sketches = try { look_at(shop, mut ask)? } catch {
+        Refused.Bad { why } => {
+            refuse(fd, 400, why)
+            return
+        },
     }
     let how = llm.Script { think: ask.think, effort: ask.effort, tools: ask.tools.clone(), answer: ask.answer.clone() }
     let prompt = shop.style.prompt(ask.turns.view_of(), how)
@@ -127,14 +169,19 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
         all.ours(llm.CALL)
         all.theirs(start)
     }
-    let ids = shop.tok.encode_written(all)
+    let (ids, starts) = try { tokens_of(shop, all, sketches)? } catch {
+        Refused.Bad { why } => {
+            refuse(fd, 400, why)
+            return
+        },
+    }
     if ids.len() >= shop.room {
         refuse(fd, 400, "the conversation is ${ids.len()} tokens long; there is room for ${shop.room}")
         return
     }
     // The next message comes with this conversation up to here, and then the reply. Some models see that with its
     // opening, unless there were thoughts, and others without.
-    let lasting = if shop.style.keeps && !ask.think { ids.len() - 1 } else { shop.tok.encode_written(prompt).len() }
+    let lasting = if shop.style.keeps && !ask.think { ids.len() - 1 } else { shop.tok.encode_written(prompt).len() + ids.len() - shop.tok.encode_written(all).len() }
     // Other conversations may start with the same tools and instructions.
     let common = shop.tok.encode_written(shop.style.preface(ask.turns.view_of(), how)).len()
     let opens = shop.tok.mark(llm.CALL)
@@ -147,7 +194,7 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
     defer std.sync.Channel.release(move said)
     // Closing it tells the GPU's task that nobody listens any more.
     defer std.sync.Channel.close(said)
-    match jobs.send(move Job { ids, lasting, common, most: ask.most, how: ask.how, form, out: said.sink() }) {
+    match jobs.send(move Job { ids, sketches, starts, lasting, common, most: ask.most, how: ask.how, form, out: said.sink() }) {
         .Ok(_) => {},
         .Err(e) => {
             let job = match move e {
@@ -262,7 +309,7 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
 }
 
 /// Answers the one request on `fd`.
-pub fn converse(shop: Shop, fd: std.os.Fd, jobs: std.sync.Channel<Job>, id: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+pub fn converse(shop: Shop, fd: std.os.Fd, jobs: std.sync.Channel<Job>, id: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, media.Driver } {
     let .Some(r) = receive(fd) else { return }
     if !is_local(r.host, shop.also) {
         refuse(fd, 403, "this server only answers requests to localhost, or to a host it was started with --also for")
@@ -270,6 +317,8 @@ pub fn converse(shop: Shop, fd: std.os.Fd, jobs: std.sync.Channel<Job>, id: u64)
     }
     if r.path == "/v1/chat/completions" {
         if r.post { chat(shop, fd, r.body.view_of(), jobs, id) } else { refuse(fd, 405, "send a POST request") }
+    } else if r.path == "/v1/ocr" {
+        if r.post { transcribe(shop, fd, r.body.view_of(), jobs) } else { refuse(fd, 405, "send a POST request") }
     } else if r.path == "/v1/models" {
         reply(fd, 200, "{\"object\":\"list\",\"data\":[{\"id\":${quoted(shop.name)},\"object\":\"model\",\"owned_by\":\"local\",\"context_length\":${shop.room}}]}")
     } else if r.path == "/health" { reply(fd, 200, "{\"status\":\"ok\"}") } else { refuse(fd, 404, "there is nothing at ${r.path}") }

@@ -1,0 +1,35 @@
+namespace media.tests
+
+/// A page of 200 by 100 points with a red square of 50 points in its lower left corner. `turned`: a viewer should turn it to the right.
+fn page(turned: bool) -> str {
+    let marks = "1 0 0 rg 0 0 50 50 re f"
+    "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R 3 0 R]/Count 2>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Rotate ${if turned { "90" } else { "0" }}/Contents 4 0 R>>endobj\n4 0 obj<</Length ${marks.len()}>>stream\n$marks\nendstream endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n"
+}
+
+fn is_red(pixels: Vec<u8>, at: u64) -> bool { pixels[4 * at] > 200 && pixels[4 * at + 1] < 60 }
+
+test "pages of a PDF are drawn upright" {
+    provide { media.Driver } {
+        let flat = media.File.open(std.bytes.of_str(page(false)))?
+        defer media.File.close(move flat)
+        assert flat.kind == .Pdf && flat.pages == 2 && flat.size(1)? == (200.0, 100.0)
+        let a = flat.draw(1, 400, 200)?
+        assert is_red(a, 190 * 400 + 10) && !is_red(a, 10 * 400 + 10) && !is_red(a, 190 * 400 + 390) && a[4 * 399] == 255
+        let turned = media.File.open(std.bytes.of_str(page(true)))?
+        defer media.File.close(move turned)
+        assert turned.size(0)? == (100.0, 200.0)
+        let b = turned.draw(0, 100, 200)?
+        assert is_red(b, 10 * 100 + 10) && !is_red(b, 190 * 100 + 10) && !is_red(b, 10 * 100 + 90)
+        assert (try { let _ = flat.draw(2, 10, 10)?; false } catch { media.Error.BadPage { page } => page == 2, _ => false })
+        assert (try { let _ = flat.draw(0, 0, 10)?; false } catch { media.Error.BadPage { .. } => true, _ => false })
+        assert (try { let _ = flat.frame(0, 10, 10)?; false } catch { media.Error.BadPage { .. } => true, _ => false })
+    }
+}
+
+test "what isn't a file of a known kind is refused" {
+    provide { media.Driver } {
+        for text in ["", "short", "just some text that goes on", "%PDF-1.4 and then nothing", "0000ftypisom0000000000000000"] {
+            assert (try { let f = media.File.open(std.bytes.of_str(text))?; media.File.close(move f); false } catch { media.Error.Unreadable => true, media.Error.BadPage { .. } => false })
+        }
+    }
+}

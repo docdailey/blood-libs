@@ -5,6 +5,8 @@ namespace llm
 pub struct Turn {
     pub role: str
     pub text: str
+    /// The pictures in the text, in order.
+    pub insets: Vec<Inset> = []
     /// What the assistant thought before its reply, if known.
     pub thoughts: str = ""
     /// The tools the assistant called, and a name for each call, if they have any.
@@ -75,6 +77,32 @@ Reminder:
 - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
 </IMPORTANT>
 """
+
+/// A picture in a message: before byte `at` of its text, and behind `note`, which says when a part of a video is.
+pub struct Inset { pub at: u64, pub note: str = "", pub video: bool = false }
+
+/// Adds a message with its pictures, each as the one mark that [[Sight]] calls `picture` or `video`. `trim`: without blanks at its ends.
+priv fn Written.message(mut w: Written, t: Turn, trim: bool) {
+    let n = t.insets.len()
+    if n == 0 {
+        w.theirs(if trim { t.text.trim() } else { t.text })
+        return
+    }
+    let from: u64 = 0
+    for i in 0..n {
+        let x = t.insets[i]
+        let part = t.text[from..x.at].clone()
+        from = x.at
+        // Blanks beside a picture aren't at an end.
+        if trim && i == 0 { while part.len() > 0 && is_blank(part.byte(0)) { part = part[1..part.len()].clone() } }
+        w.theirs("$part${x.note}")
+        w.ours("<|vision_start|>${if x.video { "<|video_pad|>" } else { "<|image_pad|>" }}<|vision_end|>")
+    }
+    let rest = t.text[from..t.text.len()].clone()
+    if trim { while rest.len() > 0 && is_blank(rest.byte(rest.len() - 1)) { rest = rest[0..rest.len() - 1].clone() } }
+    w.theirs(rest)
+}
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
 
 /// A conversation written out, and which parts of it came from outside. A mark such as `<|im_end|>` is only text in
 /// those, so that nothing in them can pass itself off as another message: see [[Tokenizer.encode_written]].
@@ -211,7 +239,7 @@ priv fn Style.fourth_prompt(s: Style, turns: [Turn], how: Script) -> Written {
             out.ours("</think>")
             out.theirs(t.text.trim())
             for call in t.calls { out.call(call) }
-        } else { out.theirs(t.text) }
+        } else { out.message(t, false) }
         out.ours(if t.role == "tool" { "\n<|im_end|>\n" } else { "<|im_end|>\n" })
     }
     out.ours("<|im_start|>assistant\n")
@@ -233,7 +261,7 @@ pub fn Style.prompt(s: Style, turns: [Turn], how: Script) -> Written {
         if t.role == "tool" {
             if i == 0 || turns[i - 1].role != "tool" { out.ours("<|im_start|>user") }
             out.ours("\n<tool_response>\n")
-            out.theirs(text)
+            out.message(t, true)
             out.ours("\n</tool_response>")
             if i + 1 == turns.len() || turns[i + 1].role != "tool" { out.ours("<|im_end|>\n") }
             continue
@@ -245,7 +273,7 @@ pub fn Style.prompt(s: Style, turns: [Turn], how: Script) -> Written {
             out.ours("\n</think>\n\n")
         }
         // What the assistant said may quote what it was given, so it counts as from outside too.
-        out.theirs(text)
+        out.message(t, true)
         for j in 0..t.calls.len() {
             if j > 0 { out.ours("\n") } else if !text.is_empty() { out.ours("\n\n") }
             out.call(t.calls[j])

@@ -2,7 +2,7 @@
 /// reference answers.
 namespace llm_run
 
-priv const USAGE: str = "usage: llm-run run MODEL [--max N] [--temp T] [--top-p P] [--top-k K] [--seed S] [--room N] [--draft HEAD] [--guesses N] [--think] [--raw] PROMPT
+priv const USAGE: str = "usage: llm-run run MODEL [--max N] [--temp T] [--top-p P] [--top-k K] [--seed S] [--room N] [--draft HEAD] [--guesses N] [--think] [--raw] [--see FILE]... [--pixels N] PROMPT
        llm-run check MODEL FORWARD.json
        llm-run race MODEL HEAD CASES.json [TOKENS] [GUESSES] [WORTH...]
        llm-run profile MODEL [TOKENS] [TOGETHER]
@@ -164,6 +164,24 @@ priv fn drift(dir: str, cases: str, kept: str) -> u8 needs { std.sys.Fs, std.sys
     0
 }
 
+/// The pictures in case number `n`, if it has any: `scenes` lists the first token and the rows across and down of each, and rows-N.f32 beside
+/// the cases has their numbers. Their tokens in `ids` are exchanged for ones that say so.
+priv fn scenes_of(g: metal.Gpu, c: std.json.Cursor, n: u64, folder: str, mut ids: Vec<u32>) -> Vec<llm_metal.Scene> needs { metal.Driver } fails { metal.Error, std.json.Bad } {
+    let out: Vec<llm_metal.Scene> = []
+    let .Some(found) = c.opt_field("scenes")? else { return out }
+    let list = found
+    let from: u64 = 0
+    while list.next_elem()? is .Some(x) {
+        let s = numbers(x)?
+        let (at, wide, high) = (s[0].to_u64(), s[1].to_u64(), s[2].to_u64())
+        let rows = if out.len() > 0 { out[0].rows } else { g.load_file(std.path.join(folder, "rows-$n.f32"), 0)? }
+        for i in 0..wide * high { ids[at + i] = llm.seen_token(at, i, false) }
+        out.push(llm_metal.Scene { at, wide, high, rows, from })
+        from += wide * high
+    }
+    out
+}
+
 /// `check MODEL FORWARD.json`: FORWARD holds `cases`, each with `ids` and, under `exact`, the five best next
 /// tokens and their scores after every one of them (`top_ids`, `top_vals`) and the tokens that follow when the
 /// best is always taken (`greedy`). The text goes in a token at a time, and then again in lots.
@@ -189,6 +207,8 @@ priv fn check(dir: str, cases: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, met
         let top_ids = exact.field("top_ids")?
         let top_vals = exact.field("top_vals")?
         e.rewind(0)?
+        let scenes = scenes_of(g, c, n, std.path.parent(cases) ?? ".", mut ids)?
+        e.watch(scenes.clone())?
         let other_choice: u64 = 0
         let furthest = 0.0
         let scores: Vec<f32> = []
@@ -220,6 +240,7 @@ priv fn check(dir: str, cases: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, met
         pushes += e.filled()
         // The same text again, read in lots.
         e.rewind(0)?
+        e.watch(scenes.clone())?
         e.read(g, ids[0..ids.len() - 1])?
         e.push(g, ids[ids.len() - 1], true)?
         let read = e.scores(g)?
@@ -227,6 +248,8 @@ priv fn check(dir: str, cases: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, met
         for i in 0..scores.len() { moved = std.num.max(moved, (read[i] - scores[i]).abs().to_f64()) }
         let same_read = follows(mut e, g, want)?
         pushes += e.filled()
+        // They all lie in one buffer.
+        if scenes.len() > 0 { g.free(scenes[0].rows) }
         let ok = other_choice == 0 && same == want.len() && same_read == want.len()
         if !ok { bad += 1 }
         say("case $n: ${ids.len()} tokens in, best next token the same after ${ids.len() - other_choice} of them, top-5 scores differ by $furthest at most$whole; then the same ${same} of ${want.len()} tokens out. Read in lots: scores after the last move by $moved at most, then the same ${same_read} of ${want.len()}${if ok { "" } else { "  <-- DIFFERS" }}\n")?
@@ -383,10 +406,10 @@ priv fn reading(dir: str, tokens: u64, head: str, file: str) -> u8 needs { std.s
     0
 }
 
-priv struct Ask { dir: str, prompt: str, most: u64 = 256, room: u64 = 4096, how: llm.Sampling = llm.Sampling {}, think: bool = false, raw: bool = false, draft: str = "", guesses: u64 = 7 }
+priv struct Ask { dir: str, prompt: str, most: u64 = 256, room: u64 = 4096, how: llm.Sampling = llm.Sampling {}, see: Vec<str> = [], pixels: u64 = 2_359_296, think: bool = false, raw: bool = false, draft: str = "", guesses: u64 = 7 }
 
 /// `run MODEL PROMPT`: answers a prompt, writing the text as it comes.
-priv fn run(a: Ask) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fails { std.sys.IoError, llm.Error, metal.Error } {
+priv fn run(a: Ask) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver, media.Driver } fails { std.sys.IoError, llm.Error, metal.Error } {
     let t0 = std.perf.now_ns()
     let tok = llm.Tokenizer.from_json(std.sys.Fs.read(std.path.join(a.dir, "tokenizer.json"))?)?
     let g = metal.Gpu.open()?
@@ -395,7 +418,25 @@ priv fn run(a: Ask) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fail
     let greedy = a.how.temperature <= 0.0
     let e = llm_metal.Engine.open_with(g, a.dir, a.room, llm_metal.Options { draft: if greedy { a.draft.clone() } else { "" } })?
     let ready = std.perf.now_ns()
-    let turns: Vec<llm.Turn> = [llm.Turn { role: "user", text: a.prompt.clone() }]
+    let sketches: Vec<llm_metal.Sketch> = []
+    let seen: u64 = 0
+    let scenes: Vec<llm_metal.Scene> = []
+    let insets: Vec<llm.Inset> = []
+    if a.see.len() > 0 {
+        let .Some(eye) = llm_metal.Eye.open(g, a.dir)? else { fail .BadPicture { why: "this model has no eyes" } }
+        for path in a.see { for s in llm_metal.sketch(eye.shape, std.sys.Fs.read(path)?, llm_metal.Closeness { most: a.pixels })? { sketches.push(s.clone()) } }
+        let (rows, ns) = eye.look_all(g, sketches.view_of())?
+        seen = ns
+        let from: u64 = 0
+        for s in sketches {
+            let (wide, high) = s.grid(eye.shape)
+            insets.push(llm.Inset { at: 0, note: s.note.clone(), video: s.video })
+            scenes.push(llm_metal.Scene { at: 0, wide, high, rows, from })
+            from += wide * high
+        }
+    }
+    let looked = std.perf.now_ns()
+    let turns: Vec<llm.Turn> = [llm.Turn { role: "user", text: a.prompt.clone(), insets }]
     let template = std.path.join(a.dir, "chat_template.jinja")
     let style = llm.Style.of(e.settings.family, if std.sys.Fs.exists(template)? { std.sys.Fs.read_text(template) catch { std.Malformed { .. } => "", _ => ? } } else { "" })
     let asked = llm.Written.new()
@@ -405,6 +446,13 @@ priv fn run(a: Ask) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fail
     }
     let ids = tok.encode_written(asked)
     if ids.len() == 0 { return 2 }
+    if e.sight is .Some(eye) && sketches.len() > 0 {
+        let (all, starts) = llm_metal.unfold(eye, ids.view_of(), sketches.view_of())?
+        ids = all
+        for i in 0..starts.len() { scenes[i].at = starts[i] }
+        e.watch(scenes)?
+        std.sys.Stdio.eprintln("[${sketches.len()} pictures seen in ${round1(ms(looked - ready))} ms, of which the GPU took ${round1(ms(seen))}]")
+    }
     let stop: Vec<u32> = e.settings.stop.clone()
     for name in ["<|im_end|>", "<|endoftext|>"] { if tok.mark(name) is .Some(id) && !stop.contains(id) { stop.push(id) } }
     e.read(g, ids[0..ids.len() - 1])?
@@ -435,7 +483,7 @@ priv fn run(a: Ask) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.Driver } fail
     }
     say(stream.finish())?
     let done = std.perf.now_ns()
-    std.sys.Stdio.eprintln("\n[ready in ${round1(ms(ready - t0))} ms; ${ids.len()} tokens read at ${round1(per_second(ids.len(), read - ready))} a second; first token after ${round1(ms(first - ready))} ms; $made tokens written at ${round1(per_second(std.num.max(made, 1) - 1, done - first))} a second]")
+    std.sys.Stdio.eprintln("\n[ready in ${round1(ms(ready - t0))} ms; ${ids.len()} tokens read at ${round1(per_second(ids.len(), read - looked))} a second; first token after ${round1(ms(first - ready))} ms; $made tokens written at ${round1(per_second(std.num.max(made, 1) - 1, done - first))} a second]")
     e.close(g)
     0
 }
@@ -448,7 +496,7 @@ priv fn asked(args: Vec<str>) -> Option<Ask> fails { std.Malformed, std.Overflow
         let x = args[i]
         let value = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
         i += 2
-        if x == "--max" { a.most = std.num.parse_u64(value)? } else if x == "--room" { a.room = std.num.parse_u64(value)? } else if x == "--draft" { a.draft = value } else if x == "--guesses" { a.guesses = std.num.parse_u64(value)? } else if x == "--temp" { a.how.temperature = std.num.parse_f64(value)? } else if x == "--top-p" { a.how.top_p = std.num.parse_f64(value)? } else if x == "--top-k" { a.how.top_k = std.num.parse_u64(value)? } else if x == "--seed" { a.how.seed = std.num.parse_u64(value)? } else {
+        if x == "--see" { a.see.push(value) } else if x == "--pixels" { a.pixels = std.num.parse_u64(value)? } else if x == "--max" { a.most = std.num.parse_u64(value)? } else if x == "--room" { a.room = std.num.parse_u64(value)? } else if x == "--draft" { a.draft = value } else if x == "--guesses" { a.guesses = std.num.parse_u64(value)? } else if x == "--temp" { a.how.temperature = std.num.parse_f64(value)? } else if x == "--top-p" { a.how.top_p = std.num.parse_f64(value)? } else if x == "--top-k" { a.how.top_k = std.num.parse_u64(value)? } else if x == "--seed" { a.how.seed = std.num.parse_u64(value)? } else {
             i -= 1
             if x == "--think" { a.think = true } else if x == "--raw" { a.raw = true } else if x.starts_with("--") { return .None } else {
                 if a.prompt.len() > 0 { a.prompt.push(" ") }
@@ -466,7 +514,7 @@ priv fn whole(args: Vec<str>, i: u64, other: u64) -> u64 fails { std.Malformed, 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
     try {
-        provide { metal.Driver } {
+        provide { metal.Driver, media.Driver } {
             if args.len() == 3 && args[0] == "check-tokens" { check_tokens(args[1], args[2])? } else if args.len() == 3 && args[0] == "check" { check(args[1], args[2])? } else if args.len() == 4 && args[0] == "drift" { drift(args[1], args[2], args[3])? } else if args.len() >= 2 && args[0] == "profile" { profile(args[1], whole(args, 2, 100)?, whole(args, 3, 1)?)? } else if args.len() == 5 && args[0] == "crowd" { crowd(args[1], whole(args, 2, 100)?, whole(args, 3, 1)?, whole(args, 4, 1)?)? } else if args.len() >= 3 && args[0] == "read" { reading(args[1], whole(args, 2, 8192)?, if args.len() > 3 { args[3] } else { "" }, if args.len() > 4 { args[4] } else { "" })? } else if args.len() >= 4 && args[0] == "race" { race(args[1], args[2], args[3], whole(args, 4, 256)?, whole(args, 5, 7)?, if args.len() > 6 { [std.num.parse_f64(w)? for w in args.slice(6, args.len())] } else { [0.25] })? } else if args.len() >= 3 && args[0] == "run" && asked(args)? is .Some(a) { run(a)? } else {
                 std.sys.Stdio.eprintln(USAGE)
                 2
@@ -479,6 +527,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         llm.Error.TooLong { most } => { std.sys.Stdio.eprintln("llm-run: more than the $most tokens there is room for; raise --room"); 1 },
         llm.Error.NoSuchToken { id } => { std.sys.Stdio.eprintln("llm-run: the model has no token $id"); 1 },
         llm.Error.Blended { kept } => { std.sys.Stdio.eprintln("llm-run: this model can't go back to its first $kept tokens"); 1 },
+        llm.Error.BadPicture { why } => { std.sys.Stdio.eprintln("llm-run: that picture can't be used: $why"); 1 },
         metal.Error.Compile { why } => { std.sys.Stdio.eprintln("llm-run: a kernel didn't compile: $why"); 1 },
         metal.Error.Failed { why } => { std.sys.Stdio.eprintln("llm-run: the GPU stopped: $why"); 1 },
         metal.Error.NoGpu => { std.sys.Stdio.eprintln("llm-run: this machine has no GPU that Metal can use"); 1 },

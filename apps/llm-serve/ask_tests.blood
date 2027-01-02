@@ -15,7 +15,7 @@ test "requests that can't be answered say why" {
     for body in ["", "[]", "{", "{}", "{\"messages\":3}", "{\"messages\":[{\"role\":\"user\"}]}", "{\"messages\":[]}"] { assert refusal(body).len() > 0 }
     assert refusal("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"tools\":[{\"type\":\"web_search\"}]}").contains("tools")
     assert refusal("{\"messages\":[{\"role\":\"robot\",\"content\":\"a\"}]}").contains("robot")
-    assert refusal("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\"}]}]}").contains("text parts")
+    assert refusal("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"audio\"}]}]}").contains("image_url")
     assert refusal("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"temperature\":-1}").contains("temperature")
     assert refusal("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"n\":2}").contains("one reply")
 }
@@ -93,4 +93,47 @@ test "asking for JSON" {
     assert form_asked("{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"a\",\"schema\":{\"type\":\"object\"}}}").ends_with("and nothing else:\n{\"type\": \"object\"}<|im_end|>\n")
     assert form_asked("{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"a\",\"schema\":{\"type\":\"string\",\"pattern\":\"a\"}}}") == "response_format: \"pattern\" in a schema is not supported"
     assert form_asked("{\"type\":\"xml\"}").contains("must be of type")
+}
+
+test "files in a message" {
+    let picture = "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AQID\",\"detail\":\"low\"}}"
+    let film = "{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,BA==\"}}"
+    let paper = "{\"type\":\"file\",\"file\":{\"file_data\":\"data:application/pdf;base64,BQY=\"}}"
+    let a = llm_serve.Ask.from_json(std.bytes.of_str("{\"messages\":[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"ab\"},$picture,$film,{\"type\":\"text\",\"text\":\"c\"},$paper]}]}"))?
+    assert a.turns[1].text == "abc" && a.shown.len() == 3
+    assert a.shown[0].turn == 1 && a.shown[0].at == 2 && a.shown[0].bytes == [1, 2, 3] && a.shown[1].at == 2 && a.shown[1].bytes == [4] && a.shown[2].at == 3 && a.shown[2].bytes == [5, 6]
+    assert a.shown[0].how.most < a.shown[2].how.most
+    assert refusal("{\"messages\":[{\"role\":\"system\",\"content\":[$picture]}]}").contains("from the user")
+    for url in ["http://example.com/a.png", "file:///etc/hosts", "data:image/png,abc", "data:image/png;base64,@@"] {
+        assert refusal("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"$url\"}}]}]}").contains("base64")
+    }
+}
+
+fn scan_refusal(body: str) -> str { try { let _ = llm_serve.Scan.from_json(std.bytes.of_str(body))?; "" } catch { llm_serve.Refused.Bad { why } => why.clone() } }
+
+test "a request to read a document" {
+    let doc = "\"document\":{\"type\":\"document_url\",\"document_url\":\"data:application/pdf;base64,AQID\"}"
+    let a = llm_serve.Scan.from_json(std.bytes.of_str("{$doc,\"pages\":[0,2]}"))?
+    assert a.bytes == [1, 2, 3] && a.how.pages == [0, 2] && a.prompt == llm_serve.READ_OUT
+    let b = llm_serve.Scan.from_json(std.bytes.of_str("{\"document\":{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AQID\"}},\"prompt\":\"p\",\"max_tokens\":5,\"max_pixels\":100000}"))?
+    assert b.prompt == "p" && b.most == 5 && b.how.most == 100_000 && b.how.pages.len() == 0
+    for (more, word) in [("\"pages\":[]", "empty"), ("\"include_image_base64\":true", "not supported"), ("\"document_annotation_format\":{}", "not supported"), ("\"max_pixels\":1", "max_pixels")] { assert scan_refusal("{$doc,$more}").contains(word) }
+    assert scan_refusal("{}").contains("read a document")
+}
+
+test "a reply that goes round in circles is noticed" {
+    let own: Vec<u32> = [(i * i % 1009).to_u32() for i in 0..900u64]
+    assert llm_serve.rut(own.view_of()) == 0
+    for period in [1u64, 7, 64, 300] {
+        let all = own.clone()
+        for i in 0..2000u64 { all.push((5000 + i % period).to_u32()) }
+        assert llm_serve.rut(all.view_of()) == 2000 - period
+        // A few repeats are nothing unusual.
+        assert llm_serve.rut(all.slice(0, 900 + std.num.min(period * 3, 400)).view_of()) == 0
+    }
+}
+
+test "a fence around a whole page is taken off" {
+    assert llm_serve.unfenced("```markdown\n# A\nb\n```\n") == "# A\nb"
+    for same in ["# A", "```python\nx\n```", "```\na\n```\nb\n```\nc\n```", "a\n```", "```"] { assert llm_serve.unfenced(same) == same }
 }

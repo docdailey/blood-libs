@@ -27,9 +27,60 @@ pub struct Ask {
     /// What the reply is held to, and how the model is told, as in [[llm.Script]].
     pub form: Option<llm.Form>
     pub answer: Option<str>
+    /// The pictures, PDFs and videos in the messages, in order.
+    pub shown: Vec<Shown>
 }
 
+/// A file within a message: its contents, and the message and the place in its text where it is.
+pub struct Shown { pub turn: u64, pub at: u64, pub bytes: Vec<u8>, pub how: llm_metal.Closeness }
+
 priv fn bad(why: str) -> Refused { Refused.Bad { why: why.clone() } }
+
+/// The contents of a file given as a `data:` URL. Other addresses are refused: this server doesn't go and fetch things for others.
+pub fn contents_of(url: str) -> Vec<u8> fails { Refused } {
+    let comma = url.find(",") catch { std.NotFound { .. } => 0 }
+    if !url.starts_with("data:") || comma == 0 || !url[0..comma].ends_with(";base64") { fail bad("files must be sent along as data: URLs in base64, such as data:image/png;base64,...") }
+    let b: [u8] = url
+    std.enc.base64_decode_vec(b[comma + 1..], .Standard) catch { std.Malformed { .. } => fail bad("the base64 of a file is broken") }
+}
+
+/// The address in a part: a string, or an object with it under `url`.
+priv fn url_of(c: std.json.Cursor) -> str fails { std.json.Bad } { if c.kind()? == .Str { c.as_str()? } else { c.field("url")?.as_str()? } }
+
+/// How closely to look at a picture that comes with a `detail`.
+priv fn closeness(detail: str) -> llm_metal.Closeness fails { Refused } {
+    match detail {
+        "low" => llm_metal.Closeness { most: 262_144, film: 4_194_304 },
+        "high" => llm_metal.Closeness { most: 4_194_304 },
+        "auto" => llm_metal.Closeness {},
+        _ => fail bad("detail must be low, high or auto"),
+    }
+}
+
+/// A message's text and the files in it: a string, or a list of parts.
+priv fn parts_of(c: std.json.Cursor, turn: u64, mut shown: Vec<Shown>) -> str fails { std.json.Bad, Refused } {
+    if c.kind()? != .Array { return text_of(c)? }
+    let all = ""
+    let parts = c
+    while parts.next_elem()? is .Some(part) {
+        let kind = part.str_or("type", "")?
+        match kind {
+            "text" => all.push(part.field("text")?.as_str()?),
+            "image_url" => {
+                let x = part.field(kind)?
+                let detail = if x.kind()? == .Object { x.str_or("detail", "auto")? } else { "auto" }
+                shown.push(Shown { turn, at: all.len(), bytes: contents_of(url_of(x)?)?, how: closeness(detail)? })
+            },
+            "video_url" => shown.push(Shown { turn, at: all.len(), bytes: contents_of(url_of(part.field(kind)?)?)?, how: llm_metal.Closeness {} }),
+            "file" => {
+                let .Some(data) = part.field(kind)?.opt_str("file_data")? else { fail bad("a file must come with its file_data") }
+                shown.push(Shown { turn, at: all.len(), bytes: contents_of(data)?, how: llm_metal.Closeness {} })
+            },
+            _ => fail bad("only parts of type text, image_url, video_url and file are supported"),
+        }
+    }
+    all
+}
 
 /// A message's text: a string, or a list of parts that must all be text.
 priv fn text_of(c: std.json.Cursor) -> str fails { std.json.Bad, Refused } {
@@ -42,7 +93,7 @@ priv fn text_of(c: std.json.Cursor) -> str fails { std.json.Bad, Refused } {
     let all = ""
     let parts = c
     while parts.next_elem()? is .Some(part) {
-        if part.str_or("type", "")? != "text" { fail bad("only text parts are supported") }
+        if part.str_or("type", "")? != "text" { fail bad("only text parts are supported here; files go in messages from the user or a tool") }
         all.push(part.field("text")?.as_str()?)
     }
     all
@@ -144,6 +195,7 @@ priv fn read(body: [u8]) -> Ask fails { std.json.Bad, Refused } {
     if c.u64_or("n", 1)? != 1 { fail bad("only one reply at a time (n = 1) is supported") }
     let (form, answer) = form_of(c)?
     let turns: Vec<llm.Turn> = []
+    let shown: Vec<Shown> = []
     let list = c.field("messages")?
     while list.next_elem()? is .Some(m) {
         let given = m.field("role")?.as_str()?
@@ -153,7 +205,7 @@ priv fn read(body: [u8]) -> Ask fails { std.json.Bad, Refused } {
         let calls = if role == "assistant" { calls_of(m)? } else { [] }
         // A message that only calls tools needs no text.
         let content: Option<std.json.Cursor> = if calls.len() > 0 { m.opt_field("content")? } else { .Some(m.field("content")?) }
-        let text = if content is .Some(found) { text_of(found)? } else { "" }
+        let text = if content is .Some(found) { if role == "user" || role == "tool" { parts_of(found, turns.len(), mut shown)? } else { text_of(found)? } } else { "" }
         turns.push(llm.Turn { role: role.clone(), text, thoughts: if m.opt_field("reasoning_content")? is .Some(r) { text_of(r)? } else { "" }, calls, ids: if role == "assistant" { names_of(m)? } else { [] }, id: if role == "tool" { m.opt_str("tool_call_id")? ?? "" } else { "" } })
     }
     if turns.len() == 0 { fail bad("there are no messages") }
@@ -189,7 +241,7 @@ priv fn read(body: [u8]) -> Ask fails { std.json.Bad, Refused } {
     }
     if think && must.is_some() { fail bad("a reply can't be made to call a tool while it thinks first") }
     let count = if c.opt_field("stream_options")? is .Some(o) { o.bool_or("include_usage", false)? } else { false }
-    Ask { turns, stream: c.bool_or("stream", false)?, count, most: c.u64_or("max_completion_tokens", c.u64_or("max_tokens", 0)?)?, how, stops, think, effort, tools, must, several: c.bool_or("parallel_tool_calls", true)?, form, answer }
+    Ask { turns, stream: c.bool_or("stream", false)?, count, most: c.u64_or("max_completion_tokens", c.u64_or("max_tokens", 0)?)?, how, stops, think, effort, tools, must, several: c.bool_or("parallel_tool_calls", true)?, form, answer, shown }
 }
 
 /// Reads a request's body.

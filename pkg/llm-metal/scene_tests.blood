@@ -1,0 +1,12 @@
+namespace llm_metal
+
+test "text goes on counting after a picture's longer side" {
+    provide { metal.Driver } {
+        let g = metal.Gpu.open()?
+        defer metal.Gpu.close(move g)
+        let rows = g.buffer(1)?
+        let found = settle([Scene { at: 2, wide: 5, high: 3, rows }, Scene { at: 19, wide: 2, high: 4, rows }, Scene { at: 27, wide: 1, high: 1, rows }])?
+        assert [x.start for x in found] == [2, 9, 13] && [x.after for x in found] == [7, 13, 14] && [x.n for x in found] == [15, 8, 1]
+        for other in [Scene { at: 16, wide: 1, high: 1, rows }, Scene { at: 30, wide: 0, high: 1, rows }] { assert (try { let _ = settle([Scene { at: 2, wide: 5, high: 3, rows }, other.clone()])?; false } catch { llm.Error.BadPicture { .. } => true, _ => false }) }
+    }
+}

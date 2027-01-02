@@ -1,0 +1,44 @@
+namespace llm
+
+priv const SEES: str = """
+{"model_type":"x","image_token_id":5,"video_token_id":6,"vision_start_token_id":7,"vision_end_token_id":8,
+"vision_config":{"depth":3,"hidden_size":64,"num_heads":4,"intermediate_size":96,"patch_size":16,"num_position_embeddings":2304,"out_hidden_size":128,"deepstack_visual_indexes":[]}}
+"""
+
+test "the encoder's shape is read, and a model without one has none" {
+    let .Some(s) = Sight.from_json(std.bytes.of_str(SEES))? else { assert false; return }
+    assert s.layers == 3 && s.width == 64 && s.side == 48 && s.out == 128 && s.merge == 2 && s.frames == 2
+    assert s.picture == 5 && s.video == 6 && s.before == 7 && s.after == 8
+    assert s.step() == 32 && s.rows(320, 64) == 20
+    assert Sight.from_json(std.bytes.of_str("{}"))? is .None
+    assert Sight.from_json(std.bytes.of_str(SEES.replace("[]", "[1]")))? is .None
+    assert (try Sight.from_json(std.bytes.of_str(SEES.replace("2304", "2300")))).is_err()
+}
+
+test "pictures are brought to the sizes the models were trained with" {
+    // Worked out with the rule's public Python version.
+    assert fit(620, 410, 32, 65536, 16777216)? == (608, 416)
+    assert fit(48, 80, 32, 1, 16777216)? == (64, 64)
+    assert fit(10, 10, 32, 65536, 16777216)? == (256, 256)
+    assert fit(1700, 2200, 32, 65536, 1048576)? == (896, 1152)
+    assert fit(3000, 20, 32, 65536, 16777216)? == (3008, 32)
+    assert (try fit(4020, 20, 32, 65536, 16777216)).is_err()
+    assert (try fit(0, 20, 32, 65536, 16777216)).is_err()
+}
+
+test "a picture's tokens tell pictures apart, and are plain ones to the model" {
+    let .Some(s) = Sight.from_json(std.bytes.of_str(SEES))? else { assert false; return }
+    let seen: Set<u32> = Set.new()
+    for of in 0..40u64 { for i in 0..50u64 { assert seen.insert(seen_token(of, i, i % 2 == 1)) } }
+    assert seen_token(9, 3, false) == seen_token(9, 3, false)
+    assert s.plain(seen_token(std.u64.MAX, 0, false)) == 5 && s.plain(seen_token(9, std.u64.MAX - 1, true)) == 6 && s.plain(77) == 77
+}
+
+test "pictures are written into a message where they are" {
+    for family in ["qwen3_5", "qwen4_moe"] {
+        let style = llm.Style.of(family, "")
+        let text = " see  and <|image_pad|> "
+        let out = style.prompt([llm.Turn { role: "user", text, insets: [llm.Inset { at: 5 }, llm.Inset { at: 5, note: "<1.5 seconds>", video: true }] }], llm.Script {}).text
+        assert out.contains("see <|vision_start|><|image_pad|><|vision_end|><1.5 seconds><|vision_start|><|video_pad|><|vision_end|> and <|image_pad|>")
+    }
+}

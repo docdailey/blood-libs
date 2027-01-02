@@ -45,6 +45,13 @@ using namespace metal;
 #define PAGES 8608
 #define PAGE 1024u
 #define MOST_PAGES 256u
+// For every token six numbers: where it is for its turning, as frame, row and column, and then where the first token of its
+// block of positions is. In a text all three are the token's position, less what pictures before it took up without adding to that.
+#define TURNS (PAGES + 32u * MOST_PAGES)
+// Pairs of numbers take turns in going by the one, the other and the third.
+inline float turned_by(const device uint *state, uint token, uint pair, bool block) { return float(state[TURNS + token * 6u + (block ? 3u : 0u) + pair % 3u]); }
+// A token with this bit isn't in the table: the rest says which of the rows made from pictures takes its place.
+#define INLAID 0x80000000u
 inline uint about(const device uint *state, uint part, uint what) { return state[PARTS_AT + part * 8u + what]; }
 inline ulong spot(const device uint *state, uint part, uint at) { return ulong(state[PAGES + part * MOST_PAGES + at / PAGE]) * PAGE + at % PAGE; }
 #if BUDGET
@@ -106,8 +113,9 @@ priv const KERNELS: str = r#"
 // Each token's row of the table, unpacked: weight = scale * packed + offset, one scale and offset per `group` columns.
 #define EMBED(NAME, BITS) \
 kernel void NAME(device const uint *w [[buffer(0)]], device const small_t *sc [[buffer(1)]], device const small_t *of [[buffer(2)]], \
-                 device const uint *state [[buffer(3)]], device float *y [[buffer(4)]], constant uint2 &d [[buffer(29)]], uint2 at [[thread_position_in_grid]]) { \
+                 device const uint *state [[buffer(3)]], device float *y [[buffer(4)]], device const float *inlay [[buffer(5)]], constant uint2 &d [[buffer(29)]], uint2 at [[thread_position_in_grid]]) { \
   if (at.y >= state[COUNT]) return; \
+  if ((state[TOKENS + at.y] & INLAID) != 0u) { y[at.y * d.x + at.x] = inlay[ulong(state[TOKENS + at.y] & ~INLAID) * d.x + at.x]; return; } \
   const uint i = at.x, cols = d.x, group = d.y, per = 32u / BITS; const ulong row = state[TOKENS + at.y]; \
   const uint packed = (w[row * (cols / per) + i / per] >> (BITS * (i % per))) & ((1u << BITS) - 1u); \
   const ulong g = row * (cols / group) + i / group; \
@@ -218,7 +226,6 @@ kernel void turn(device const float *x [[buffer(0)]], device const small_t *weig
   float sum = 0.0f;
   for (uint i = lane; i < d.width; i += 32u) sum += v[i] * v[i];
   const float by = rsqrt(simd_sum(sum) / float(d.width) + d.floor);
-  const float at = float(state[PLACE + tg.y]);
   const ulong to = (d.step != 0u ? spot(state, state[PART + tg.y], state[PLACE + tg.y]) * d.step : ulong(tg.y) * d.heads * d.width) + tg.x * d.width;
   device float *out = y + to; device half *kept = (device half *)y + to;
   for (uint i = lane; i < d.width; i += 32u) {
@@ -226,7 +233,7 @@ kernel void turn(device const float *x [[buffer(0)]], device const small_t *weig
     if (i >= d.turned) { if (d.step != 0u) kept[i] = half(a); else out[i] = a; continue; }
     if (i >= pairs) continue;
     const float b = v[i + pairs] * by * sm(weight, i + pairs);
-    const float angle = at * exp(-float(i) * (log(d.base) / float(pairs)));
+    const float angle = turned_by(state, tg.y, i, false) * exp(-float(i) * (log(d.base) / float(pairs)));
     const float c = cos(angle), s = sin(angle);
     if (d.step != 0u) { kept[i] = half(a * c - b * s); kept[i + pairs] = half(a * s + b * c); }
     else { out[i] = a * c - b * s; out[i + pairs] = a * s + b * c; }
@@ -792,7 +799,7 @@ kernel void fold(device const half *raw [[buffer(0)]], device const small_t *wei
     if (i >= d.turned) { y[i] = half(a); continue; }
     if (i >= pairs) continue;
     const float b = MEAN(i + pairs) * by * sm(weight, i + pairs);
-    const float angle = float(first) * exp(-float(i) * (log(d.base) / float(pairs)));
+    const float angle = turned_by(state, tg.y, i, true) * exp(-float(i) * (log(d.base) / float(pairs)));
     const float c = cos(angle), s = sin(angle);
     y[i] = half(a * c - b * s); y[i + pairs] = half(a * s + b * c);
   }

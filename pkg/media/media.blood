@@ -1,0 +1,72 @@
+/// Turns the contents of picture, PDF and video files into pixels, with the system's own decoders: JPEG, PNG, WebP, HEIC, GIF, TIFF and
+/// more, and what QuickTime can play.
+///
+/// Pixels are red, green, blue and a byte that isn't used, in rows from the top.
+namespace media
+
+/// The C side of this library. Provide it once, near `main`; call [[File]] rather than this. Files have nothing in common, so several tasks can
+/// each work on their own.
+pub shareable extern service Driver {
+    fn open(bytes: [u8]) -> u64 = "blood_media_open";
+    fn close(h: u64) = "blood_media_close";
+    fn info(h: u64, what: u32) -> u64 = "blood_media_info";
+    fn size(h: u64, i: u64, mut out: [u64]) -> i64 = "blood_media_size";
+    fn draw(h: u64, i: u64, wide: u64, high: u64, mut out: [u8]) -> i64 = "blood_media_draw";
+    fn frame(h: u64, i: u64, wide: u64, high: u64, mut out: [u8]) -> i64 = "blood_media_frame";
+    fn times(h: u64, mut out: [f64]) -> i64 = "blood_media_times";
+}
+
+@derive(Eq, Show) pub enum Error {
+    /// Not a kind of file the system knows, or broken, too large, or locked with a password.
+    Unreadable
+    /// There is no such page or frame, or it can't be drawn.
+    BadPage { page: u64 }
+}
+
+@derive(Copy, Eq, Show) pub enum Kind { Picture, Pdf, Video }
+
+/// An open file. Close it with [[File.close]].
+pub linear struct File { priv handle: u64, pub kind: Kind, pub pages: u64 }
+
+/// Opens the contents of a file. `pages` is then how many pages a PDF has, or frames a video; a picture has 1, also if it moves.
+pub fn File.open(bytes: [u8]) -> File needs { Driver } fails { Error } {
+    let handle = Driver.open(bytes)
+    if handle == 0 { fail .Unreadable }
+    let kind = match Driver.info(handle, 0) { 1 => Kind.Picture, 2 => Kind.Pdf, _ => Kind.Video }
+    File { handle, kind, pages: Driver.info(handle, 1) }
+}
+pub fn File.close(move f: File) needs { Driver } {
+    let File { handle, .. } = move f
+    Driver.close(handle)
+}
+
+/// How wide and high a page is: in pixels, or in points for a PDF, of which an inch has 72. A photo is measured the way up it was taken.
+pub fn File.size(f: File, page: u64) -> (f64, f64) needs { Driver } fails { Error } {
+    let out: Vec<u64> = [0, 0]
+    if Driver.size(f.handle, page, mut out.slice_mut(0, 2)) != 0 { fail .BadPage { page } }
+    (out[0].to_f64() / 100.0, out[1].to_f64() / 100.0)
+}
+
+/// A picture or a page of a PDF, drawn `wide` by `high` pixels large on white.
+pub fn File.draw(f: File, page: u64, wide: u64, high: u64) -> Vec<u8> needs { Driver } fails { Error } {
+    if wide == 0 || high == 0 || wide > 100_000 || high > 100_000 { fail .BadPage { page } }
+    let out: Vec<u8> = Vec.filled(wide * high * 4, 0u8)
+    if Driver.draw(f.handle, page, wide, high, mut out.slice_mut(0, wide * high * 4)) != 0 { fail .BadPage { page } }
+    out
+}
+
+/// When each frame of a video is shown, in seconds, in order.
+pub fn File.times(f: File) -> Vec<f64> needs { Driver } {
+    let out: Vec<f64> = Vec.filled(f.pages, 0.0)
+    let _ = Driver.times(f.handle, mut out.slice_mut(0, f.pages))
+    out
+}
+
+/// A frame of a video, brought to `wide` by `high` pixels. Going through frames in order is much quicker than going back.
+pub fn File.frame(f: File, i: u64, wide: u64, high: u64) -> Vec<u8> needs { Driver } fails { Error } {
+    if wide == 0 || high == 0 || wide > 100_000 || high > 100_000 { fail .BadPage { page: i } }
+    let n = wide * high * 4
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    if Driver.frame(f.handle, i, wide, high, mut out.slice_mut(0, n)) != 0 { fail .BadPage { page: i } }
+    out
+}

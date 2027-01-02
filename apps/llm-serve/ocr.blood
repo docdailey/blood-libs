@@ -1,0 +1,199 @@
+/// Reading what is written in pictures and PDFs: `/v1/ocr`. Every page is a short conversation of its own, and several go through the model
+/// side by side.
+namespace llm_serve
+
+/// A request to read a document.
+pub struct Scan {
+    pub bytes: Vec<u8>
+    pub how: llm_metal.Closeness
+    /// What the model is told to do with each page.
+    pub prompt: str
+    /// The most tokens for one page.
+    pub most: u64
+}
+
+/// What the model is told unless the request says something else.
+pub const READ_OUT: str = "Transcribe all text on this page as Markdown, in reading order. Write tables as HTML tables and formulas as LaTeX. Copy every word, number and sign exactly as it is printed; do not translate, correct, summarize or explain. Write [illegible] for what cannot be read. Output only the transcription."
+
+/// Pixels of a page. Small print needs more than a picture in a chat does.
+priv const PAGE_PIXELS: u64 = 4_194_304
+/// Pages of one document in the model at a time.
+priv const ABREAST: u64 = 4
+/// More text than a dense page has.
+priv const PAGE_TOKENS: u64 = 8192
+
+/// Reads the body of a request, in the form of Mistral's OCR interface: a `document` with a `document_url` or an `image_url`, and maybe `pages`.
+pub fn Scan.from_json(body: [u8]) -> Scan fails { Refused } {
+    try { scan(body)? } catch {
+        Refused.Bad { why } => fail bad(why),
+        std.json.Bad { .. } => fail bad("the body isn't the JSON of a request to read a document"),
+    }
+}
+
+priv fn scan(body: [u8]) -> Scan fails { std.json.Bad, Refused } {
+    let c = std.json.Cursor.new(body)
+    // Asked for but not done would be worse than refused.
+    for name in ["bbox_annotation_format", "document_annotation_format"] { if c.opt_field(name)? is .Some(x) && x.kind()? != .Null { fail bad("$name is not supported") } }
+    if c.bool_or("include_image_base64", false)? { fail bad("include_image_base64 is not supported") }
+    let doc = c.field("document")?
+    let kind = doc.field("type")?.as_str()?
+    if kind != "document_url" && kind != "image_url" { fail bad("a document must be of type document_url or image_url") }
+    let pixels = c.u64_or("max_pixels", PAGE_PIXELS)?
+    if pixels < 65_536 || pixels > 16_777_216 { fail bad("max_pixels must be from 65536 to 16777216") }
+    let how = llm_metal.Closeness { most: pixels, dpi: 300.0 }
+    if c.opt_field("pages")? is .Some(found) {
+        let list = found
+        if list.kind()? != .Null {
+            while list.next_elem()? is .Some(x) { how.pages.push(x.as_u64()?) }
+            if how.pages.len() == 0 { fail bad("pages is empty") }
+        }
+    }
+    let prompt = c.str_or("prompt", READ_OUT)?
+    if prompt.trim().is_empty() { fail bad("the prompt is empty") }
+    let most = c.u64_or("max_tokens", PAGE_TOKENS)?
+    if most == 0 { fail bad("max_tokens must be above 0") }
+    Scan { bytes: contents_of(url_of(doc.field(kind)?)?)?, how, prompt, most }
+}
+
+/// How many tokens at the end of `ids` only say again what came right before them, over and over: a model that can't read a page may never stop
+/// doing that. 0 for anything a real page could have.
+pub fn rut(ids: [u32]) -> u64 {
+    let n = ids.len()
+    for period in 1..=1024u64 {
+        // Something short many times over, or something long at least four times.
+        let needs = std.num.max(std.num.min(period * 16, 1024), period * 3)
+        if n < std.num.max(needs, 512) + period { break }
+        let same: u64 = 0
+        while same < n - period && ids[n - 1 - same] == ids[n - 1 - same - period] { same += 1 }
+        if same >= std.num.max(needs, 512) { return same }
+    }
+    0
+}
+
+/// One page read.
+priv struct Leaf { text: str = "", made: u64 = 0, asked: u64 = 0, why: str = "", ended: str = "stop" }
+
+/// Has the model read one page.
+priv fn leaf(shop: Shop, scan: Scan, page: u64, room: u64, jobs: std.sync.Channel<Job>) -> Leaf needs { media.Driver } {
+    let .Some(eye) = shop.sight else { return Leaf { why: "this model can't see" } }
+    let how = scan.how.clone()
+    how.pages = [page]
+    how.room = room
+    try {
+        // Only now, so that a long document isn't in memory as pixels all at once.
+        let sketches = llm_metal.sketch(eye, scan.bytes, how)?
+        let insets = [llm.Inset { at: 0, note: s.note.clone(), video: s.video } for s in sketches]
+        let all = shop.style.prompt([llm.Turn { role: "user", text: scan.prompt.clone(), insets }], llm.Script {})
+        all.ours(shop.style.opening(false))
+        let (ids, starts) = tokens_of(shop, all, sketches)?
+        if ids.len() >= shop.room { return Leaf { why: "the page takes ${ids.len()} tokens; there is room for ${shop.room}" } }
+        let asked = ids.len()
+        let said = std.sync.Channel.new<Said>(0)
+        defer std.sync.Channel.release(move said)
+        // Closing it tells the GPU's task that nobody listens any more.
+        defer std.sync.Channel.close(said)
+        match jobs.send(move Job { ids, sketches, starts, lasting: 0, common: 0, most: scan.most, how: llm.Sampling { temperature: 0.0 }, form: .None, out: said.sink() }) {
+            .Ok(_) => {},
+            .Err(e) => {
+                let job = match move e {
+                    .Full { item } => item,
+                    .Closed { item } => item,
+                }
+                let Job { out, .. } = move job
+                std.sync.Sink.release(move out)
+                return Leaf { why: "the model has stopped" }
+            },
+        }
+        let made: Vec<u32> = []
+        let ended = "stop"
+        loop {
+            match said.recv() catch { std.sync.ChannelClosed { .. } => Said.Failed { why: "the model has stopped" } } {
+                .Tokens { ids } => {
+                    made.append_cloned(ids)
+                    let again = rut(made.view_of())
+                    if again > 0 {
+                        made.truncate(made.len() - again)
+                        ended = "repetition"
+                        break
+                    }
+                },
+                .Done { full, .. } => {
+                    if full { ended = "length" }
+                    break
+                },
+                .Failed { why } => return Leaf { why },
+            }
+        }
+        let letters = llm.Stream.new()
+        let text = ""
+        for t in made { text.push(shop.tok.feed(mut letters, t)) }
+        text.push(letters.finish())
+        Leaf { text: unfenced(text), made: made.len(), asked, ended }
+    } catch {
+        llm.Error.BadPicture { why } => Leaf { why },
+        Refused.Bad { why } => Leaf { why },
+        _ => Leaf { why: "it can't be used" },
+    }
+}
+
+/// The text without a fence around all of it, which models like to put there.
+pub fn unfenced(text: str) -> str {
+    let t = text.trim().clone()
+    let first = t.find("\n") catch { std.NotFound { .. } => return t }
+    let head = t[0..first].trim()
+    if head != "```markdown" && head != "```md" && head != "```html" && head != "```" || !t.ends_with("\n```") || t.len() < first + 4 { return t }
+    let inner = t[first + 1..std.num.max(t.len() - 4, first + 1)].clone()
+    if inner.contains("```") { t } else { inner }
+}
+
+priv fn transcribe(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.tasks.Tasks, media.Driver } {
+    let (scan, sizes) = try {
+        let found = Scan.from_json(body)?
+        if shop.sight.is_none() { fail Refused.Bad { why: "this model can't see, or was started without its picture encoder" } }
+        let sizes = leaves(found.bytes)?
+        if found.how.pages.len() == 0 { found.how.pages = [i for i in 0..sizes.len()] }
+        if found.how.pages.len() > llm_metal.MOST_LEAVES { fail Refused.Bad { why: "at most ${llm_metal.MOST_LEAVES} pages at once; name some in pages" } }
+        for p in found.how.pages { if p >= sizes.len() { fail Refused.Bad { why: "there is no page $p; the first is 0 and the last ${sizes.len() - 1}" } } }
+        (found, sizes)
+    } catch {
+        Refused.Bad { why } => {
+            refuse(fd, 400, why)
+            return
+        },
+    }
+    let pages = scan.how.pages.clone()
+    let read = std.tasks.for_n_bounded(pages.len(), ABREAST) { i => leaf(shop, scan, pages[i], shop.room, jobs) }
+    let out: Vec<str> = []
+    let (asked, made) = (0u64, 0u64)
+    for i in 0..read.len() {
+        let r = read[i]
+        if !r.why.is_empty() {
+            refuse(fd, if r.why == "the model has stopped" { 503 } else { 400 }, "page ${pages[i]}: ${r.why}")
+            return
+        }
+        asked += r.asked
+        made += r.made
+        let (w, h) = sizes[pages[i]]
+        out.push("{\"index\":${pages[i]},\"markdown\":${quoted(r.text)},\"images\":[],\"dimensions\":{\"dpi\":72,\"width\":$w,\"height\":$h},\"finish_reason\":\"${r.ended}\"}")
+    }
+    reply(fd, 200, "{\"object\":\"ocr\",\"model\":${quoted(shop.name)},\"pages\":[${std.text.join(out, ",")}],\"usage_info\":{\"pages_processed\":${pages.len()},\"doc_size_bytes\":${scan.bytes.len()},\"prompt_tokens\":$asked,\"completion_tokens\":$made}}")
+}
+
+/// How large each page is.
+priv fn leaves(bytes: [u8]) -> Vec<(u64, u64)> needs { media.Driver } fails { Refused } {
+    try {
+        let file = media.File.open(bytes)?
+        defer media.File.close(move file)
+        if file.kind == .Video { fail Refused.Bad { why: "a video can't be read as a document" } }
+        let out: Vec<(u64, u64)> = []
+        for i in 0..file.pages {
+            let (w, h) = file.size(i)?
+            out.push((w.round().to_u64(), h.round().to_u64()))
+        }
+        out
+    } catch {
+        media.Error.Unreadable => fail bad("the document isn't a picture or PDF that can be read here, or it is too large or locked"),
+        media.Error.BadPage { page } => fail bad("page $page can't be drawn"),
+        _ => ?,
+    }
+}
