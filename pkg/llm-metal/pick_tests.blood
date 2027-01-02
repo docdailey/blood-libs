@@ -1,0 +1,168 @@
+namespace llm_metal
+
+priv fn below(mut at: u64, n: u64) -> u64 {
+    at = (at * 1_103_515_245 + 12_345) % 2_147_483_648
+    at / 65_536 % n
+}
+
+/// Picks blocks by made-up scores of several kinds, for texts short and long, and compares with plain sorting.
+test "the best blocks are picked from any scores" {
+    provide { metal.Driver } {
+        let g = metal.Gpu.open()?
+        defer metal.Gpu.close(move g)
+        let best: u64 = 512
+        g.compile("#define BLOCK 4u\n#define BUDGET $best\n${SHARED}${PICK}")?
+        let at: u64 = 5
+        let room: u64 = 24_000
+        let scores: Vec<f32> = Vec.filled(0, 0.0f32)
+        let blocks: Vec<u64> = []
+        for full in [500u64, 513, 3072, 3073, 9_001, room] {
+            for kind in 0..8 {
+                blocks.push(full)
+                for b in 0..room {
+                    // Whether the sample, of 2048 evenly spread ones, comes by here.
+                    let sampled = full * ((b * 2048 + full - 1) / full) / 2048 == b
+                    let x = match kind {
+                        0 => below(mut at, 1 << 15).to_f64() * 0.37
+                        1 => below(mut at, 3).to_f64()
+                        2 => if below(mut at, 100) == 0 { 2.5 } else { 0.0 }
+                        3 => if sampled { 9.0 } else { below(mut at, 1 << 15).to_f64() / 40_000.0 }
+                        4 => if sampled { 0.0 } else { 1.0 + below(mut at, 1 << 15).to_f64() }
+                        5 => 1.5
+                        // High enough in the sample to look like many, and too few.
+                        6 => if sampled && b * 2048 / full % 16 < 2 { 9.0 } else { below(mut at, 1 << 15).to_f64() / 40_000.0 }
+                        _ => b.to_f64() * 0.01
+                    }
+                    // What comes after a token's own blocks must not count.
+                    scores.push(if b < full { x.to_f32() } else { 1.0e9f32 })
+                }
+            }
+        }
+        let rows = blocks.len()
+        let state: Vec<u32> = Vec.filled(STATE, 0u32)
+        state[0] = (rows - 1).to_u32()
+        for t in 0..rows { state[PLACE + t] = (blocks[t] * 4 - 1 + t % 4).to_u32() }
+        let list = g.buffer_from_u32(Vec.filled(rows * best, 77_777u32))?
+        let p = metal.Plan.new()
+        p.pass(metal.Pass { kernel: g.kernel("pick")?, threads: metal.Grid { x: PICKERS, y: rows }, group: metal.Grid { x: PICKERS, y: 1, z: 1 }, buffers: [g.buffer_from(scores)?, list, g.buffer_from_u32(state)?], values: [0u32, 0, 0, 0, 0, room.to_u32(), 0] })
+        let _ = g.run(p, 1)?
+        for t in 0..rows {
+            let want: Vec<u32> = []
+            // Short ones see everything, and the last row is past the end of the lot.
+            if blocks[t] <= best || t == rows - 1 { want = Vec.filled(best, 77_777u32) } else {
+                let order: Vec<(f32, u32)> = [(scores[t * room + b], b.to_u32()) for b in 0..blocks[t]]
+                order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater } }
+                for i in 0..best { want.push(order[i].1) }
+                want.sort()
+            }
+            assert g.read_u32(list, t * best, best)? == want
+        }
+    }
+}
+
+/// The bits of a half for a number it holds exactly, and not a tiny one.
+priv fn half(x: f64) -> u32 {
+    if x == 0.0 { return 0 }
+    let b = std.f32.to_bits(x.to_f32())
+    (b >> 31 << 15) | ((b >> 23 & 255) - 112) << 10 | b >> 13 & 1023
+}
+/// Halves as the GPU stores them, two to a number.
+priv fn halves(v: Vec<u32>) -> Vec<u32> { [v[2 * i] | v[2 * i + 1] << 16 for i in 0..v.len() / 2] }
+
+priv fn part_of(t: u64) -> u64 { if t < 24 { 0 } else { 1 } }
+priv fn place_of(t: u64) -> u64 { if t < 24 { 1010 + t } else { t - 24 + 5 } }
+
+/// Attention of a lot where each token sees blocks of its own, for heads as wide as in real models, against the same sums done
+/// plainly. The tokens are of two conversations: one goes over the end of a page, far enough in to see only some of its blocks, and
+/// the other still sees all of them.
+test "attention by a list gives what plain sums give" {
+    provide { metal.Driver } {
+        let g = metal.Gpu.open()?
+        defer metal.Gpu.close(move g)
+        // Without hardware for it the engine goes another way.
+        if !g.info().tensors { return }
+        for head in [32u64, 64, 128, 256] {
+            let heads: u64 = 8
+            let share: u64 = 4
+            let sets = heads / share
+            let best: u64 = 64
+            g.compile("#define SMALL 1\n#define SOFT 1\n#define BLOCK 4u\n#define BUDGET $best\n#define SHARE $share\n#define ROWS 2\n#define PAIR_ROWS 1\n#define MIX_ROWS 4\n#define MIX_CREW 4\n#define STREAMS 2\n#define WIDTH 64u\n#define MIXER 64u\n#define GROUP_OF 64u\n#define EXPERTS 32\n#define PICKED 2\n#define BLENDED 32u\n#define REACH 3u\n#define RING 32\n$SHARED#define MOST 8\n#define TILE 16\n#define CREW 4\n#define GROUP 64\n#define LOT_CREW 1\n#define CROWD_CREW 4\n#define HEAD $head\n#define INDEXED 64\n#define HEADS $heads\n#define GATED 1\n#define BLEND 32\n#define BRIEF 0\n$TOGETHER")?
+            let at: u64 = head
+            let rows: u64 = 42
+            // Of the first conversation 24 tokens, then 16 of the second, and two rows that aren't used.
+            let pages: Vec<Vec<u64>> = [[2, 0], [1, 1]]
+            let slot = sets * head
+            let none: u32 = 0x7E00
+            let key_bits = Vec.filled(3 * PAGE * slot, none)
+            let val_bits = Vec.filled(3 * PAGE * slot, none)
+            let keys = Vec.filled(3 * PAGE * slot, 0.0f64)
+            let vals = Vec.filled(3 * PAGE * slot, 0.0f64)
+            for (c, len) in [(0u64, 1034u64), (1, 21)] {
+                for p in 0..len {
+                    for i in 0..slot {
+                        let to = (pages[c][p / PAGE] * PAGE + p % PAGE) * slot + i
+                        keys[to] = (below(mut at, 81).to_f64() - 40.0) / 64.0
+                        vals[to] = (below(mut at, 81).to_f64() - 40.0) / 64.0
+                        key_bits[to] = half(keys[to])
+                        val_bits[to] = half(vals[to])
+                    }
+                }
+            }
+            let asked: Vec<f64> = [(below(mut at, 81).to_f64() - 40.0) / 64.0 for _ in 0..rows * heads * head]
+            let gate: Vec<f64> = [(below(mut at, 81).to_f64() - 40.0) / 16.0 for _ in 0..rows * heads * 2 * head]
+            let state: Vec<u32> = Vec.filled(STATE, 0u32)
+            state[0] = (rows - 2).to_u32()
+            for c in 0..2u64 { for i in 0..2u64 { state[PAGES + c * MOST_PAGES + i] = pages[c][i].to_u32() } }
+            // Every third block or so, to where there are enough of them.
+            let list: Vec<u32> = Vec.filled(rows * best, 0u32)
+            for t in 0..rows {
+                state[PLACE + t] = place_of(t).to_u32()
+                state[PART + t] = part_of(t).to_u32()
+                let skip = t % 3
+                for i in 0..best { list[t * best + i] = (skip + 3 * i + i / 2).to_u32() }
+            }
+            let scale = 1.5
+            let y = g.buffer_from(Vec.filled(rows * heads * head, 7.0f32))?
+            let group = if head >= 64 { 2 * LANES } else { LANES }
+            let p = metal.Plan.new()
+            p.pass(metal.Pass { kernel: g.kernel("attend_own")?, threads: metal.Grid { x: group * rows, y: sets }, group: metal.Grid { x: group, y: 1, z: 1 }, buffers: [g.buffer_from_u32(halves([half(x) for x in asked]))?, g.buffer_from_u32(halves(key_bits))?, g.buffer_from_u32(halves(val_bits))?, g.buffer_from([x.to_f32() for x in gate])?, y, g.buffer_from_u32(state)?, g.buffer_from_u32(list)?], values: [head.to_u32(), 0, 0, float_bits(scale), heads.to_u32(), 1] })
+            let _ = g.run(p, 1)?
+            let got = g.read(y, 0, rows * heads * head)?
+            let wrong: u64 = 0
+            for t in 0..rows - 2 {
+                let here = place_of(t)
+                let full = (here + 1) / 4
+                let sees: Vec<u64> = []
+                for i in 0..std.num.min(full, best) { for j in 0..4u64 { sees.push((if full > best { list[t * best + i].to_u64() } else { i }) * 4 + j) } }
+                for i in full * 4..here + 1 { sees.push(i) }
+                for h in 0..heads {
+                    let from = (t * heads + h) * head
+                    let of: Vec<u64> = [(pages[part_of(t)][s / PAGE] * PAGE + s % PAGE) * slot + h / share * head for s in sees]
+                    let match_: Vec<f64> = []
+                    let top = -1.0e9
+                    for o in of {
+                        let sum = 0.0
+                        for i in 0..head { sum += asked[from + i] * keys[o + i] }
+                        match_.push(sum * scale)
+                        top = std.num.max(top, sum * scale)
+                    }
+                    let total = 0.0
+                    let out: Vec<f64> = Vec.filled(head, 0.0f64)
+                    for i in 0..of.len() {
+                        let w = std.f64.exp(match_[i] - top)
+                        total += w
+                        for j in 0..head { out[j] += w * vals[of[i] + j] }
+                    }
+                    for j in 0..head {
+                        let want = out[j] / total / (1.0 + std.f64.exp(-gate[((t * heads + h) * 2 + 1) * head + j]))
+                        let off = got[from + j].to_f64() - want
+                        // Written so that what isn't a number fails too.
+                        if !(off < 0.002 && off > -0.002) { wrong += 1 }
+                    }
+                }
+            }
+            assert wrong == 0
+            for i in (rows - 2) * heads * head..rows * heads * head { assert got[i] == 7.0f32 }
+        }
+    }
+}

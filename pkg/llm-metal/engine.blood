@@ -160,6 +160,9 @@ priv struct Steps { passes: Vec<metal.Pass>, kinds: Vec<str>, sized: Vec<u64>, t
 priv const SCORES_SIZE: u64 = 4
 priv const MIX_SIZE: u64 = 8
 priv const LOT_SIZE: u64 = 13
+priv const OWN_SIZE: u64 = 34
+/// Threads that pick a token's blocks together, as in the kernels.
+priv const PICKERS: u64 = 256
 priv const RANK_SIZE: u64 = 16
 priv const RANK_LOT_SIZE: u64 = 20
 priv const RECALL_SIZE: u64 = 48
@@ -416,8 +419,8 @@ priv fn Maker.draw(mut m: Maker, mut p: Steps, g: metal.Gpu, at: str, x: metal.B
         p.add("mixer out", metal.Pass { kernel: m.kernel(g, "mix_out${up.bits}$owed")?, threads: groups((c.width + LANES / c.streams - 1) / (LANES / c.streams), p.lots), group: lanes(), buffers: [up.w.buffer, up.scales.buffer, up.offsets.buffer, x, weight.buffer, t.thin, y, t.by, p.state, t.made, t.shares], offsets: [up.w.from, up.scales.from, up.offsets.from, 0, weight.from, 0, 0, 0, 0, 0, last], values })
         return
     }
-    // For the longest lots what counts is how often the streams go through memory.
-    if p.lots >= LOT && !ends && c.width / 4 <= 4 * m.k.norm_threads && c.experts.count % LOT_TILE == 0 && down.bits == 4 && up.bits == 4 && rows >= 64 && down.group == m.k.group && up.group == m.k.group && m.k.wide is .Some(k) {
+    // For longer lots what counts is how often the streams go through memory.
+    if p.lots >= SOME && !ends && c.width / 4 <= 4 * m.k.norm_threads && c.experts.count % LOT_TILE == 0 && down.bits == 4 && up.bits == 4 && rows >= 64 && down.group == m.k.group && up.group == m.k.group && m.k.wide is .Some(k) {
         let weight = m.shelf.weights(g, "$at.hc_norm.weight", all)?
         let threads = std.num.min(m.k.norm_threads, (c.width / 4 + LANES - 1) / LANES * LANES)
         let square = metal.Grid { x: LANES * 4, y: 1, z: 1 }
@@ -431,6 +434,12 @@ priv fn Maker.draw(mut m: Maker, mut p: Steps, g: metal.Gpu, at: str, x: metal.B
         p.add("mixer in", metal.Pass { kernel: m.k.one("bulk4_in")?, threads: metal.Grid { x: tiles * 4 * LANES, y: p.lots / 128, z: c.streams }, group: square, buffers: [down.w.buffer, down.scales.buffer, down.offsets.buffer, t.each, m.scratch.sums, t.low, weight.buffer, p.state], offsets: [down.w.from, down.scales.from, down.offsets.from, 0, 0, 0, weight.from], values: [all.to_u32(), rows.to_u32(), down.group.to_u32(), 0u32, 0u32, 0u32, c.streams.to_u32(), (tiles * 64).to_u32(), p.lots.to_u32()] })
         numbers[3] = p.lots.to_u32()
         p.add("mixer", metal.Pass { kernel: m.k.one("thin_lot")?, threads: metal.Grid { x: rows, y: p.lots }, buffers: [t.low, t.thin, t.shares, p.state, t.by], values: numbers.clone() })
+        if c.width % 64 == 0 && c.mixer % 64 == 0 && m.k.more.lookup("open_lot") is .Some(open) {
+            p.add("mixer out", metal.Pass { kernel: open, threads: groups(c.width / 64 * 4, p.lots / 128), group: square, buffers: [up.w.buffer, up.scales.buffer, up.offsets.buffer, t.thin, t.each, weight.buffer, t.by, m.scratch.halves, m.scratch.sums, m.scratch.bytes, m.scratch.about, p.state], offsets: [up.w.from, up.scales.from, up.offsets.from, 0, 0, weight.from], values: numbers })
+            p.halved = true
+            p.rounded = true
+            return
+        }
         p.add("mixer out", metal.Pass { kernel: k.bulk_half, threads: groups(all / 64 * 4, p.lots / 128), group: square, buffers: [up.w.buffer, up.scales.buffer, up.offsets.buffer, t.thin, m.scratch.sums, t.open, t.thin, p.state], offsets: [up.w.from, up.scales.from, up.offsets.from], values: [c.mixer.to_u32(), all.to_u32(), up.group.to_u32(), 0u32, 0u32, 0u32, 1u32, all.to_u32(), p.lots.to_u32()] })
         let brief = m.k.more.contains("bytes_of")
         p.add("draw", metal.Pass { kernel: m.k.one("draw_lot")?, threads: groups(c.width / k.group, p.lots), group: lanes(), buffers: if brief { [t.each, t.open, m.scratch.halves, m.scratch.sums, p.state, weight.buffer, t.by, m.scratch.bytes, m.scratch.about] } else { [t.each, t.open, m.scratch.halves, m.scratch.sums, p.state, weight.buffer, t.by] }, offsets: [0u64, 0, 0, 0, 0, weight.from], values: numbers })
@@ -545,8 +554,9 @@ priv fn Maker.running(mut m: Maker, mut p: Steps, g: metal.Gpu, at: str, past: m
     }
     let weight = m.shelf.weights(g, "$at.norm.weight", w.value_width)?
     if quick {
-        p.add("answer", metal.Pass { kernel: k.one("answer_lot")?, threads: groups(w.heads, p.lots), group: lanes(), buffers: [t.said, weight.buffer, t.gate, t.halves, t.sums, p.state], offsets: [0u64, weight.from], values: run })
-        p.rounded = false
+        let brief = k.more.contains("bytes_of")
+        p.add("answer", metal.Pass { kernel: k.one("answer_lot")?, threads: groups(w.heads, p.lots), group: lanes(), buffers: if brief { [t.said, weight.buffer, t.gate, t.halves, t.sums, p.state, t.bytes, t.about] } else { [t.said, weight.buffer, t.gate, t.halves, t.sums, p.state] }, offsets: [0u64, weight.from], values: run })
+        p.rounded = brief
         p.halved = false
         m.matrix(mut p, "running out", m.shelf.packed(g, "$at.out_proj", c.width, answers)?, t.drawn, out)
         return
@@ -556,8 +566,8 @@ priv fn Maker.running(mut m: Maker, mut p: Steps, g: metal.Gpu, at: str, past: m
     m.matrix(mut p, "running out", m.shelf.packed(g, "$at.out_proj", c.width, answers)?, t.drawn, out)
 }
 
-/// Attention: what each position draws from the ones so far.
-priv fn Maker.attention(mut m: Maker, mut p: Steps, g: metal.Gpu, at: str, keys: metal.Buffer, vals: metal.Buffer, raw: metal.Buffer, folded: metal.Buffer, out: Out) needs { metal.Driver } fails { llm.Error, metal.Error } {
+/// Attention: what each position draws from the ones so far. `keep`: only what later positions need is worked out and kept.
+priv fn Maker.attention(mut m: Maker, mut p: Steps, g: metal.Gpu, at: str, keys: metal.Buffer, vals: metal.Buffer, raw: metal.Buffer, folded: metal.Buffer, out: Out, keep: bool) needs { metal.Driver } fails { llm.Error, metal.Error } {
     let c = m.c.clone()
     let k = m.k.clone()
     let t = m.scratch.clone()
@@ -565,46 +575,54 @@ priv fn Maker.attention(mut m: Maker, mut p: Steps, g: metal.Gpu, at: str, keys:
     let wide = c.heads * c.head_width
     let asked = if c.gated { 2 * wide } else { wide }
     m.split(mut p, t.xn, c.width)
-    m.matrix(mut p, "query", m.shelf.packed(g, "$at.q_proj", asked, c.width)?, t.xn, Out { y: t.q })
+    if !keep { m.matrix(mut p, "query", m.shelf.packed(g, "$at.q_proj", asked, c.width)?, t.xn, Out { y: t.q }) }
     m.matrix(mut p, "key", m.shelf.packed(g, "$at.k_proj", slot, c.width)?, t.xn, Out { y: t.key })
-    p.overlap()
+    if !keep { p.overlap() }
     m.matrix(mut p, "value", m.shelf.packed(g, "$at.v_proj", slot, c.width)?, t.xn, Out { y: t.value })
     p.overlap()
     let q_weight = m.shelf.weights(g, "$at.q_norm.weight", c.head_width)?
     let k_weight = m.shelf.weights(g, "$at.k_norm.weight", c.head_width)?
     let turn: Vec<u32> = [c.head_width.to_u32(), 0u32, float_bits(c.norm_floor), float_bits(c.turn_base), c.turned.to_u32(), (asked / c.heads).to_u32(), c.heads.to_u32()]
-    p.add("turn query", metal.Pass { kernel: k.turn, threads: groups(c.heads, p.lots), group: lanes(), buffers: [t.q, q_weight.buffer, t.turned, p.state], offsets: [0u64, q_weight.from], values: turn.clone() })
+    if !keep { p.add("turn query", metal.Pass { kernel: k.turn, threads: groups(c.heads, p.lots), group: lanes(), buffers: [t.q, q_weight.buffer, t.turned, p.state], offsets: [0u64, q_weight.from], values: turn.clone() }) }
     turn[1] = slot.to_u32()
     turn[5] = c.head_width.to_u32()
     turn[6] = c.shared_heads.to_u32()
     p.add("turn key", metal.Pass { kernel: k.turn, threads: groups(c.shared_heads, p.lots), group: lanes(), buffers: [t.key, k_weight.buffer, keys, p.state], offsets: [0u64, k_weight.from], values: turn })
-    p.overlap()
+    if !keep { p.overlap() }
     p.add("stow", metal.Pass { kernel: k.stow, threads: metal.Grid { x: slot / 4, y: p.lots }, buffers: [t.value, vals, p.state], values: [slot.to_u32()] })
     let lot = p.lots > MOST && !p.crowd
     let i = c.index
+    // Where the GPU has hardware for it, each token of a lot goes by a list of its own.
+    let own = lot && i.budget > 0 && k.more.contains("attend_own")
     if i.budget > 0 {
         let u = t.more.clone()
         // Which blocks each token may see. The input is still the last thing split where several tokens go in.
-        let index: Vec<u32> = [i.width.to_u32(), i.heads.to_u32(), float_bits(c.norm_floor), float_bits(c.turn_base), c.turned.to_u32(), blocks_of(m.room).to_u32(), if lot { 1u32 } else { 0u32 }]
+        let index: Vec<u32> = [i.width.to_u32(), i.heads.to_u32(), float_bits(c.norm_floor), float_bits(c.turn_base), c.turned.to_u32(), blocks_of(m.room).to_u32(), if lot && !own { 1u32 } else { 0u32 }]
         let i_weight = m.shelf.weights(g, "$at.indexer.q_layernorm.weight", i.width)?
         let b_weight = m.shelf.weights(g, "$at.indexer.k_layernorm.weight", i.width)?
         m.matrix(mut p, "index", m.shelf.packed(g, "$at.indexer.index_qk_proj", (i.heads + 1) * i.width, c.width)?, t.xn, Out { y: u.asked })
         p.overlap()
         p.add("keep key", metal.Pass { kernel: k.one("keep_key")?, threads: metal.Grid { x: i.width, y: p.lots }, buffers: [u.asked, raw, p.state], values: index.clone() })
         p.add("fold", metal.Pass { kernel: k.one("fold")?, threads: groups(1, p.lots), group: lanes(), buffers: [raw, b_weight.buffer, folded, p.state], offsets: [0u64, b_weight.from], values: index.clone() })
+        if keep { return }
         // The queries are turned where they are; the key in each row is of no more use by then.
         p.add("turn index", metal.Pass { kernel: k.turn, threads: groups(i.heads, p.lots), group: lanes(), buffers: [u.asked, i_weight.buffer, u.asked, p.state], offsets: [0u64, i_weight.from], values: [i.width.to_u32(), 0u32, float_bits(c.norm_floor), float_bits(c.turn_base), c.turned.to_u32(), i.width.to_u32(), (i.heads + 1).to_u32()] })
         p.overlap()
         let ranks = lot && k.wide is .Some(_)
         p.add_sized("rank", metal.Pass { kernel: k.one(if ranks { "rank_lot" } else { "rank" })?, threads: groups(1, 1), group: lanes(), buffers: [u.asked, folded, u.ranks, p.state], values: index.clone() }, if ranks { RANK_LOT_SIZE } else { RANK_SIZE })
-        p.add("narrow", metal.Pass { kernel: k.one("narrow")?, threads: metal.Grid { x: k.norm_threads, y: p.lots }, group: metal.Grid { x: k.norm_threads, y: 1, z: 1 }, buffers: [u.ranks, u.list, u.marks, p.state], values: index.clone() })
-        if lot { p.add("join", metal.Pass { kernel: k.one("join")?, threads: metal.Grid { x: k.norm_threads, y: p.lots / 16 }, group: metal.Grid { x: k.norm_threads, y: 1, z: 1 }, buffers: [u.marks, u.joined, p.state], values: index }) }
+        if own { p.add("pick", metal.Pass { kernel: k.one("pick")?, threads: metal.Grid { x: PICKERS, y: p.lots }, group: metal.Grid { x: PICKERS, y: 1, z: 1 }, buffers: [u.ranks, u.list, p.state], values: index.clone() }) } else { p.add("narrow", metal.Pass { kernel: k.one("narrow")?, threads: metal.Grid { x: k.norm_threads, y: p.lots }, group: metal.Grid { x: k.norm_threads, y: 1, z: 1 }, buffers: [u.ranks, u.list, u.marks, p.state], values: index.clone() }) }
+        if lot && !own { p.add("join", metal.Pass { kernel: k.one("join")?, threads: metal.Grid { x: k.norm_threads, y: p.lots / 16 }, group: metal.Grid { x: k.norm_threads, y: 1, z: 1 }, buffers: [u.marks, u.joined, p.state], values: index }) }
     }
+    if keep { return }
     let seen = seen_most(c, m.room)
     let attend: Vec<u32> = [c.head_width.to_u32(), if lot && i.budget > 0 { blocks_of(m.room).to_u32() } else { slot.to_u32() }, seen.to_u32(), float_bits(1.0 / std.f64.sqrt(c.head_width.to_f64())), c.heads.to_u32(), if c.gated { 1u32 } else { 0u32 }]
     if p.lots > MOST && !p.crowd && k.wide is .Some(w) {
         m.split(mut p, t.turned, c.heads * c.head_width)
+        if own {
+            p.add_sized("attend", metal.Pass { kernel: k.one("attend_own")?, threads: groups(1, 1), group: metal.Grid { x: LANES * (if c.head_width >= 64 { 2 } else { 1 }), y: 1, z: 1 }, buffers: [t.halves, keys, vals, t.q, t.drawn, p.state, t.more.list], values: attend }, OWN_SIZE)
+        } else {
         p.add_sized("attend", metal.Pass { kernel: w.attend, threads: groups(1, 1), group: metal.Grid { x: LANES * (if i.budget > 0 { c.heads / c.shared_heads } else { 1 }), y: 1, z: 1 }, buffers: if i.budget > 0 { [t.halves, keys, vals, t.q, t.drawn, p.state, t.more.marks, t.more.joined] } else { [t.halves, keys, vals, t.q, t.drawn, p.state] }, values: attend }, LOT_SIZE)
+        }
     } else {
         p.add_sized("match", metal.Pass { kernel: k.scores, threads: groups(1, 1), group: lanes(), buffers: [t.turned, keys, t.match_, p.state, t.more.list], values: attend.clone() }, SCORES_SIZE)
         p.add_sized("mix", metal.Pass { kernel: k.mix, threads: groups(1, 1), group: lanes(), buffers: [t.match_, vals, t.parts, t.tops, p.state, t.more.list], values: attend.clone() }, MIX_SIZE)
@@ -680,9 +698,9 @@ priv fn Maker.experts(mut m: Maker, mut p: Steps, g: metal.Gpu, at: str, out: Ou
         p.add("sort", metal.Pass { kernel: k.one("sort")?, threads: metal.Grid { x: k.norm_threads }, group: metal.Grid { x: k.norm_threads, y: 1, z: 1 }, buffers: [u.picks, u.order, u.place, u.chunks, p.state], values: route.clone() })
         if m.brief(p, door) && m.brief(p, down) && p.halved {
             m.round_off(mut p, c.width)
-            p.add("experts in", metal.Pass { kernel: k.one("byte_in")?, threads: groups(c.inner / LOT_TILE, slots), group: lanes(), buffers: [door.w.buffer, door.scales.buffer, door.offsets.buffer, up.w.buffer, up.scales.buffer, up.offsets.buffer, t.bytes, t.about, u.crew_a, u.order, u.chunks], offsets: [door.w.from, door.scales.from, door.offsets.from, up.w.from, up.scales.from, up.offsets.from], values: route.clone() })
+            p.add("experts in", metal.Pass { kernel: k.one("byte_in")?, threads: metal.Grid { x: c.inner / LOT_TILE * 4 * LANES, y: (slots + 1) / 2 }, group: metal.Grid { x: 4 * LANES, y: 1, z: 1 }, buffers: [door.w.buffer, door.scales.buffer, door.offsets.buffer, up.w.buffer, up.scales.buffer, up.offsets.buffer, t.bytes, t.about, u.crew_a, u.order, u.chunks], offsets: [door.w.from, door.scales.from, door.offsets.from, up.w.from, up.scales.from, up.offsets.from], values: route.clone() })
             p.add("round", metal.Pass { kernel: k.one("bytes_of")?, threads: groups(c.inner / 64, p.lots * e.picked), group: lanes(), buffers: [u.crew_a, u.dealt, u.dealt_sums, p.state], values: [c.inner.to_u32(), e.picked.to_u32()] })
-            p.add("experts out", metal.Pass { kernel: k.one("byte_out")?, threads: groups(c.width / LOT_TILE, slots), group: lanes(), buffers: [down.w.buffer, down.scales.buffer, down.offsets.buffer, u.dealt, u.dealt_sums, u.crew_y, u.chunks], offsets: [down.w.from, down.scales.from, down.offsets.from], values: back.clone() })
+            p.add("experts out", metal.Pass { kernel: k.one("byte_out")?, threads: metal.Grid { x: c.width / (2 * LOT_TILE) * 4 * LANES, y: (slots + 1) / 2 }, group: metal.Grid { x: 4 * LANES, y: 1, z: 1 }, buffers: [down.w.buffer, down.scales.buffer, down.offsets.buffer, u.dealt, u.dealt_sums, u.crew_y, u.chunks], offsets: [down.w.from, down.scales.from, down.offsets.from], values: back.clone() })
             m.feed(mut p, g, "$at.shared_expert", e.shared, Out { y: u.common })?
             p.add("meet", metal.Pass { kernel: k.one("meet")?, threads: metal.Grid { x: c.width / 4, y: p.lots }, buffers: [u.crew_y, out.y, u.place, u.share, u.common, u.pass_, p.state], values: back })
             return
@@ -712,7 +730,7 @@ priv fn Maker.layer(mut m: Maker, mut p: Steps, g: metal.Gpu, at: str, x: metal.
     let drawn = m.enter(mut p, g, "$at.input_layernorm.weight", "$at.attn_hyper_connection", x)?
     match store {
         .Running { past, told, fade, take, memory } => m.running(mut p, g, "$at.linear_attn", past, told, fade, take, memory, drawn)?,
-        .Attention { keys, vals, raw, folded } => m.attention(mut p, g, "$at.self_attn", keys, vals, raw, folded, drawn)?,
+        .Attention { keys, vals, raw, folded } => m.attention(mut p, g, "$at.self_attn", keys, vals, raw, folded, drawn, false)?,
     }
     m.leave(mut p, x)
     let fed = m.enter(mut p, g, "$at.post_attention_layernorm.weight", "$at.mlp_hyper_connection", x)?
@@ -803,6 +821,12 @@ priv fn Maker.guess(mut m: Maker, mut p: Steps, g: metal.Gpu, w: Guesser, n: u64
         p.overlap()
         m.split(mut p, xn, 2 * c.width)
         m.matrix(mut p, "join", m.shelf.packed(g, "mtp.fc", c.width, 2 * c.width)?, xn, Out { y: w.h })
+    }
+    if out == 0 && w.store is .Attention { keys, vals, raw, folded } {
+        // Nobody asks for a guess yet, so what the layer would answer is of no use.
+        let drawn = m.enter(mut p, g, "mtp.layers.0.input_layernorm.weight", "mtp.layers.0.attn_hyper_connection", w.h)?
+        m.attention(mut p, g, "mtp.layers.0.self_attn", keys, vals, raw, folded, drawn, true)?
+        return
     }
     m.layer(mut p, g, "mtp.layers.0", w.h, w.store)?
     m.settle(mut p, w.h)?
@@ -1049,9 +1073,14 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
         k.wide = .Some(Wide { split: g.kernel("split")?, split_pair: g.kernel("split_pair")?, wide4: g.kernel("wide4")?, wide8: g.kernel("wide8")?, lot_split: g.kernel("lot_split")?, lot_split_pair: g.kernel("lot_split_pair")?, lot4: g.kernel("lot4")?, lot8: g.kernel("lot8")?, crowd4: g.kernel("crowd4")?, crowd8: g.kernel("crowd8")?, bulk: g.kernel("bulk4")?, bulk_half: g.kernel("bulk4_half")?, weave: g.kernel("weave")?, recall: g.kernel("recall_lot")?, attend: g.kernel("attend")?, most, tile, crew, lot_crew, group: table.group })
         if brief {
             for name in ["bytes_of", "byte_lot", "byte_lot_half"] { k.more.insert(name.clone(), g.kernel(name)?) }
+            if c.streams > 1 { k.more.insert("open_lot", g.kernel("open_lot")?) }
             if e.count > 0 { for name in ["byte_in", "byte_out"] { k.more.insert(name.clone(), g.kernel(name)?) } }
         }
         if i.budget > 0 { k.more.insert("rank_lot", g.kernel("rank_lot")?) }
+        if i.budget > 0 && fast && c.heads / c.shared_heads <= 8 && (c.head_width == 32 || c.head_width == 64 || c.head_width == 128 || c.head_width == 256) {
+            g.compile("$shared$PICK")?
+            for name in ["attend_own", "pick"] { k.more.insert(name.clone(), g.kernel(name)?) }
+        }
         if e.count > 0 { for name in lot_extras() { k.more.insert(name.clone(), g.kernel(name)?) } }
         if runs { k.more.insert("answer_lot", g.kernel("answer_lot")?) }
         if c.streams > 1 { for name in ["thin_lot", "renorm", "renorm_half", "widen", "bulk4_in", "draw_lot"] { k.more.insert(name.clone(), g.kernel(name)?) } }
@@ -1096,7 +1125,7 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
         let_: g.hidden(if grams > 0 { some * all } else { 0 })?,
         asked: g.hidden(indexed * (i.heads + 1) * i.width)?,
         ranks: g.hidden(indexed * blocks_of(room))?,
-        list: g.hidden(if indexed > 0 { scored * i.budget / BLOCK } else { 0 })?,
+        list: g.hidden(indexed * i.budget / BLOCK)?,
         marks: g.hidden(indexed * blocks_of(room) / 32 + 1)?,
         joined: g.hidden(if indexed > 0 { (indexed / 16 + 1) * (blocks_of(room) + 1) } else { 0 })?,
         doors: g.hidden(if pairs > 0 { rows * e.count } else { 0 })?,
@@ -1106,7 +1135,7 @@ priv fn g_open(g: metal.Gpu, dir: str, room: u64, options: Options) -> Engine ne
         pass_: g.hidden(if pairs > 0 { rows } else { 0 })?,
         order: g.hidden(lot_pairs)?,
         place: g.hidden(lot_pairs)?,
-        chunks: g.hidden(if lot_pairs > 0 { 3 * (pairs / CREWED + e.count) } else { 0 })?,
+        chunks: g.hidden(if lot_pairs > 0 { 3 * (pairs / CREWED + e.count + 1) } else { 0 })?,
         dealt: g.hidden(lot_pairs * std.num.max(c.width, c.inner) / 2)?,
         dealt_sums: g.hidden(lot_pairs * std.num.max(c.width, c.inner) / table.group)?,
         crew_a: g.hidden(if lot_pairs > 0 { lot_pairs * c.inner } else { pairs * c.inner })?,
@@ -1320,6 +1349,7 @@ priv fn Engine.aim(e: Engine, g: metal.Gpu, state: metal.Buffer, shares: Vec<Sha
         (RANK_SIZE, ranked, n, 1),
         (RANK_LOT_SIZE, ranked, (n + 15) / 16, 1),
         (LOT_SIZE, (n + 15) / 16, if c.index.budget > 0 { c.shared_heads } else { c.heads }, 1),
+        (OWN_SIZE, n, c.shared_heads, 1),
         (RECALL_SIZE, c.running.value_width / 8, c.running.heads, shares.len()),
         (RECALL_LOT_SIZE, c.running.value_width / strip(c.running.key_width), c.running.heads, shares.len()),
         (HOLD_SIZE, (2 * c.running.key_heads * c.running.key_width + c.running.heads * c.running.value_width) / LANES, c.running.reach, shares.len()),
@@ -1511,8 +1541,9 @@ pub fn Engine.read(mut e: Engine, g: metal.Gpu, tokens: [u32]) needs { metal.Dri
     let from: u64 = 0
     while from < tokens.len() {
         // Tokens that a guess brought in are settled by a short lot first, since a long one has no place for them.
+        // Two of those also take less time than one long lot with so few in it.
         let left = tokens.len() - from
-        let most = if left > e.together && e.together > 1 && e.talks[e.on].settled == e.talks[e.on].filled { LONGEST } else { e.together }
+        let most = if left > 2 * e.together && e.together > 1 && e.talks[e.on].settled == e.talks[e.on].filled { LONGEST } else { e.together }
         let to = std.num.min(from + most, tokens.len())
         e.pass(g, e.alone(tokens[from..to]), false, true)?
         e.keep(e.on, tokens[from..to], to - from)

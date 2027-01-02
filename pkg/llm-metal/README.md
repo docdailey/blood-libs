@@ -69,12 +69,16 @@ A pass over several tokens reads the weights once, so it costs little more than 
   | | scores move by (root mean square) | chances move by | same best token |
   |---|---|---|---|
   | Qwen 4 35B-A3B, 16-bit floats | 0.23 and 0.44 | 0.010 and 0.004 | 37 and 39 of 40 |
-  | Qwen 4 35B-A3B, rounded | 0.31 and 0.47 | 0.021 and 0.017 | 37 and 39 of 40 |
+  | Qwen 4 35B-A3B, rounded | 0.31 and 0.43 | 0.020 and 0.004 | 36 and 39 of 40 |
   | Qwen 3.8 27B, 16-bit floats | 0.003 and 0.006 | under 0.00001 | 40 and 40 of 40 |
   | Qwen 3.8 27B, rounded | 0.10 and 0.26 | 0.0007 and 0.0004 | 40 and 40 of 40 |
 
   `exact: true` in the engine's options leaves that out. What is written, a few tokens at a time, is never rounded this way.
-- **Attention** uses the tensor operation too, for matching and for mixing. A group of GPU threads takes 16 tokens of one head past every earlier position.
+- **Attention** uses the tensor operation too, for matching and for mixing. A group of GPU threads takes 16 tokens of one head past every earlier position. With an index, on M5 GPUs, each token goes only past the 2,048 positions picked for it, which 256 threads find from a sample of the scores.
+- **Experts** take their tokens 32 at a time, and four SIMD groups that need the same weights work side by side. Both of an expert's first matrices are done in one step. Scales and offsets are brought together first: read one by one, they took longer than the multiplying.
+- **The mixer's second matrix, its gates and the rounding** are one kernel, so that a table of four streams for every token never goes through memory.
+- **Gates are worked out in 16-bit floats.** In 32 bits, `exp` alone took a third of that kernel's time.
+- **The draft head** only keeps what later guesses need, until somebody asks for a guess.
 - **Large lots** let the weights be unpacked a step ahead of the multiply that needs them.
 - **Keys and values are kept as 16-bit floats**, as MLX does. That halves the memory for a conversation and reads faster, and takes the largest score difference of ordinary writing from 0.007 to 0.23 (see below).
 
@@ -154,8 +158,8 @@ Qwen 4 35B-A3B at 4 bits is larger, but a token only goes through a small part o
 | code given back with one name changed | | 444 (before: 295) |
 | after 4,024 tokens | 154 | 145 to 158 |
 | 32 tokens in one pass | 556 | 769 |
-| reading 8,192 tokens | 2,524 | 5,680 |
-| reading 20,480 tokens | | 5,080 |
+| reading 8,192 tokens | 2,524 | 7,030 (before: 5,680) |
+| reading 20,480 tokens | | 6,900 (before: 5,080) |
 
 Seven texts of up to 150 tokens, 100 on the M3 Ultra. With guesses and without, all came out the same. "Before" marks figures from the version before this one, which wrote 113 and 157 on the M3 Ultra and 136 and 212 on the M5 Max. Two conversations at once gained less, 2%: 229 tokens a second together on the M5 Max, where it was 224.
 
@@ -164,6 +168,7 @@ Most of the gain is from small steps whose sizes are fixed when the kernels are 
 Tried on the M5 Max, and left out:
 - **Guessing on the Neural Engine.** It takes 0.12 ms to start and reads weights at about 145 GB a second, also while the GPU is busy. The draft head picks among 256 experts, which doesn't suit it. A published dense drafter that guesses a block at once (DFlash) would, but got 2.4 tokens a check with 3 guesses and 2.6 with 7, where the draft head gets about 2.8 with 3. It would only draw level if its guesses cost nothing.
 - **Reading partly on the Neural Engine.** The dense part is 10 ms of the 393 that 2,048 tokens take, and handing it over twice a layer costs about as much.
+- **Reading 4,096 or 8,192 tokens in one pass.** The experts get 15% faster with 4,096, but everything else outgrows the GPU's cache: the pass as a whole is 2% slower, and 12% with 8,192.
 - **Feeding one tensor multiply straight into the next.** What that saves is writing and reading the numbers in between, at most 1% of reading.
 - **Up to 7 guesses from the draft head.** Slower over the seven texts, 202 against 224: they cost too much to make. Free ones are worth it, see `Engine.copied`.
 
@@ -184,7 +189,12 @@ The M5 Max slows by up to a tenth as it warms up, which is why its one-at-a-time
 
 ## Limits
 
-- **Prompts** of 8,000 tokens on an M5 are read at 87 to 93% of the speed of oMLX, a server built on MLX that rounds to 8 bits too. Prompts of 2,000 tokens take both the same time. Most of it goes to the large multiplies.
+- **Long prompts** are read a little slower than by oMLX 0.8.10rc1, a server built on MLX that rounds to 8 bits too. Seconds to the first text on an M5 Max, both servers by turns:
+
+  | tokens | 1,000 | 2,000 | 4,000 | 8,000 | 32,000 | 110,000 |
+  |---|---|---|---|---|---|---|
+  | this engine | 0.19 | 0.33 | 0.59 | 1.20 | 5.2 | 18.2 |
+  | oMLX | 0.20 | 0.32 | 0.59 | 1.11 to 1.13 | 4.6 to 4.9 | 16.8 |
 - **Lots of 128 far into a text are slow on GPUs before the M5.** After 14,000 tokens an M3 Ultra reads 237 tokens a second that way, since attention gives its many cores too little to do side by side. Lots of 512 read about 340.
 - **Guessing right after a long read:** the draft head has nothing to go on until one more token is through, so the first token after a prompt is never guessed.
 - **Models:** the three families above, text only, in MLX's standard packing at 4 or 8 bits. Files that mix widths within a layer's feed-forward step, other families and unpacked weights are refused with a reason.

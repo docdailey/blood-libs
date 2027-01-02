@@ -74,14 +74,14 @@ pub struct Worker {
 /// Fewer tokens than this are read rather than taken over from another conversation.
 priv const STRETCH: u64 = 128
 /// Tokens read before those who write get a pass, and the same while nobody is writing, when larger lots save time.
-priv const SHORT_LOT: u64 = 512
+priv const SHORT_LOT: u64 = 1024
 priv const LONG_LOT: u64 = 2048
 /// Conversations in one lot start at multiples of this.
 priv const ROW: u64 = 32
 /// Memory comes in pieces for this many tokens.
 priv const PAGE: u64 = 1024
 /// While some read and some write, how much of the time goes to writing, in percent of the time spent reading.
-priv const WRITING: u64 = 60
+priv const WRITING: u64 = 35
 
 /// How many tokens two texts have in common at the start.
 pub fn shared(a: [u32], b: [u32]) -> u64 {
