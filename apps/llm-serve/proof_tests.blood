@@ -72,8 +72,35 @@ test "further readers settle a number or point out one that was missed" {
     assert llm_serve.proofread(text, first, [page(["Paid 1250.00"])]).unsure.len() == 0
     // One reader's number is that reader's word only; two agree.
     assert llm_serve.proofread(text, first, [page(["Paid 1250.00"])]).missed.len() == 0
-    assert llm_serve.proofread(text, first, [page(["Paid 1,260.00"])]).missed == ["1,260.00"]
+    assert llm_serve.proofread("Paid on 12 May", first, [page(["Paid 1,260.00"])]).missed == ["1,260.00"]
     assert llm_serve.proofread(text, page(["Paid 1,250.00 on 12 May", "00", "see lines2and345"]), [page(["00", "lines2and345"])]).missed.len() == 0
     // What was added as a line isn't missed any more.
     assert llm_serve.proofread(text, first, [page(["Ref 40177"])]).missed.len() == 0
+}
+
+/// What a second reader found, in one line.
+fn two(t: str) -> Vec<Vec<vision.Line>> { [page([t.clone()])] }
+
+test "two readers put a wrong digit right, and only where there is no choice" {
+    let p = llm_serve.proofread("Paid 1,250.00 on 12 May", page(["Paid 1,260.00 on 12 May"]), two("1,260.00"))
+    assert p.text == "Paid 1,260.00 on 12 May" && p.mended == [("1,250.00", "1,260.00")] && p.unsure.len() == 0 && p.missed.len() == 0
+    // A digit left out or put in counts too; two changed ones don't.
+    assert llm_serve.proofread("Account 0000149 open", page(["Account 000149 open"]), two("000149")).text == "Account 000149 open"
+    assert llm_serve.proofread("Account 4177 open", page(["Account 4288 open"]), two("4288")).mended.len() == 0
+    // One reader alone can't overrule the model, and neither can two against the model and a third.
+    assert llm_serve.proofread("Paid 1,250.00 now", page(["Paid 1,260.00 now"]), two("something")).mended.len() == 0
+    assert llm_serve.proofread("Paid 1,250.00 now", page(["Paid 1,260.00 now"]), [page(["1,260.00"]), page(["1,250.00"])]).mended.len() == 0
+    // Two numbers it could be, or two places.
+    assert llm_serve.proofread("Total 345 here", page(["Total 346 here 355"]), two("346 355")).mended.len() == 0
+    assert llm_serve.proofread("Total 345 and 345 here", page(["Total 346 and here"]), two("346")).mended.len() == 0
+    // Not inside a longer number.
+    assert llm_serve.proofread("No 7.345,12 but 345", page(["No 7.345,12 but 346"]), two("346")).text == "No 7.345,12 but 346"
+}
+
+test "a line whose number no other reader has isn't added" {
+    let lines = page(["Your bill", "Amount due 88.20", "Thank you kindly"])
+    assert llm_serve.proofread("Your bill", lines, two("Amount due 88.20")).added == ["Amount due 88.20", "Thank you kindly"]
+    assert llm_serve.proofread("Your bill", lines, two("Amount due 89.20")).added == ["Thank you kindly"]
+    // With nobody to ask, the recognizer's word is all there is.
+    assert llm_serve.proofread("Your bill", lines, [[]]).added.len() == 2
 }

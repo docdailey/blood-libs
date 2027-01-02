@@ -73,7 +73,7 @@ pub fn rut(ids: [u32]) -> u64 {
 }
 
 /// One page read.
-priv struct Leaf { text: str = "", made: u64 = 0, asked: u64 = 0, why: str = "", ended: str = "stop", added: Vec<str> = [], unsure: Vec<str> = [], missed: Vec<str> = [] }
+priv struct Leaf { text: str = "", made: u64 = 0, asked: u64 = 0, why: str = "", ended: str = "stop", added: Vec<str> = [], unsure: Vec<str> = [], missed: Vec<str> = [], mended: Vec<(str, str)> = [] }
 
 /// How often a page is taken up again after the model went round in circles.
 priv const PICKUPS: u64 = 4
@@ -89,15 +89,17 @@ priv fn leaf(shop: Shop, scan: Scan, page: u64, room: u64, jobs: std.sync.Channe
     try {
         // Only now, so that a long document isn't in memory as pixels all at once.
         let sketches = llm_metal.sketch(eye, scan.bytes, how)?
-        // The model is on the GPU, so the processor can read along meanwhile.
-        let (first, along) = scope {
-            let other = fork { if scan.proof && sketches.len() == 1 { also_in(shop, sketches[0].view) } else { [] } }
-            errdefer std.tasks.Task.cancel(move other)
+        let checked = scan.proof && sketches.len() == 1
+        // All read at once: the model on the GPU, the others on the processor.
+        let (first, lines, along) = scope {
+            let system = fork { if checked { found_in(sketches[0].view) } else { [] } }
+            errdefer std.tasks.Task.cancel(move system)
+            let others = fork { if checked { also_in(shop, sketches[0].view) } else { [] } }
+            errdefer std.tasks.Task.cancel(move others)
             let w = written_by(shop, scan, sketches, jobs)?
-            (w, std.tasks.Task.join_ok(move other))
+            (w, std.tasks.Task.join_ok(move system), std.tasks.Task.join_ok(move others))
         }
-        if !first.why.is_empty() || !scan.proof || sketches.len() != 1 { return first }
-        let lines = found_in(sketches[0].view)
+        if !first.why.is_empty() || !checked { return first }
         let doubt = made_up(first.text, lines) || lines.len() == 0 && words_of(first.text).len() >= 10
         let seen = covered(first.text, lines)
         let best = move first
@@ -123,6 +125,7 @@ priv fn leaf(shop: Shop, scan: Scan, page: u64, room: u64, jobs: std.sync.Channe
         best.added = p.added.clone()
         if lines.len() > 0 { best.unsure = p.unsure.clone() }
         best.missed = p.missed.clone()
+        best.mended = p.mended.clone()
         best
     } catch {
         llm.Error.BadPicture { why } => Leaf { why },
@@ -266,7 +269,7 @@ priv fn transcribe(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel
         made += r.made
         let (w, h) = sizes[pages[i]]
         // Not part of Mistral's form, whose readers pass over it.
-        let checked = if scan.proof { ",\"proof\":{\"added\":[${std.text.join([quoted(x) for x in r.added], ",")}],\"unsure\":[${std.text.join([quoted(x) for x in r.unsure], ",")}],\"missed\":[${std.text.join([quoted(x) for x in r.missed], ",")}]}" } else { "" }
+        let checked = if scan.proof { ",\"proof\":{\"added\":[${std.text.join([quoted(x) for x in r.added], ",")}],\"unsure\":[${std.text.join([quoted(x) for x in r.unsure], ",")}],\"missed\":[${std.text.join([quoted(x) for x in r.missed], ",")}],\"mended\":[${std.text.join(["[${quoted(x.0)},${quoted(x.1)}]" for x in r.mended], ",")}]}" } else { "" }
         out.push("{\"index\":${pages[i]},\"markdown\":${quoted(r.text)},\"images\":[],\"dimensions\":{\"dpi\":72,\"width\":$w,\"height\":$h},\"finish_reason\":\"${r.ended}\"$checked}")
     }
     reply(fd, 200, "{\"object\":\"ocr\",\"model\":${quoted(shop.name)},\"pages\":[${std.text.join(out, ",")}],\"usage_info\":{\"pages_processed\":${pages.len()},\"doc_size_bytes\":${scan.bytes.len()},\"prompt_tokens\":$asked,\"completion_tokens\":$made}}")

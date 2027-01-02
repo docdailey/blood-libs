@@ -47,7 +47,7 @@ curl localhost:8080/v1/ocr -d @ask.json
 - `document` is a `document_url` or an `image_url`. `pages` picks pages, from 0. `prompt` replaces the built-in instructions, `max_pixels` a page's 4.2 million, and `max_tokens` its 8,192. Annotations and cut-out images are refused.
 - Each page is a short conversation of its own, and four go through the model side by side, always with the best-scoring token. Empty margins are left out, and small pictures enlarged.
 - **Proofreading:** macOS's own text recognition, through [`vision`](../../pkg/vision), reads each page too. If the model left out much of what that found, went round in circles, or wrote something else entirely, it looks again at another size. Lines still missing are put in where they belong, never inside a table. `proof` in the reply has the lines `added`, and as `unsure` the numbers only the model saw. Words only the model saw aren't pointed out. `"proofread": false` turns it all off.
-- **More readers:** with `--readers DIR`, PaddleOCR's small networks and Tesseract's read each page as well, on the processor while the model is at work, through [`ppocr`](../../pkg/ppocr) and [`tesseract`](../../pkg/tesseract). Neither program is needed, only the files `ch_PP-OCRv4_det_infer.onnx`, `ch_PP-OCRv4_rec_infer.onnx` and, if wanted, `eng.traineddata` in that folder. They change nothing in the text. A number that any reader has too is no longer `unsure`, and `missed` lists those that two readers have and the text doesn't.
+- **More readers:** with `--readers DIR`, PaddleOCR's small networks and Tesseract's read each page as well, on the processor while the model is at work, through [`ppocr`](../../pkg/ppocr) and [`tesseract`](../../pkg/tesseract). Neither program is needed, only the files `ch_PP-OCRv4_det_infer.onnx`, `ch_PP-OCRv4_rec_infer.onnx` and, if wanted, `eng.traineddata` in that folder. All readers start at the same time as the model, and then vote on the numbers. A line that only macOS found is put in only if its numbers are confirmed. One that any reader has too is no longer `unsure`. One that two readers have and the text doesn't is in `missed`; but if it differs in a single digit from one that only the model has, it takes that one's place, and `mended` has both.
 - `pages` in the reply has each one's `markdown`, and a `finish_reason`: `stop`, `length`, or `repetition` for a page where the model kept going round in circles, which is then cut there.
 - The reply comes when all pages are done. In a new build, the first document may wait half a minute for the system's recognition to get ready.
 
@@ -59,9 +59,11 @@ Numbers found, and how many of those given were right, on public forms, statemen
 | macOS alone | 93.6%, 96.8% right | 92.7%, 94.4% right |
 | PaddleOCR's networks alone | 83.5%, 96.1% right | 87.8%, 94.7% right |
 | Tesseract's network alone, on PaddleOCR's lines | 93.0%, 96.8% right | 95.6%, 95.0% right |
-| the model, checked as above | 96.9%, 97.8% right | 98.6%, 95.9% right |
+| the model with all readers, M5 Max, macOS 27.3 | 96.3%, 98.8% right | 98.8%, 96.5% right |
 
-Of the 3,318 numbers of two digits and more in the last row, macOS alone leaves 235 `unsure`, of which 54 aren't in the answers. With the further readers 28 are left, and 20 of those aren't. At most 14 numbers were cleared that should not have been. Of 13 numbers in `missed`, 9 were really there.
+The 126 pages took 12 minutes, six at a time. Of the numbers of two digits and more, 21 were left `unsure`, and 13 of those aren't in the answers.
+
+On that machine macOS's recognizer ends some numbers in stray letters, which it doesn't on an M3 Ultra with macOS 27.2, whatever languages it is told to expect. Before lines had to be confirmed, that brought wrong numbers into the text. Without `--readers` it still can.
 
 Now and then, mostly with many pages at once, the model goes round in circles without repeating itself exactly, which isn't noticed before `max_tokens`. One of the 126 pages took six and a half minutes that way; alone it took ten seconds.
 

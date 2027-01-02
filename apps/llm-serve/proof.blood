@@ -2,8 +2,8 @@
 /// skips whole blocks or goes round in circles, and now and then makes something up; the recognizer misreads letters but rarely passes over a
 /// line. So lines only it found are put in, and numbers only the model wrote are pointed out.
 ///
-/// More readers can be asked besides it. They don't add lines, but a number that any of them has too is no longer in doubt, and a number that two
-/// of them have and the text doesn't is pointed out as well.
+/// More readers can be asked besides it, and all vote on numbers. One that any of them has too is no longer in doubt. One that two of them have and
+/// the text doesn't is pointed out, or takes the place of a number that only the model has if the two differ in a single digit.
 namespace llm_serve
 
 /// What came of a comparison.
@@ -15,6 +15,8 @@ pub struct Proof {
     pub unsure: Vec<str> = []
     /// Numbers that two other readers found and the text doesn't have.
     pub missed: Vec<str> = []
+    /// Numbers that were put right: what the model wrote, and what two other readers have instead.
+    pub mended: Vec<(str, str)> = []
 }
 
 /// How sure the recognizer has to be of a line.
@@ -135,7 +137,7 @@ pub fn made_up(text: str, lines: Vec<vision.Line>) -> bool {
 ///
 /// `others` is what further readers found on the page, if there are any.
 pub fn proofread(text: str, lines: Vec<vision.Line>, others: Vec<Vec<vision.Line>>) -> Proof {
-    let lost = missing(text, lines)
+    let lost = missing(text, lines).filter { i => backed(lines[i], others) }
     let rows = text.lines()
     // Where each word is in the text.
     let places: Map<str, Vec<u64>> = Map.new()
@@ -211,7 +213,19 @@ pub fn proofread(text: str, lines: Vec<vision.Line>, others: Vec<Vec<vision.Line
     let seen = [numbers_in(l) for l in others]
     seen.push(numbers_in(lines))
     let whole = out.trim().clone()
-    Proof { added, unsure: unsure(text, seen), missed: missed(whole, seen), text: whole }
+    let mended = mend(mut whole, seen)
+    Proof { added, unsure: unsure(whole, seen), missed: missed(whole, seen), text: whole, mended }
+}
+
+/// True if another reader has the line's numbers of two digits and more too, or there is no other reader to ask, or no such number.
+priv fn backed(line: vision.Line, others: Vec<Vec<vision.Line>>) -> bool {
+    let seen = [numbers_in(l) for l in others]
+    if !seen.any({ s => s.len() > 0 }) { return true }
+    for w in words_of(line.text) {
+        let d = digits_of(w)
+        if d.len() >= 2 && !seen.any({ s => s.contains(d) }) { return false }
+    }
+    true
 }
 
 /// Only the digits of a number.
@@ -257,6 +271,52 @@ priv fn missed(text: str, seen: Vec<Map<str, str>>) -> Vec<str> {
             for k in i + 1..seen.len() { if seen[k].contains(d) { also += 1 } }
             if also >= 2 { out.push(seen[i].lookup(d) ?? "") } else { have.remove(d) }
         }
+    }
+    out
+}
+
+/// True if one digit was changed, left out or put in.
+priv fn one_off(a: str, b: str) -> bool {
+    let (x, y) = if a.len() <= b.len() { (std.bytes.of_str(a), std.bytes.of_str(b)) } else { (std.bytes.of_str(b), std.bytes.of_str(a)) }
+    if y.len() - x.len() > 1 { return false }
+    // Alike from the front and from the back, with one digit in between.
+    let (front, back) = (0u64, 0u64)
+    while front < x.len() && x[front] == y[front] { front += 1 }
+    while back < x.len() - front && x[x.len() - 1 - back] == y[y.len() - 1 - back] { back += 1 }
+    front + back + 1 == y.len()
+}
+
+/// Puts right the numbers that only the model has where two readers have one that differs in a digit. Only where there is no choice: one such
+/// number on each side, and one place in the text.
+priv fn mend(mut text: str, seen: Vec<Map<str, str>>) -> Vec<(str, str)> {
+    let alone = unsure(text, seen).filter { w => is_number(w) && digits_of(w).len() >= 3 }
+    let lost = missed(text, seen)
+    let out: Vec<(str, str)> = []
+    for w in alone {
+        let near = lost.filter { m => one_off(digits_of(w), digits_of(m)) }
+        if near.len() != 1 || alone.filter({ a => one_off(digits_of(a), digits_of(near[0])) }).len() != 1 { continue }
+        let places = places_in(text, w)
+        if places.len() != 1 { continue }
+        let (from, to) = (places[0], places[0] + w.len())
+        text = "${text[0..from]}${near[0]}${text[to..text.len()]}"
+        out.push((w.clone(), near[0].clone()))
+    }
+    out
+}
+
+priv fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+priv fn letter(c: u8) -> bool { digit(c) || c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 128 }
+
+/// Where a number stands in a text by itself, not as part of a longer one or of a word.
+priv fn places_in(text: str, number: str) -> Vec<u64> {
+    let (b, w) = (std.bytes.of_str(text), std.bytes.of_str(number))
+    let out: Vec<u64> = []
+    for i in 0..std.u64.saturating_sub(b.len() + 1, w.len()) {
+        if b[i] != w[0] || b[i..i + w.len()] != w.view_of() { continue }
+        let end = i + w.len()
+        let before = i > 0 && (letter(b[i - 1]) || i > 1 && (b[i - 1] == 46 || b[i - 1] == 44) && digit(b[i - 2]))
+        let after = end < b.len() && (letter(b[end]) || end + 1 < b.len() && (b[end] == 46 || b[end] == 44) && digit(b[end + 1]))
+        if !before && !after { out.push(i) }
     }
     out
 }
