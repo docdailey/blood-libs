@@ -1,0 +1,259 @@
+/// Reads the text in pictures with the recognizer built into macOS, and finds the page in a photo.
+///
+/// [[Reader]] is what a program asks for; [[AppleReader]] is the system's. Pixels are red, green, blue and a byte that isn't used, in rows from
+/// the top, as `media` draws them. Places count from the upper left corner, as parts of the picture's width and height.
+namespace vision
+
+@derive(Eq, Show) pub enum Error {
+    /// The pixels don't fit the size, or there are none.
+    BadSize
+    /// The system couldn't do it.
+    Failed
+}
+
+/// How to read.
+pub struct Options {
+    /// Several times as fast, and worse at small, dense or unusual print.
+    pub quick: bool = false
+    /// Languages to expect, the likeliest first, such as `en-US`; see [[Reader.languages]]. Empty: found out from the text.
+    pub languages: Vec<str> = []
+    /// Lets the system put letters right by what makes words. Turn it off for codes and part numbers.
+    pub correct: bool = true
+    /// Words to know besides those of the language: names, abbreviations, terms. They only count with `correct`.
+    pub words: Vec<str> = []
+    /// With `quick`, passes over lines lower than about this part of the picture's height. The exact reader takes no notice of it.
+    pub smallest: f64 = 0.0
+    /// How many other readings to give for each line, up to 9.
+    pub others: u64 = 0
+}
+
+/// A line of text, or the part of one in a column.
+@derive(Show) pub struct Line {
+    pub text: str
+    /// How sure the system is, from 0 to 1.
+    pub sure: f64 = 1.0
+    pub left: f64 = 0.0
+    pub top: f64 = 0.0
+    pub wide: f64 = 0.0
+    pub high: f64 = 0.0
+    /// What else it might say, the likeliest first.
+    pub others: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show) pub struct Spot { pub x: f64, pub y: f64 }
+
+/// The corners of a page in a photo.
+@derive(Copy, Show) pub struct Corners { pub sure: f64, pub top_left: Spot, pub top_right: Spot, pub bottom_left: Spot, pub bottom_right: Spot }
+
+/// Reads pictures. Several tasks can at once.
+pub shareable service Reader {
+    /// The lines of text in a picture, roughly from top to bottom. In a new build of a program the first call takes up to half a minute, in which
+    /// the system gets ready; later ones take a fraction of a second.
+    fn read(pixels: [u8], wide: u64, high: u64, how: Options) -> Vec<Line> fails { Error };
+    /// Where the page is in a photo of one, if there is one.
+    fn page(pixels: [u8], wide: u64, high: u64) -> Option<Corners> fails { Error };
+    /// The languages it can read.
+    fn languages(quick: bool) -> Vec<str>;
+}
+
+// Pointers to the system's objects. They stay in this file: what makes one also lets go of it, and what a pool holds isn't used after it.
+@derive(Copy) @repr(transparent) pub struct Class { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Pool { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Text { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Array { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Request { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Handler { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Seen { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Guess { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Data { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Source { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Colours { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Image { priv raw: u64 }
+
+@derive(Copy) @repr(C) pub struct Point { priv x: f64, priv y: f64 }
+@derive(Copy) @repr(C) pub struct Box { priv x: f64, priv y: f64, priv wide: f64, priv high: f64 }
+
+/// The system's functions and classes that this uses. Provide it once, near `main`, with [[AppleReader]]; only that calls it.
+pub shareable extern service Apple {
+    priv fn push() -> Option<Pool> = "objc_autoreleasePoolPush";
+    priv fn pop(p: Pool) = "objc_autoreleasePoolPop";
+    priv fn end_text(x: Text) = "objc_release";
+    priv fn end_array(x: Array) = "objc_release";
+    priv fn end_request(x: Request) = "objc_release";
+    priv fn end_handler(x: Handler) = "objc_release";
+
+    priv fn colours() -> Option<Colours> = "CGColorSpaceCreateDeviceRGB";
+    priv fn end_colours(c: Colours) = "CGColorSpaceRelease";
+    priv fn data(how: u64, @ptr bytes: [u8], n: i64) -> Option<Data> = "CFDataCreate";
+    priv fn end_data(d: Data) = "CFRelease";
+    priv fn source(d: Data) -> Option<Source> = "CGDataProviderCreateWithCFData";
+    priv fn end_source(s: Source) = "CGDataProviderRelease";
+    priv fn image(wide: u64, high: u64, bits: u64, pixel: u64, row: u64, c: Colours, form: u32, from: Source, decode: u64, smooth: bool, intent: i32) -> Option<Image> = "CGImageCreate";
+    priv fn end_image(i: Image) = "CGImageRelease";
+
+    @objc_class("NSString") priv fn text_class() -> Class
+    @objc_class("NSMutableArray") priv fn array_class() -> Class
+    @objc_class("VNRecognizeTextRequest") priv fn reading_class() -> Class
+    @objc_class("VNDetectDocumentSegmentationRequest") priv fn paging_class() -> Class
+    @objc_class("VNImageRequestHandler") priv fn handler_class() -> Class
+    @objc("alloc") priv fn alloc_text(c: Class) -> Text
+    @objc("initWithBytes:length:encoding:") priv fn fill(t: Text, @ptr bytes: [u8], n: u64, encoding: u64) -> Option<Text>
+    @objc("UTF8String") priv fn utf8(t: Text) -> Option<str>
+    @objc("new") priv fn new_array(c: Class) -> Array
+    @objc("addObject:") priv fn add_text(a: Array, t: Text)
+    @objc("addObject:") priv fn add_request(a: Array, r: Request)
+    @objc("count") priv fn count(a: Array) -> u64
+    @objc("objectAtIndex:") priv fn text_at(a: Array, i: u64) -> Option<Text>
+    @objc("objectAtIndex:") priv fn seen_at(a: Array, i: u64) -> Option<Seen>
+    @objc("objectAtIndex:") priv fn guess_at(a: Array, i: u64) -> Option<Guess>
+    @objc("new") priv fn new_request(c: Class) -> Request
+    @objc("setRecognitionLevel:") priv fn set_level(r: Request, level: i64)
+    @objc("setUsesLanguageCorrection:") priv fn set_correct(r: Request, on: bool)
+    @objc("setAutomaticallyDetectsLanguage:") priv fn set_detect(r: Request, on: bool)
+    @objc("setRecognitionLanguages:") priv fn set_languages(r: Request, a: Array)
+    @objc("setCustomWords:") priv fn set_words(r: Request, a: Array)
+    @objc("setMinimumTextHeight:") priv fn set_smallest(r: Request, part: f32)
+    @objc("supportedRecognitionLanguagesAndReturnError:") priv fn known_languages(r: Request, why: u64) -> Option<Array>
+    @objc("alloc") priv fn alloc_handler(c: Class) -> Handler
+    @objc("initWithCGImage:options:") priv fn take(h: Handler, image: Image, how: u64) -> Option<Handler>
+    @objc("performRequests:error:") priv fn perform(h: Handler, all: Array, why: u64) -> bool
+    @objc("results") priv fn results(r: Request) -> Option<Array>
+    @objc("topCandidates:") priv fn guesses(s: Seen, most: u64) -> Option<Array>
+    @objc("string") priv fn text(g: Guess) -> Option<Text>
+    @objc("confidence") priv fn guess_sure(g: Guess) -> f32
+    @objc("confidence") priv fn seen_sure(s: Seen) -> f32
+    @objc("boundingBox") priv fn bounds(s: Seen) -> Box
+    @objc("topLeft") priv fn top_left(s: Seen) -> Point
+    @objc("topRight") priv fn top_right(s: Seen) -> Point
+    @objc("bottomLeft") priv fn bottom_left(s: Seen) -> Point
+    @objc("bottomRight") priv fn bottom_right(s: Seen) -> Point
+}
+
+/// The system's own reader.
+pub layer AppleReader: Reader needs { Apple } {
+    fn read(pixels: [u8], wide: u64, high: u64, how: Options) -> Vec<Line> fails { Error } {
+        let pool = Apple.push()
+        defer { if pool is .Some(p) { Apple.pop(p) } }
+        lines_in(pixels, wide, high, how)?
+    }
+    fn page(pixels: [u8], wide: u64, high: u64) -> Option<Corners> fails { Error } {
+        let pool = Apple.push()
+        defer { if pool is .Some(p) { Apple.pop(p) } }
+        corners_in(pixels, wide, high)?
+    }
+    fn languages(quick: bool) -> Vec<str> {
+        let pool = Apple.push()
+        defer { if pool is .Some(p) { Apple.pop(p) } }
+        languages_of(quick)
+    }
+}
+
+/// An array of texts, to be let go of with `end_array`.
+priv fn array_of(texts: Vec<str>) -> Array needs { Apple } {
+    let out = Apple.new_array(Apple.array_class())
+    for t in texts {
+        let bytes = std.bytes.of_str(t)
+        // 4 is UTF-8.
+        if Apple.fill(Apple.alloc_text(Apple.text_class()), bytes.view_of(), bytes.len(), 4) is .Some(x) {
+            Apple.add_text(out, x)
+            Apple.end_text(x)
+        }
+    }
+    out
+}
+
+/// Has the system do what `r` asks for with a picture.
+priv fn perform(r: Request, pixels: [u8], wide: u64, high: u64) needs { Apple } fails { Error } {
+    if wide == 0 || high == 0 || wide > 100_000 || high > 100_000 || pixels.len() != wide * high * 4 { fail .BadSize }
+    // A copy, as the system may hold on to the picture for longer than this call.
+    let .Some(data) = Apple.data(0, pixels, pixels.len().to_i64()) else { fail .Failed }
+    defer Apple.end_data(data)
+    let .Some(source) = Apple.source(data) else { fail .Failed }
+    defer Apple.end_source(source)
+    let .Some(colours) = Apple.colours() else { fail .Failed }
+    defer Apple.end_colours(colours)
+    // 5: the fourth byte isn't used. 4 << 12: bytes in the order they come.
+    let .Some(image) = Apple.image(wide, high, 8, 32, wide * 4, colours, 5 | 4 << 12, source, 0, false, 0) else { fail .Failed }
+    defer Apple.end_image(image)
+    let .Some(handler) = Apple.take(Apple.alloc_handler(Apple.handler_class()), image, 0) else { fail .Failed }
+    defer Apple.end_handler(handler)
+    let all = Apple.new_array(Apple.array_class())
+    defer Apple.end_array(all)
+    Apple.add_request(all, r)
+    if !Apple.perform(handler, all, 0) { fail .Failed }
+}
+
+priv fn line_of(s: Seen, others: u64) -> Option<Line> needs { Apple } {
+    let .Some(list) = Apple.guesses(s, others + 1) else { return .None }
+    let out = Line { text: "" }
+    for i in 0..Apple.count(list) {
+        let .Some(g) = Apple.guess_at(list, i) else { continue }
+        let text = if Apple.text(g) is .Some(t) { Apple.utf8(t) ?? "" } else { "" }
+        if i == 0 {
+            out.text = text
+            out.sure = Apple.guess_sure(g).to_f64()
+        } else {
+            out.others.push(text)
+        }
+    }
+    if out.text.is_empty() { return .None }
+    let b = Apple.bounds(s)
+    out.left = b.x
+    // The system counts from the lower left corner.
+    out.top = 1.0 - b.y - b.high
+    out.wide = b.wide
+    out.high = b.high
+    .Some(out)
+}
+
+priv fn lines_in(pixels: [u8], wide: u64, high: u64, how: Options) -> Vec<Line> needs { Apple } fails { Error } {
+    let r = Apple.new_request(Apple.reading_class())
+    defer Apple.end_request(r)
+    Apple.set_level(r, if how.quick { 1 } else { 0 })
+    Apple.set_correct(r, how.correct)
+    Apple.set_detect(r, how.languages.len() == 0)
+    if how.languages.len() > 0 {
+        let a = array_of(how.languages)
+        defer Apple.end_array(a)
+        Apple.set_languages(r, a)
+    }
+    if how.words.len() > 0 {
+        let a = array_of(how.words)
+        defer Apple.end_array(a)
+        Apple.set_words(r, a)
+    }
+    if how.smallest > 0.0 { Apple.set_smallest(r, std.num.min(how.smallest, 1.0).to_f32()) }
+    perform(r, pixels, wide, high)?
+    let out: Vec<Line> = []
+    let .Some(all) = Apple.results(r) else { return out }
+    for i in 0..Apple.count(all) {
+        let .Some(s) = Apple.seen_at(all, i) else { continue }
+        if line_of(s, std.num.min(how.others, 9)) is .Some(l) { out.push(l.clone()) }
+    }
+    out
+}
+
+priv fn spot(p: Point) -> Spot { Spot { x: p.x, y: 1.0 - p.y } }
+
+priv fn corners_in(pixels: [u8], wide: u64, high: u64) -> Option<Corners> needs { Apple } fails { Error } {
+    let r = Apple.new_request(Apple.paging_class())
+    defer Apple.end_request(r)
+    perform(r, pixels, wide, high)?
+    let .Some(all) = Apple.results(r) else { return .None }
+    if Apple.count(all) == 0 { return .None }
+    let .Some(s) = Apple.seen_at(all, 0) else { return .None }
+    .Some(Corners { sure: Apple.seen_sure(s).to_f64(), top_left: spot(Apple.top_left(s)), top_right: spot(Apple.top_right(s)), bottom_left: spot(Apple.bottom_left(s)), bottom_right: spot(Apple.bottom_right(s)) })
+}
+
+priv fn languages_of(quick: bool) -> Vec<str> needs { Apple } {
+    let r = Apple.new_request(Apple.reading_class())
+    defer Apple.end_request(r)
+    Apple.set_level(r, if quick { 1 } else { 0 })
+    let out: Vec<str> = []
+    let .Some(all) = Apple.known_languages(r, 0) else { return out }
+    for i in 0..Apple.count(all) {
+        let .Some(t) = Apple.text_at(all, i) else { continue }
+        if Apple.utf8(t) is .Some(name) { out.push(name.clone()) }
+    }
+    out
+}

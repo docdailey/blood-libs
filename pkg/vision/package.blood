@@ -1,0 +1,20 @@
+/// `vision`: reads the text in pictures with the recognizer built into macOS, and finds the page in a photo. Blood all the way down to the
+/// system's own classes. macOS only.
+Package {
+    name: "vision"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler]
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_release",
+            "CGColorSpaceCreateDeviceRGB", "CGColorSpaceRelease", "CFDataCreate", "CFRelease", "CGDataProviderCreateWithCFData", "CGDataProviderRelease", "CGImageCreate", "CGImageRelease",
+            "NSString", "NSMutableArray", "VNRecognizeTextRequest", "VNDetectDocumentSegmentationRequest", "VNImageRequestHandler",
+            "alloc", "new", "initWithBytes:length:encoding:", "UTF8String", "count", "objectAtIndex:", "addObject:",
+            "setRecognitionLevel:", "setUsesLanguageCorrection:", "setAutomaticallyDetectsLanguage:", "setRecognitionLanguages:", "setCustomWords:", "setMinimumTextHeight:",
+            "supportedRecognitionLanguagesAndReturnError:", "initWithCGImage:options:", "performRequests:error:", "results",
+            "topCandidates:", "string", "confidence", "boundingBox", "topLeft", "topRight", "bottomLeft", "bottomRight",
+        ]
+        macos: Link { frameworks: ["Foundation", "CoreFoundation", "CoreGraphics", "Vision"] }
+    } }
+}

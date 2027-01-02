@@ -6,6 +6,7 @@ Package {
     deps: [
         Dep { name: "llm" }
         Dep { name: "media", allow_ffi: true }
+        Dep { name: "vision", allow_ffi: true }
         Dep { name: "metal", allow_ffi: true }
         Dep { name: "llm_metal", caps: [.Fs], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

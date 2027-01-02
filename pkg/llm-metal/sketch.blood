@@ -18,6 +18,10 @@ pub struct Closeness {
     pub most: u64 = 2_359_296
     /// Dots per inch a page of a PDF is drawn with at most.
     pub dpi: f64 = 200.0
+    /// Leaves out empty margins, so that the pixels go to what is on the page.
+    pub trim: bool = false
+    /// How many times its width a picture may be enlarged while it stays under `most`. Small print in a small picture is read better so.
+    pub grow: f64 = 1.0
     /// Pages of a PDF to take, counting from 0. Empty: all.
     pub pages: Vec<u64> = []
     /// Frames of a video for each second, how many in all at most, and pixels for all of them together.
@@ -30,6 +34,70 @@ pub struct Closeness {
 
 /// How many of a PDF's pages are taken at once at most, so that a small file can't ask for endless work.
 pub const MOST_LEAVES: u64 = 500
+
+/// The part of a picture with something on it, and a little around that: its left and upper edge, width and height. All of it if nothing is.
+/// What counts is how far a pixel's brightness is from the commonest one, so paper needn't be white. Pale print counts too, and so do specks:
+/// this rather keeps a margin than loses a word.
+pub fn inked(pixels: [u8], wide: u64, high: u64) -> (u64, u64, u64, u64) {
+    let n = wide * high
+    let light: Vec<u8> = Vec.with_capacity(n)
+    let seen: Vec<u64> = Vec.filled(256, 0)
+    for i in 0..n {
+        let l = (pixels[4 * i].to_u64() * 3 + pixels[4 * i + 1].to_u64() * 6 + pixels[4 * i + 2].to_u64()) / 10
+        light.push(l.to_u8())
+        seen[l] += 1
+    }
+    let paper: u64 = 0
+    for l in 1..256u64 { if seen[l] > seen[paper] { paper = l } }
+    let columns: Vec<u64> = Vec.filled(wide, 0)
+    let (top, bottom) = (high, 0u64)
+    for y in 0..high {
+        let here: u64 = 0
+        for x in 0..wide {
+            let l = light[y * wide + x].to_u64()
+            if l > paper + 16 || l + 16 < paper {
+                here += 1
+                columns[x] += 1
+            }
+        }
+        if here > 1 {
+            top = std.num.min(top, y)
+            bottom = y + 1
+        }
+    }
+    let (left, right) = (wide, 0u64)
+    for x in 0..wide {
+        if columns[x] > 1 {
+            left = std.num.min(left, x)
+            right = x + 1
+        }
+    }
+    if left >= right || top >= bottom { return (0, 0, wide, high) }
+    let edge = std.num.max(wide, high) / 80 + 1
+    left = std.u64.saturating_sub(left, edge)
+    top = std.u64.saturating_sub(top, edge)
+    (left, top, std.num.min(right + edge, wide) - left, std.num.min(bottom + edge, high) - top)
+}
+
+/// How much of a picture stands out clearly from its background, from 0 to 1. Print covers a few hundredths of a page.
+pub fn ink(pixels: [u8]) -> f64 {
+    let n = pixels.len() / 4
+    let seen: Vec<u64> = Vec.filled(256, 0)
+    for i in 0..n { seen[(pixels[4 * i].to_u64() * 3 + pixels[4 * i + 1].to_u64() * 6 + pixels[4 * i + 2].to_u64()) / 10] += 1 }
+    let paper: u64 = 0
+    for l in 1..256u64 { if seen[l] > seen[paper] { paper = l } }
+    let out: u64 = 0
+    for l in 0..256u64 { if l > paper + 48 || l + 48 < paper { out += seen[l] } }
+    if n == 0 { 0.0 } else { out.to_f64() / n.to_f64() }
+}
+
+/// The pixels of a part of a picture `wide` across.
+priv fn cut(pixels: [u8], wide: u64, part: (u64, u64, u64, u64)) -> Vec<u8> {
+    let (left, top, w, h) = part
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in top..top + h { for i in 4 * (y * wide + left)..4 * (y * wide + left + w) { out.push(pixels[i]) } }
+    out
+}
 
 /// Rows along the sides of what the encoder makes of it.
 pub fn Sketch.grid(s: Sketch, eye: llm.Sight) -> (u64, u64) { (s.view.wide / eye.step(), s.view.high / eye.step()) }
@@ -84,9 +152,18 @@ priv fn drawn(eye: llm.Sight, bytes: [u8], how: Closeness) -> Vec<Sketch> needs 
         .Picture => {
             let (a, b) = file.size(0)?
             let (across, down) = (a.round().to_u64(), b.round().to_u64())
-            let (wide, high) = llm.fit(across, down, eye.step(), how.least, how.most)?
+            let pixels = file.draw(0, across, down)?
+            let part = (0u64, 0u64, across, down)
+            if how.trim {
+                part = inked(pixels, across, down)
+                if (part.2, part.3) != (across, down) { pixels = cut(pixels, across, part) }
+                across = part.2
+                down = part.3
+            }
+            let least = std.num.max(how.least, std.num.min((across * down).to_f64() * how.grow * how.grow, how.most.to_f64() * 0.97).to_u64())
+            let (wide, high) = llm.fit(across, down, eye.step(), if how.grow > 1.0 { least } else { how.least }, how.most)?
             if eye.rows(wide, high) > how.room { fail too_much(how.room) }
-            out.push(Sketch { view: View { pixels: file.draw(0, across, down)?, across, down, wide, high }, of: mark_of(contents, [0, wide, high]) })
+            out.push(Sketch { view: View { pixels, across, down, wide, high }, of: mark_of(contents, [0, part.0, part.1, across, down, wide, high]) })
         },
         .Pdf => {
             let pages = how.pages.clone()
@@ -95,6 +172,25 @@ priv fn drawn(eye: llm.Sight, bytes: [u8], how: Closeness) -> Vec<Sketch> needs 
             for page in pages {
                 let (a, b) = file.size(page)?
                 let (across, down) = ((a / 72.0 * how.dpi).ceil().to_u64(), (b / 72.0 * how.dpi).ceil().to_u64())
+                if how.trim {
+                    // A small drawing shows where the print is; then the page is drawn so large that this part has the pixels it may have.
+                    let (w, h) = llm.fit(across, down, 1, 1, std.num.min(how.most, 1_000_000))?
+                    let (x, y, pw, ph) = inked(file.draw(page, w, h)?, w, h)
+                    let whole = (across * down).to_f64()
+                    let share = (pw * ph).to_f64() / (w * h).to_f64()
+                    // No larger than four times the pixels that are kept, for a speck on a large sheet.
+                    let by = std.num.min(1.0, (std.num.min(how.most.to_f64() * 0.97 / share, how.most.to_f64() * 4.0) / whole).sqrt())
+                    let (aw, ah) = ((across.to_f64() * by).ceil().to_u64(), (down.to_f64() * by).ceil().to_u64())
+                    if share < 0.95 {
+                        let (left, top) = (x * aw / w, y * ah / h)
+                        let part = (left, top, std.num.min(pw * aw / w + 1, aw - left), std.num.min(ph * ah / h + 1, ah - top))
+                        let (wide, high) = llm.fit(part.2, part.3, eye.step(), how.least, how.most)?
+                        rows += eye.rows(wide, high)
+                        if rows > how.room { fail too_much(how.room) }
+                        out.push(Sketch { view: View { pixels: cut(file.draw(page, aw, ah)?, aw, part), across: part.2, down: part.3, wide, high }, of: mark_of(contents, [page + 1, part.0, part.1, part.2, part.3, wide, high]) })
+                        continue
+                    }
+                }
                 let (wide, high) = llm.fit(across, down, eye.step(), how.least, how.most)?
                 rows += eye.rows(wide, high)
                 if rows > how.room { fail too_much(how.room) }

@@ -309,7 +309,7 @@ priv fn chat(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>,
 }
 
 /// Answers the one request on `fd`.
-pub fn converse(shop: Shop, fd: std.os.Fd, jobs: std.sync.Channel<Job>, id: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, media.Driver } {
+pub fn converse(shop: Shop, fd: std.os.Fd, jobs: std.sync.Channel<Job>, id: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, media.Driver, vision.Reader } {
     let .Some(r) = receive(fd) else { return }
     if !is_local(r.host, shop.also) {
         refuse(fd, 403, "this server only answers requests to localhost, or to a host it was started with --also for")

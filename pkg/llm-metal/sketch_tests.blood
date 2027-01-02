@@ -58,3 +58,41 @@ test "pictures unfold into their tokens" {
     assert ids[0] == 9 && ids[1] == 7 && ids[8] == 8 && ids[9] == 3 && ids[18] == 2 && ids[2] != ids[3]
     for text in [[5u32, 1, 1], [5u32, 5, 6]] { assert (try { let _ = llm_metal.unfold(eye, text, two.view_of())?; false } catch { llm.Error.BadPicture { .. } => true, _ => false }) }
 }
+
+test "margins are found around pale print, on paper of any shade" {
+    for (paper, print) in [(255u8, 0u8), (255, 225), (40, 200)] {
+        let p: Vec<u8> = Vec.filled(400 * 300 * 4, paper)
+        for y in 100..140u64 { for x in 200..260u64 { for c in 0..3u64 { p[4 * (y * 400 + x) + c] = print } } }
+        // One speck alone doesn't count.
+        p[4 * (5 * 400 + 7) + 1] = print
+        let edge = 400 / 80 + 1u64
+        assert llm_metal.inked(p, 400, 300) == (200 - edge, 100 - edge, 60 + 2 * edge, 40 + 2 * edge)
+    }
+    let blank: Vec<u8> = Vec.filled(40 * 30 * 4, 9u8)
+    assert llm_metal.inked(blank, 40, 30) == (0, 0, 40, 30) && llm_metal.ink(blank) == 0.0
+}
+
+test "a trimmed page of a PDF keeps its print at full sharpness" {
+    let marks = "1 0 0 rg 300 400 100 50 re f"
+    let pdf = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents 4 0 R>>endobj\n4 0 obj<</Length ${marks.len()}>>stream\n$marks\nendstream endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n"
+    provide { media.Driver } {
+        let s = llm_metal.sketch(usual(), std.bytes.of_str(pdf), llm_metal.Closeness { trim: true, dpi: 288.0 })?
+        let v = s[0].view.clone()
+        // 100 by 50 points at 4 pixels each, and a margin.
+        assert s.len() == 1 && v.across > 400 && v.across < 520 && v.down > 200 && v.down < 320
+        assert v.pixels.len() == v.across * v.down * 4
+        let middle = 4 * (v.down / 2 * v.across + v.across / 2)
+        assert v.pixels[middle] > 200 && v.pixels[middle + 1] < 60 && v.pixels[1] == 255
+        let whole = llm_metal.sketch(usual(), std.bytes.of_str(pdf), llm_metal.Closeness { dpi: 288.0 })?
+        assert whole[0].view.across > 1000 && whole[0].of != s[0].of
+    }
+}
+
+test "a small picture is enlarged only as far as asked, and never past the most" {
+    provide { media.Driver } {
+        let small = plain_picture(320, 320)
+        for (grow, most, wide) in [(1.0f64, 4_000_000u64, 320u64), (2.0, 4_000_000, 640), (8.0, 262_144, 512)] {
+            assert llm_metal.sketch(usual(), small, llm_metal.Closeness { least: 1024, most, grow })?[0].view.wide == wide
+        }
+    }
+}

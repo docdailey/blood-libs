@@ -42,7 +42,7 @@ priv fn setup(args: Vec<str>) -> Option<Setup> {
 priv fn ms(ns: u64) -> u64 { ns / 1_000_000 }
 
 /// Takes connections one after the other for as long as the server runs.
-priv fn clerk(shop: Shop, listener: std.os.Fd, jobs: std.sync.Channel<Job>, count: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, media.Driver } {
+priv fn clerk(shop: Shop, listener: std.os.Fd, jobs: std.sync.Channel<Job>, count: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, media.Driver, vision.Reader } {
     while !jobs.is_closed() {
         let fd = std.sys.Net.accept(listener) catch {
             std.sys.IoError { .. } => {
@@ -56,7 +56,18 @@ priv fn clerk(shop: Shop, listener: std.os.Fd, jobs: std.sync.Channel<Job>, coun
     }
 }
 
-priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, metal.Driver, media.Driver } fails { std.sys.IoError, llm.Error, metal.Error } {
+/// Has the system's text recognition read a picture with a few strokes in it, which makes it ready.
+priv fn warm_up() needs { vision.Reader } {
+    let (wide, high) = (400u64, 120u64)
+    let p: Vec<u8> = Vec.filled(wide * high * 4, 255u8)
+    // H I
+    for (left, top, w, h) in [(100u64, 30u64, 10u64, 60u64), (140, 30, 10, 60), (100, 55, 50, 10), (180, 30, 10, 60)] {
+        for y in top..top + h { for x in left..left + w { for c in 0..3u64 { p[4 * (y * wide + x) + c] = 0 } } }
+    }
+    let _ = vision.Reader.read(p, wide, high, vision.Options {}) catch { vision.Error.BadSize => [], vision.Error.Failed => [] }
+}
+
+priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, metal.Driver, media.Driver, vision.Reader } fails { std.sys.IoError, llm.Error, metal.Error } {
     let from = std.perf.now_ns()
     let tok = llm.Tokenizer.from_json(std.sys.Fs.read(std.path.join(s.dir, "tokenizer.json"))?)?
     let g = metal.Gpu.open()?
@@ -94,13 +105,16 @@ priv fn serve(s: Setup) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.
     scope {
         let clerks = fork { std.tasks.for_n_unordered(CLERKS, CLERKS, { _ => clerk(shop, listener, jobs, count) }) }
         defer std.tasks.Task.cancel(move clerks)
+        // The first use of the system's text recognition takes half a minute in a new build. Nobody but the first reader of a document waits for it.
+        let warm = fork { if shop.sight.is_some() { warm_up() } }
+        defer std.tasks.Task.cancel(move warm)
         defer std.sync.Channel.close(jobs)
         w.run(g, shop.tok, jobs)?
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, metal.Driver, media.Driver } {
+    provide { std.sys.Host, std.tasks.PoolTasks, metal.Driver, media.Driver, vision.Apple, vision.AppleReader } {
         let .Some(s) = setup(std.os.args()) else {
             std.sys.Stdio.eprintln(USAGE)
             return 2

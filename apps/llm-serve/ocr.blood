@@ -10,6 +10,8 @@ pub struct Scan {
     pub prompt: str
     /// The most tokens for one page.
     pub most: u64
+    /// Whether to hold the text against the system's own text recognition, see [[proofread]].
+    pub proof: bool = true
 }
 
 /// What the model is told unless the request says something else.
@@ -40,7 +42,7 @@ priv fn scan(body: [u8]) -> Scan fails { std.json.Bad, Refused } {
     if kind != "document_url" && kind != "image_url" { fail bad("a document must be of type document_url or image_url") }
     let pixels = c.u64_or("max_pixels", PAGE_PIXELS)?
     if pixels < 65_536 || pixels > 16_777_216 { fail bad("max_pixels must be from 65536 to 16777216") }
-    let how = llm_metal.Closeness { most: pixels, dpi: 300.0 }
+    let how = llm_metal.Closeness { most: pixels, dpi: 300.0, trim: true, grow: 2.5 }
     if c.opt_field("pages")? is .Some(found) {
         let list = found
         if list.kind()? != .Null {
@@ -52,7 +54,7 @@ priv fn scan(body: [u8]) -> Scan fails { std.json.Bad, Refused } {
     if prompt.trim().is_empty() { fail bad("the prompt is empty") }
     let most = c.u64_or("max_tokens", PAGE_TOKENS)?
     if most == 0 { fail bad("max_tokens must be above 0") }
-    Scan { bytes: contents_of(url_of(doc.field(kind)?)?)?, how, prompt, most }
+    Scan { bytes: contents_of(url_of(doc.field(kind)?)?)?, how, prompt, most, proof: c.bool_or("proofread", true)? }
 }
 
 /// How many tokens at the end of `ids` only say again what came right before them, over and over: a model that can't read a page may never stop
@@ -71,10 +73,15 @@ pub fn rut(ids: [u32]) -> u64 {
 }
 
 /// One page read.
-priv struct Leaf { text: str = "", made: u64 = 0, asked: u64 = 0, why: str = "", ended: str = "stop" }
+priv struct Leaf { text: str = "", made: u64 = 0, asked: u64 = 0, why: str = "", ended: str = "stop", added: Vec<str> = [], unsure: Vec<str> = [] }
 
-/// Has the model read one page.
-priv fn leaf(shop: Shop, scan: Scan, page: u64, room: u64, jobs: std.sync.Channel<Job>) -> Leaf needs { media.Driver } {
+/// How often a page is taken up again after the model went round in circles.
+priv const PICKUPS: u64 = 4
+/// With less of a page found than this, the model looks at it again.
+priv const ENOUGH: f64 = 0.9
+
+/// Has the model read one page, and checks what it says.
+priv fn leaf(shop: Shop, scan: Scan, page: u64, room: u64, jobs: std.sync.Channel<Job>) -> Leaf needs { media.Driver, vision.Reader } {
     let .Some(eye) = shop.sight else { return Leaf { why: "this model can't see" } }
     let how = scan.how.clone()
     how.pages = [page]
@@ -82,57 +89,109 @@ priv fn leaf(shop: Shop, scan: Scan, page: u64, room: u64, jobs: std.sync.Channe
     try {
         // Only now, so that a long document isn't in memory as pixels all at once.
         let sketches = llm_metal.sketch(eye, scan.bytes, how)?
-        let insets = [llm.Inset { at: 0, note: s.note.clone(), video: s.video } for s in sketches]
-        let all = shop.style.prompt([llm.Turn { role: "user", text: scan.prompt.clone(), insets }], llm.Script {})
-        all.ours(shop.style.opening(false))
-        let (ids, starts) = tokens_of(shop, all, sketches)?
-        if ids.len() >= shop.room { return Leaf { why: "the page takes ${ids.len()} tokens; there is room for ${shop.room}" } }
-        let asked = ids.len()
-        let said = std.sync.Channel.new<Said>(0)
-        defer std.sync.Channel.release(move said)
-        // Closing it tells the GPU's task that nobody listens any more.
-        defer std.sync.Channel.close(said)
-        match jobs.send(move Job { ids, sketches, starts, lasting: 0, common: 0, most: scan.most, how: llm.Sampling { temperature: 0.0 }, form: .None, out: said.sink() }) {
-            .Ok(_) => {},
-            .Err(e) => {
-                let job = match move e {
-                    .Full { item } => item,
-                    .Closed { item } => item,
-                }
-                let Job { out, .. } = move job
-                std.sync.Sink.release(move out)
-                return Leaf { why: "the model has stopped" }
-            },
+        let first = written_by(shop, scan, sketches, jobs)?
+        if !first.why.is_empty() || !scan.proof || sketches.len() != 1 { return first }
+        let lines = found_in(sketches[0].view)
+        let doubt = made_up(first.text, lines) || lines.len() == 0 && words_of(first.text).len() >= 10
+        let seen = covered(first.text, lines)
+        let best = move first
+        if doubt || seen < ENOUGH || best.ended == "repetition" {
+            // What a model stumbles over at one size it often reads at another.
+            how.trim = false
+            how.grow = 1.0
+            how.most = how.most / 4 * 3
+            let others = llm_metal.sketch(eye, scan.bytes, how)?
+            let second = written_by(shop, scan, others, jobs)?
+            if !second.why.is_empty() { return second }
+            let (asked, made) = (best.asked + second.asked, best.made + second.made)
+            if lines.len() == 0 { lines = found_in(others[0].view) }
+            if !made_up(second.text, lines) && (doubt || covered(second.text, lines) > seen) { best = move second }
+            best.asked = asked
+            best.made = made
+            // Asked for the text of an empty page, a model makes one up.
+            let empty = lines.len() == 0 && llm_metal.ink(others[0].view.pixels) < 0.01 && words_of(best.text).len() >= 10
+            if empty || made_up(best.text, lines) { best.text = "" }
         }
-        let made: Vec<u32> = []
-        let ended = "stop"
-        loop {
-            match said.recv() catch { std.sync.ChannelClosed { .. } => Said.Failed { why: "the model has stopped" } } {
-                .Tokens { ids } => {
-                    made.append_cloned(ids)
-                    let again = rut(made.view_of())
-                    if again > 0 {
-                        made.truncate(made.len() - again)
-                        ended = "repetition"
-                        break
-                    }
-                },
-                .Done { full, .. } => {
-                    if full { ended = "length" }
-                    break
-                },
-                .Failed { why } => return Leaf { why },
-            }
-        }
-        let letters = llm.Stream.new()
-        let text = ""
-        for t in made { text.push(shop.tok.feed(mut letters, t)) }
-        text.push(letters.finish())
-        Leaf { text: unfenced(text), made: made.len(), asked, ended }
+        let p = proofread(best.text, lines)
+        best.text = p.text.clone()
+        best.added = p.added.clone()
+        if lines.len() > 0 { best.unsure = p.unsure.clone() }
+        best
     } catch {
         llm.Error.BadPicture { why } => Leaf { why },
         Refused.Bad { why } => Leaf { why },
         _ => Leaf { why: "it can't be used" },
+    }
+}
+
+/// The lines the system's recognizer finds; none if it fails, as the model's text is then all there is.
+priv fn found_in(v: llm_metal.View) -> Vec<vision.Line> needs { vision.Reader } {
+    vision.Reader.read(v.pixels, v.across, v.down, vision.Options {}) catch { vision.Error.BadSize => [], vision.Error.Failed => [] }
+}
+
+/// What the model writes for a page.
+priv fn written_by(shop: Shop, scan: Scan, sketches: Vec<llm_metal.Sketch>, jobs: std.sync.Channel<Job>) -> Leaf fails { Refused } {
+    let insets = [llm.Inset { at: 0, note: s.note.clone(), video: s.video } for s in sketches]
+    let all = shop.style.prompt([llm.Turn { role: "user", text: scan.prompt.clone(), insets }], llm.Script {})
+    all.ours(shop.style.opening(false))
+    let (ids, starts) = tokens_of(shop, all, sketches)?
+    if ids.len() >= shop.room { return Leaf { why: "the page takes ${ids.len()} tokens; there is room for ${shop.room}" } }
+    let asked = ids.len()
+    let made: Vec<u32> = []
+    let ended = "stop"
+    let pickups: u64 = 0
+    loop {
+        let whole = ids.clone()
+        whole.append_cloned(made)
+        if whole.len() >= shop.room { ended = "length"; break }
+        let (more, end, why) = said_to(whole, sketches, starts, scan.most - made.len(), jobs)
+        if !why.is_empty() { return Leaf { why } }
+        made.append_cloned(more)
+        ended = end
+        // Rows of dots that lead to a page number or a box are where this happens most. Put the next line's start there instead and go on.
+        if ended != "repetition" || more.len() == 0 || pickups == PICKUPS || made.len() + 2 >= scan.most { break }
+        pickups += 1
+        made.append_cloned(shop.tok.encode("\n"))
+    }
+    let letters = llm.Stream.new()
+    let text = ""
+    for t in made { text.push(shop.tok.feed(mut letters, t)) }
+    text.push(letters.finish())
+    Leaf { text: unfenced(text), made: made.len(), asked, ended }
+}
+
+/// Sends one request to the GPU's task. Returns what came back without a repetition at its end, how it ended, and why it failed if it did.
+priv fn said_to(ids: Vec<u32>, sketches: Vec<llm_metal.Sketch>, starts: Vec<u64>, most: u64, jobs: std.sync.Channel<Job>) -> (Vec<u32>, str, str) {
+    let said = std.sync.Channel.new<Said>(0)
+    defer std.sync.Channel.release(move said)
+    // Closing it tells the GPU's task that nobody listens any more.
+    defer std.sync.Channel.close(said)
+    match jobs.send(move Job { ids: ids.clone(), sketches: sketches.clone(), starts: starts.clone(), lasting: 0, common: 0, most, how: llm.Sampling { temperature: 0.0 }, form: .None, out: said.sink() }) {
+        .Ok(_) => {},
+        .Err(e) => {
+            let job = match move e {
+                .Full { item } => item,
+                .Closed { item } => item,
+            }
+            let Job { out, .. } = move job
+            std.sync.Sink.release(move out)
+            return ([], "", "the model has stopped")
+        },
+    }
+    let made: Vec<u32> = []
+    loop {
+        match said.recv() catch { std.sync.ChannelClosed { .. } => Said.Failed { why: "the model has stopped" } } {
+            .Tokens { ids } => {
+                made.append_cloned(ids)
+                let again = rut(made.view_of())
+                if again > 0 {
+                    made.truncate(made.len() - again)
+                    return (made, "repetition", "")
+                }
+            },
+            .Done { full, .. } => return (made, if full { "length" } else { "stop" }, ""),
+            .Failed { why } => return ([], "", why),
+        }
     }
 }
 
@@ -146,7 +205,7 @@ pub fn unfenced(text: str) -> str {
     if inner.contains("```") { t } else { inner }
 }
 
-priv fn transcribe(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.tasks.Tasks, media.Driver } {
+priv fn transcribe(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.tasks.Tasks, media.Driver, vision.Reader } {
     let (scan, sizes) = try {
         let found = Scan.from_json(body)?
         if shop.sight.is_none() { fail Refused.Bad { why: "this model can't see, or was started without its picture encoder" } }
@@ -174,7 +233,9 @@ priv fn transcribe(shop: Shop, fd: std.os.Fd, body: [u8], jobs: std.sync.Channel
         asked += r.asked
         made += r.made
         let (w, h) = sizes[pages[i]]
-        out.push("{\"index\":${pages[i]},\"markdown\":${quoted(r.text)},\"images\":[],\"dimensions\":{\"dpi\":72,\"width\":$w,\"height\":$h},\"finish_reason\":\"${r.ended}\"}")
+        // Not part of Mistral's form, whose readers pass over it.
+        let checked = if scan.proof { ",\"proof\":{\"added\":[${std.text.join([quoted(x) for x in r.added], ",")}],\"unsure\":[${std.text.join([quoted(x) for x in r.unsure], ",")}]}" } else { "" }
+        out.push("{\"index\":${pages[i]},\"markdown\":${quoted(r.text)},\"images\":[],\"dimensions\":{\"dpi\":72,\"width\":$w,\"height\":$h},\"finish_reason\":\"${r.ended}\"$checked}")
     }
     reply(fd, 200, "{\"object\":\"ocr\",\"model\":${quoted(shop.name)},\"pages\":[${std.text.join(out, ",")}],\"usage_info\":{\"pages_processed\":${pages.len()},\"doc_size_bytes\":${scan.bytes.len()},\"prompt_tokens\":$asked,\"completion_tokens\":$made}}")
 }

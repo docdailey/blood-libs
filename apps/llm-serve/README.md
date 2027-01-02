@@ -44,10 +44,20 @@ curl localhost:8080/v1/ocr -d @ask.json
 ```
 
 - `document` is a `document_url` or an `image_url`. `pages` picks pages, from 0. `prompt` replaces the built-in instructions, `max_pixels` a page's 4.2 million, and `max_tokens` its 8,192. Annotations and cut-out images are refused.
-- Each page is a short conversation of its own, and four go through the model side by side, always with the best-scoring token. `pages` in the reply has each one's `markdown`, and a `finish_reason`: `stop`, `length`, or `repetition` for a page where the model went round in circles, which is then cut there.
-- The reply comes when all pages are done.
+- Each page is a short conversation of its own, and four go through the model side by side, always with the best-scoring token. Empty margins are left out, and small pictures enlarged.
+- **Proofreading:** macOS's own text recognition, through [`vision`](../../pkg/vision), reads each page too. If the model left out much of what that found, went round in circles, or wrote something else entirely, it looks again at another size. Lines still missing are put in where they belong, never inside a table. `proof` in the reply has the lines `added`, and as `unsure` the numbers only the model saw. Words only the model saw aren't pointed out. `"proofread": false` turns it all off.
+- `pages` in the reply has each one's `markdown`, and a `finish_reason`: `stop`, `length`, or `repetition` for a page where the model kept going round in circles, which is then cut there.
+- The reply comes when all pages are done. In a new build, the first document may wait half a minute for the system's recognition to get ready.
 
-A trial with made-up pages of random dictionary words and numbers, so that nothing can be guessed from what is around it. Qwen 4 35B-A3B at 4 bits on an M5 Max with its draft head; characters wrong, of all:
+Numbers found, and how many of those given were right, on public forms, statements and bills at 150 dots an inch. The second set was not looked at while this was made:
+
+| | 63 pages | 63 other pages |
+|---|---|---|
+| Qwen 4 35B-A3B alone | 88.9%, 98.8% right | not measured |
+| macOS alone | 93.6%, 96.8% right | 92.7%, 94.4% right |
+| both, as above | 96.1%, 97.2% right | 98.8%, 96.0% right |
+
+Without proofreading, a trial with made-up pages of random dictionary words and numbers, so that nothing can be guessed from what is around it. Qwen 4 35B-A3B at 4 bits on an M5 Max with its draft head; characters wrong, of all:
 
 | page | 1.6 million pixels | 4.2 million (the usual) |
 |---|---|---|

@@ -1,0 +1,87 @@
+namespace vision.tests
+
+/// The letters used here, seven rows of five dots each.
+fn shape(c: u8) -> [u8; 7] {
+    match c {
+        '0' => [14, 17, 17, 17, 17, 17, 14], '1' => [4, 12, 4, 4, 4, 4, 14], '2' => [14, 17, 1, 6, 8, 16, 31], '4' => [2, 6, 10, 18, 31, 2, 2], '7' => [31, 1, 2, 4, 8, 8, 8],
+        'A' => [14, 17, 17, 31, 17, 17, 17], 'C' => [14, 17, 16, 16, 16, 17, 14], 'E' => [31, 16, 16, 30, 16, 16, 31], 'H' => [17, 17, 17, 31, 17, 17, 17], 'I' => [14, 4, 4, 4, 4, 4, 14],
+        'L' => [16, 16, 16, 16, 16, 16, 31], 'N' => [17, 25, 21, 19, 17, 17, 17], 'O' => [14, 17, 17, 17, 17, 17, 14], 'P' => [30, 17, 17, 30, 16, 16, 16], 'R' => [30, 17, 17, 30, 20, 18, 17], 'T' => [31, 4, 4, 4, 4, 4, 4], 'V' => [17, 17, 17, 17, 17, 10, 4],
+        _ => [0, 0, 0, 0, 0, 0, 0],
+    }
+}
+
+/// Draws a text in black with its upper left corner at (`left`, `top`), each dot `dot` pixels large.
+fn draw(mut p: Vec<u8>, wide: u64, text: str, left: u64, top: u64, dot: u64) {
+    let letters = std.bytes.of_str(text)
+    for i in 0..letters.len() {
+        let rows = shape(letters[i])
+        for y in 0..7 * dot { for x in 0..5 * dot {
+            if rows[y / dot] >> (4 - x / dot).to_u8() & 1 == 1 {
+                let at = 4 * ((top + y) * wide + left + i * 6 * dot + x)
+                for c in 0..3u64 { p[at + c] = 0 }
+            }
+        } }
+    }
+}
+
+fn sheet() -> Vec<u8> {
+    let p: Vec<u8> = Vec.filled(900 * 400 * 4, 255u8)
+    draw(mut p, 900, "INVOICE 4711", 90, 40, 8)
+    draw(mut p, 900, "TOTAL 2047", 90, 280, 8)
+    p
+}
+
+// Each new build waits up to half a minute here for the system to get ready.
+@timeout(ms: 180_000)
+test "lines are read, with their places, and by several tasks at once" {
+    provide { vision.Apple, vision.AppleReader, std.tasks.PoolTasks } {
+        let p = sheet()
+        let lines = vision.Reader.read(p, 900, 400, vision.Options {})?
+        assert lines.len() == 2 && lines[0].text == "INVOICE 4711" && lines[1].text == "TOTAL 2047" && lines[0].others.len() == 0
+        let (a, b) = (lines[0].clone(), lines[1].clone())
+        // From 90 of 900 pixels across and 40 of 400 down, 56 high.
+        assert (a.left - 0.1).abs() < 0.03 && (a.top - 0.1).abs() < 0.05 && (a.high - 0.14).abs() < 0.06 && (b.top - 0.7).abs() < 0.05 && b.wide < a.wide
+        assert a.sure > 0.2 && a.sure <= 1.0
+        let many = std.tasks.for_n_bounded(16, 4) { _ => vision.Reader.read(p, 900, 400, vision.Options {}) catch { _ => [] } }
+        for m in many { assert m.len() == 2 && m[1].text == "TOTAL 2047" }
+    }
+}
+
+@timeout(ms: 180_000)
+test "options reach the system" {
+    provide { vision.Apple, vision.AppleReader } {
+        let p = sheet()
+        let some = vision.Reader.read(p, 900, 400, vision.Options { languages: ["en-US"], words: ["TOTAL"], others: 3, correct: false })?
+        assert some.len() == 2 && some[0].text == "INVOICE 4711" && some[0].others.len() <= 3
+        // No line is half as high as the picture.
+        assert vision.Reader.read(p, 900, 400, vision.Options { quick: true, languages: ["en-US"], smallest: 0.5 })?.len() == 0
+        assert vision.Reader.read(p, 900, 400, vision.Options { quick: true, languages: ["en-US"] })?.len() == 2
+        assert vision.Reader.languages(false).contains("en-US") && vision.Reader.languages(true).len() > 0
+        // A language that doesn't exist is an error, not a crash.
+        assert (try { let _ = vision.Reader.read(p, 900, 400, vision.Options { languages: ["xx-none"] })?; true } catch { vision.Error.Failed => true, vision.Error.BadSize => false })
+    }
+}
+
+@timeout(ms: 180_000)
+test "the page in a photo is found" {
+    provide { vision.Apple, vision.AppleReader } {
+        // A light page on a dark table.
+        let p: Vec<u8> = Vec.filled(900 * 1200 * 4, 50u8)
+        for y in 200..1000u64 { for x in 180..720u64 { for c in 0..3u64 { p[4 * (y * 900 + x) + c] = 245 } } }
+        for i in 0..8u64 { draw(mut p, 900, "TOTAL 2047 INVOICE", 230, 260 + i * 80, 4) }
+        let found = vision.Reader.page(p, 900, 1200)?
+        assert found.is_some()
+        let .Some(c) = found else { return }
+        assert (c.top_left.x - 0.2).abs() < 0.04 && (c.top_left.y - 0.167).abs() < 0.04 && (c.bottom_right.x - 0.8).abs() < 0.04 && (c.bottom_right.y - 0.833).abs() < 0.04
+    }
+}
+
+test "an empty picture has no text, and a wrong size is refused" {
+    provide { vision.Apple, vision.AppleReader } {
+        let white: Vec<u8> = Vec.filled(200 * 100 * 4, 255u8)
+        assert vision.Reader.read(white, 200, 100, vision.Options {})?.len() == 0
+        for (w, h) in [(0u64, 100u64), (200, 99), (100_001, 1)] {
+            assert (try { let _ = vision.Reader.read(white, w, h, vision.Options {})?; false } catch { vision.Error.BadSize => true, vision.Error.Failed => false })
+        }
+    }
+}
