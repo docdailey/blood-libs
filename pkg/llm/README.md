@@ -11,7 +11,7 @@ Reads the files a language model comes in, in pure Blood: no C, and no access to
 - **JSON:** `llm.Form` is what a reply has to be, any object or what a JSON Schema describes, and `llm.Filling` picks only tokens that fit it.
 
 ```sh
-blood pkg add github:docdailey/blood-libs@v0.8.0 --path pkg/llm --name llm
+blood pkg add github:docdailey/blood-libs@v0.9.0 --path pkg/llm --name llm
 ```
 
 ```blood

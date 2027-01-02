@@ -21,7 +21,7 @@ Programs that use them live in `apps/`. [`milp-solve`](apps/milp-solve) solves a
 For `milp`:
 
 ```sh
-blood pkg add github:docdailey/blood-libs@v0.8.0 --path pkg/milp --name milp --caps Scheduler
+blood pkg add github:docdailey/blood-libs@v0.9.0 --path pkg/milp --name milp --caps Scheduler
 ```
 
 `routing` uses `milp`, so first let `milp` use threads. Add this line to your `package.blood`:
@@ -33,7 +33,7 @@ grants: [Grant { via: ["routing", "milp"], caps: [.Scheduler] }]
 Then:
 
 ```sh
-blood pkg add github:docdailey/blood-libs@v0.8.0 --path pkg/routing --name routing --caps Scheduler
+blood pkg add github:docdailey/blood-libs@v0.9.0 --path pkg/routing --name routing --caps Scheduler
 ```
 
 ## Work on this repository
