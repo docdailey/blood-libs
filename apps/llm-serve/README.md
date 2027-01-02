@@ -59,13 +59,13 @@ Numbers found, and how many of those given were right, on public forms, statemen
 | macOS alone | 93.6%, 96.8% right | 92.7%, 94.4% right |
 | PaddleOCR's networks alone | 83.5%, 96.1% right | 87.8%, 94.7% right |
 | Tesseract's network alone, on PaddleOCR's lines | 93.0%, 96.8% right | 95.6%, 95.0% right |
-| the model with all readers, M5 Max, macOS 27.3 | 96.3%, 98.8% right | 98.8%, 96.5% right |
+| the model with all readers, M5 Max, macOS 27.3 | 96.2%, 98.7% right | 98.9%, 96.8% right |
 
-The 126 pages took 12 minutes, six at a time. Of the numbers of two digits and more, 21 were left `unsure`, and 13 of those aren't in the answers.
+The 126 pages took 11 minutes, six at a time; half were done within 27 seconds, and the slowest, a page of tables, took two minutes. Of the numbers of two digits and more, 17 were left `unsure`, and 9 of those aren't in the answers.
 
 On that machine macOS's recognizer ends some numbers in stray letters, which it doesn't on an M3 Ultra with macOS 27.2, whatever languages it is told to expect. Before lines had to be confirmed, that brought wrong numbers into the text. Without `--readers` it still can.
 
-Now and then, mostly with many pages at once, the model goes round in circles without repeating itself exactly, which isn't noticed before `max_tokens`. One of the 126 pages took six and a half minutes that way; alone it took ten seconds.
+Rows of dots that lead to a box or a page number can keep the model going without end. After about a hundred the row is cut and the next line begun; the picture isn't read again for that. Six readings at once of a form with some forty such rows took 77 seconds instead of 181, and found 95% of its words instead of 88%. A table begun as LaTeX is begun again as HTML, unless `prompt` is given. Some readings still draw a form's blank lines in LaTeX.
 
 Without proofreading, a trial with made-up pages of random dictionary words and numbers, so that nothing can be guessed from what is around it. Qwen 4 35B-A3B at 4 bits on an M5 Max with its draft head; characters wrong, of all:
 
